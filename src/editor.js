@@ -113,9 +113,10 @@ export async function mountEditor(root, port, ref) {
         select.disabled = !rejection;
         return;
       }
+      // A confirmed revision belongs to the host even if the next read fails.
+      root.dispatchEvent(new CustomEvent("design-saved", { detail: { ...resource } }));
       view = await port.open(resource);
       show(view.historical ? "Saved revision · A newer version exists" : "Draft saved · Your live page is unchanged");
-      root.dispatchEvent(new CustomEvent("design-saved", { detail: resource }));
     } catch {
       show("Draft saved. Check your access and reopen the design.");
       select.disabled = true;
