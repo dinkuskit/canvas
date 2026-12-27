@@ -18,7 +18,7 @@ export function mountBoard(root, sync, onPreview) {
   const nodes = new Map();
   let scale = 1, left = 0, top = 0;
   const waiting = [];
-  let drag, busy, stopped, initialized, conflict;
+  let drag, busy, stopped, initialized, conflict, saved;
   let cards = [];
 
   function place(node, card) {
@@ -117,6 +117,7 @@ export function mountBoard(root, sync, onPreview) {
   }
 
   function submit(change) {
+    if (saved) status.textContent = "Saving…";
     if (busy) waiting.push(change);
     else refresh(change);
   }
@@ -131,6 +132,7 @@ export function mountBoard(root, sync, onPreview) {
       if (drag || waiting.length) return;
       const changed = !initialized || cards.length !== state.cards.length || !nodes.size;
       cards = state.cards;
+      saved = state.saved;
       for (const [id, node] of nodes) {
         if (cards.some(card => card.id === id)) {
           node.querySelector("button").disabled = false;
@@ -150,7 +152,9 @@ export function mountBoard(root, sync, onPreview) {
       initialized = true;
       if (!cards.length) status.textContent = "No cards · originals kept";
       else if (conflict) status.textContent = "Moved elsewhere · synced";
-      else if (change || !status.textContent.includes("elsewhere")) status.textContent = "Connected";
+      else if (change || !status.textContent.includes("elsewhere")) {
+        status.textContent = saved ? "Saved to project" : "Connected";
+      }
       conflict = false;
     } catch (error) {
       if (stopped) return;

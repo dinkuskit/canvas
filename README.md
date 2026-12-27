@@ -6,15 +6,20 @@ This first editor is an embeddable component for a trusted merchant host. It wor
 
 ## Run the proof
 
-Use Node from `.nvmrc`. With a local copy of [template-store](https://github.com/dinkuskit/template-store) at `../template-store` containing the pinned commit, run these commands from Canvas.
+Use Node from `.nvmrc`. For tests only, use local copies of [template-store](https://github.com/dinkuskit/template-store) and [Workspace](https://github.com/dinkuskit/workspace) containing the pinned commits. Run these commands from Canvas.
 
 ```sh
 npm ci --ignore-scripts
 npx playwright install chromium
-mkdir -p runs/template
+mkdir -p runs/template runs/store runs/workspace
 git -C ../template-store archive afa24fa6604f7e98beb13bff6bd58246b9a2f301 \
   starter/seed/seed.json starter/src/features/store-shell/blocks/HomeOpener.astro |
   tar -xf - -C runs/template
+git -C ../template-store archive 05c8bf544e014290d0f408d2185a5a43bf4526f5 \
+  starter/seed/seed.json starter/src/features/store-shell/blocks/StoreHero.astro |
+  tar -xf - -C runs/store
+git -C ../workspace archive 6578c85dac30dddb0061e804aecd795361c02eb6 package.json src |
+  tar -xf - -C runs/workspace
 npm test
 ```
 
@@ -106,3 +111,26 @@ const stop = mountBoard(root, connectBoard(comparisonPath));
 The placement endpoint has no content write or publication operation. Keep the optional preview callback in the authenticated editor. For a separate board origin, the intended bridge grants one selected headline and returns one proposed headline for explicit review. Recheck the key, revision, grant and role in EmDash before review. A scoped grant cannot read the layout or use the editor session endpoint. This example does not implement cross-origin authorization.
 
 For Cloudflare, a guided installer would bind the merchant's existing EmDash identity and D1 database, route each comparison to one coordinator for presence, then verify access and reconnect with two editors. A managed host can supply the same dependencies. Today these are manual integration steps. The tests use local D1 and a loopback server. No installer, distributed presence or deployed Worker is included.
+
+### Save and reopen a comparison in Workspace
+
+Use this optional adapter when the merchant wants a shared project. Start the project with **Add to project** in the Workspace picker. Open the Design to arrange the two options. Each accepted move persists independently. After the preview process exits, reopen that same Design from the project. Both editors see the latest confirmed positions and the original render, even if the Home draft has since changed. An earlier Design stays historical.
+
+```js
+import { projectBoard } from "@dinkuskit/canvas/board/host";
+
+// One server handler per project and exact Design, shared by the editors.
+const board = projectBoard({ origin, db, projectId, resource, workspace, member });
+
+// In the authenticated picker add action, with server-owned inputs only
+await board.save(request, pair, previews);
+
+// On the board's dedicated same-origin POST route, including after restart
+return board.handle(request);
+```
+
+- Keep the EmDash database on persistent storage outside the preview. Bind `workspace(request)` to the current actor and store. Its `open` must resolve the Design under current permissions. In `member(request, db, projectId, optionIds)`, check the session, current project **edit** permission, access to both options and current EmDash role on every call. Return the editor or null. A visible Workspace link alone conveys no edit permission.
+- Use a trusted, CSRF-protected picker action. Resolve the selected project and exact Design server-side. Never accept option records or markup from a browser. Render only the approved keyed hero. Resolve and validate its media in the host, embedding images as data URLs and styles inline. The stored version includes both documents and a checksum. Canvas checks byte integrity on cold open and restricts network loads in the frame. The host remains responsible for verifying the rendered content and media before saving. Keep the whole comparison under 1,000,000 UTF-8 bytes of JSON including identity and metadata.
+- Wire the Workspace `mountProjects` port's `add` to the save action and `open` to Workspace. On `resource-open`, mount the normal board with a unique URL for that project and Design revision. Reconstruct the handler from those identities on restart. No original render inputs are needed. Keep the EmDash revision, project and plugin storage together. There is no recovery from deletion or rollback of the database itself.
+- Workspace links the Design first. A failure before the comparison is stored can leave a plain Design link. Retry with identical inputs. Canvas checks the stored bytes before confirming. Concurrent different first saves cannot replace each other. Use another project or Design revision for a different pair. Each project starts with its own placements. Unlinking hides the board and preserves the source. Reopening never reattaches a removed link.
+- The [browser test](test/resume.test.js) uses two Chromium contexts, the pinned Workspace picker, the real StoreHero renderer and a new process on the same SQLite file. Its [loopback host](test/board/project-host.js) is a synthetic example with one Design per project. The [storage tests](test/board/project-cases.js) run on SQLite and local D1. The bounded [project model](docs/tla/Project.tla) exercises competing saves, lost replies, unlinking and restart under atomic storage operations. Permission checks are per request. The model does not simulate revocation in the middle of a database operation.

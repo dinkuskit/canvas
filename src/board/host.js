@@ -1,3 +1,4 @@
+import { projectComparison } from "./project.js";
 import { comparison } from "./session.js";
 
 // One immutable comparison per URL. Mount inside the merchant's authenticated
@@ -8,6 +9,24 @@ export function boardHost({ origin, db, pair, member, previews }) {
   if ([...documents.values()].some(doc => typeof doc !== "string" || !doc)) {
     throw new Error("Missing preview");
   }
+  const board = { sync, member, preview: id => documents.get(id) };
+  return transport(origin, () => board);
+}
+
+// Save is a trusted server operation, never a browser-supplied pair or HTML.
+export function projectBoard(options) {
+  const { save, resolve } = projectComparison(options);
+  return { save, handle: transport(options.origin, resolve) };
+}
+
+const deniedErrors = new Set([
+  "Access denied",
+  "Resource unavailable",
+  "Project unavailable",
+  "Comparison unavailable",
+]);
+
+function transport(origin, resolve) {
   const headers = { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" };
   const deny = status => new Response(null, { status, headers });
 
@@ -28,14 +47,15 @@ export function boardHost({ origin, db, pair, member, previews }) {
       return deny(400);
     }
     try {
+      const { sync, member, preview } = await resolve(request);
       const state = await sync(db => member(request, db), change);
       // Never spread option records into the browser response.
       const cards = state.cards.map(({ id, by, label, version, x, y }) => ({
-        id, by, label, version, x, y, preview: includePreviews ? documents.get(id) : undefined,
+        id, by, label, version, x, y, preview: includePreviews ? preview(id) : undefined,
       }));
       return Response.json({ ...state, cards }, { headers });
     } catch (error) {
-      if (error?.message === "Access denied") return deny(403);
+      if (deniedErrors.has(error?.message)) return deny(403);
       if (error?.message === "Invalid position" || error?.message === "Unknown placement") return deny(400);
       return deny(503);
     }

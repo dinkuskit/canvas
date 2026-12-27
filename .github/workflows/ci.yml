@@ -57,6 +57,25 @@ jobs:
           sparse-checkout: |
             /starter/seed/seed.json
             /starter/src/features/store-shell/blocks/HomeOpener.astro
+      - name: Read the native StoreHero and seed
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: dinkuskit/template-store
+          ref: 05c8bf544e014290d0f408d2185a5a43bf4526f5
+          persist-credentials: false
+          path: runs/store
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /starter/seed/seed.json
+            /starter/src/features/store-shell/blocks/StoreHero.astro
+      - name: Read the Workspace project picker and repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: dinkuskit/workspace
+          ref: 6578c85dac30dddb0061e804aecd795361c02eb6
+          persist-credentials: false
+          path: runs/workspace
+          sparse-checkout: src
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version-file: .nvmrc

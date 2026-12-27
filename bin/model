@@ -3,5 +3,7 @@ set -eu
 mkdir -p runs
 java -XX:+UseParallelGC -cp "${TLA2TOOLS_JAR:?Set TLA2TOOLS_JAR to the verified TLC jar}" tlc2.TLC \
   -workers 1 -metadir runs/states -config docs/tla/Canvas.cfg docs/tla/Canvas.tla
+java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC \
+  -workers 1 -metadir runs/project-states -config docs/tla/Project.cfg docs/tla/Project.tla
 exec java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC \
   -workers 1 -metadir runs/placement-states -config docs/tla/Placements.cfg docs/tla/Placements.tla
