@@ -130,14 +130,17 @@ export async function mountEditor(root, port, ref, onSaved) {
         select.disabled = !rejection;
         return;
       }
+      // A confirmed revision belongs to the host even if the next read fails.
+      root.dispatchEvent(new CustomEvent("design-saved", { detail: { ...resource } }));
+      let pickerFailed = false;
+      try {
+        await onSaved?.({ ...resource }, reviewId);
+      } catch {
+        pickerFailed = true;
+      }
       view = await port.open(resource);
       show(view.historical ? "Saved revision · A newer version exists" : "Draft saved · Your live page is unchanged");
-      root.dispatchEvent(new CustomEvent("design-saved", { detail: resource }));
-      try {
-        await onSaved?.(resource, reviewId);
-      } catch {
-        status.textContent = "Draft saved. Reopen the project picker to link it.";
-      }
+      if (pickerFailed) status.textContent = "Draft saved. Reopen the project picker to link it.";
     } catch {
       show("Draft saved. Check your access and reopen the design.");
       select.disabled = true;

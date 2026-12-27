@@ -17,7 +17,8 @@ export function mountBoard(root, sync, onPreview) {
   const [compare, minus, plus, center] = root.querySelectorAll("button");
   const nodes = new Map();
   let scale = 1, left = 0, top = 0;
-  let drag, busy, waiting, stopped, initialized;
+  const waiting = [];
+  let drag, busy, stopped, initialized, conflict;
   let cards = [];
 
   function place(node, card) {
@@ -87,7 +88,9 @@ export function mountBoard(root, sync, onPreview) {
     frame.title = card.label;
     frame.srcdoc = card.preview;
     node.querySelector("s").textContent = original;
-    node.querySelector("button").onclick = () => {
+    const remove = node.querySelector("button");
+    remove.onclick = () => {
+      remove.disabled = true;
       const { version } = cards.find(item => item.id === card.id);
       submit({ id: card.id, version, remove: true });
     };
@@ -113,7 +116,7 @@ export function mountBoard(root, sync, onPreview) {
   }
 
   function submit(change) {
-    if (busy) waiting ??= change;
+    if (busy) waiting.push(change);
     else refresh(change);
   }
 
@@ -122,11 +125,15 @@ export function mountBoard(root, sync, onPreview) {
     busy = true;
     try {
       const state = await sync(change);
-      if (stopped || drag || waiting) return;
+      if (stopped || drag) return;
+      conflict ||= state.conflict;
+      if (waiting.length) return;
       const changed = !initialized || cards.length !== state.cards.length || !nodes.size;
       cards = state.cards;
       for (const [id, node] of nodes) {
-        if (!cards.some(card => card.id === id)) {
+        if (cards.some(card => card.id === id)) {
+          node.querySelector("button").disabled = false;
+        } else {
           node.remove();
           nodes.delete(id);
         }
@@ -140,11 +147,14 @@ export function mountBoard(root, sync, onPreview) {
       if (!initialized) reset();
       else if (changed || change || !root.classList.contains("comparing")) layout();
       initialized = true;
-      if (state.conflict) status.textContent = "Moved elsewhere · synced";
+      if (conflict) status.textContent = "Moved elsewhere · synced";
       else if (change || !status.textContent.includes("elsewhere")) status.textContent = "Connected";
+      conflict = false;
     } catch {
       if (stopped) return;
-      drag = waiting = null;
+      drag = null;
+      conflict = false;
+      waiting.length = 0;
       cards = [];
       plane.replaceChildren();
       nodes.clear();
@@ -153,16 +163,12 @@ export function mountBoard(root, sync, onPreview) {
       status.textContent = "Disconnected · retrying";
     } finally {
       busy = false;
-      if (waiting) {
-        const next = waiting;
-        waiting = null;
-        refresh(next);
-      }
+      if (waiting.length) refresh(waiting.shift());
     }
   }
 
   main.onpointerdown = event => {
-    if (waiting || drag || event.target.closest("button") || !event.isPrimary) return;
+    if (waiting.length || drag || event.target.closest("button") || !event.isPrimary) return;
     const node = event.target.closest("article");
     const card = !root.classList.contains("comparing") && cards.find(item => nodes.get(item.id) === node);
     drag = { pointer: event.pointerId, node, card, x: event.clientX, y: event.clientY, left, top };
@@ -196,6 +202,7 @@ export function mountBoard(root, sync, onPreview) {
   refresh();
   return () => {
     stopped = true;
+    waiting.length = 0;
     clearInterval(timer);
     root.replaceChildren();
   };

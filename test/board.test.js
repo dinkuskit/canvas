@@ -146,3 +146,45 @@ test("two editors compare pinned alternatives, move, reconnect and unlink", asyn
   assert.equal((await pages.findById("pages", page.id)).liveRevisionId, pair.resource.revision);
   assert.deepEqual(await archive(), pair);
 });
+
+test("both remove clicks survive a pending board poll in click order", async t => {
+  const { db, connect, page, user } = await store(t);
+  const pair = await alternatives(connect, page);
+  const previews = await renderOptions(pair);
+  const sync = comparison({ db, pair });
+  const member = () => ({ ...user, name: "Mira" });
+  const changes = [];
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const tab = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+  tab.setDefaultTimeout(5000);
+  await tab.route("**/*", route => route.abort());
+  await tab.exposeFunction("syncBoard", async change => {
+    if (change) changes.push(change);
+    const state = await sync(member, change);
+    for (const card of state.cards) card.preview = previews[card.id];
+    return state;
+  });
+  await tab.setContent('<div id="root"></div>');
+  await tab.addStyleTag({ path: "src/board/view.css" });
+  await tab.addScriptTag({ type: "module", content: await readFile("src/board/view.js", "utf8") + `
+    let polls = 0;
+    mountBoard(document.querySelector("#root"), async change => {
+      if (!change && ++polls === 2) await new Promise(resolve => { window.releasePoll = resolve; });
+      const state = await syncBoard(change);
+      if (polls === 3) window.drained = true;
+      return state;
+    });
+  ` });
+  await tab.waitForFunction(() => window.releasePoll);
+  const remove = tab.getByRole("button", { name: "Remove card" });
+  await remove.nth(0).click();
+  await remove.nth(1).click();
+  assert.deepEqual(changes, []);
+  await tab.evaluate(() => window.releasePoll());
+  await tab.waitForFunction(() => window.drained);
+  assert.deepEqual(changes, pair.options.map(({ id }) => ({ id, version: null, remove: true })));
+  assert.equal(await tab.locator("article").count(), 0);
+  assert.deepEqual((await sync(member)).cards, []);
+  assert.equal((await connect().open()).draft, false);
+});

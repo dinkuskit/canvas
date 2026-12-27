@@ -124,16 +124,17 @@ test("preview and save distinguish safe rejections, unknown writes and confirmed
   const tab = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   tab.setDefaultTimeout(5000);
   await tab.route("**/*", route => route.abort());
-  let mode, lookups = 0;
+  let mode, lookups = 0, saveCalls = 0;
   await tab.exposeFunction("openDesign", ref => {
-    if (ref && mode === "reopen") throw new Error("Private host error");
+    if (ref && mode.endsWith("reopen")) throw new Error("Private host error");
     return connect().open(ref);
   });
   await tab.exposeFunction("reviewHeadline", (...args) => connect().review(...args));
   await tab.exposeFunction("saveDraft", async review => {
+    saveCalls++;
     if (mode === "unknown") throw new Error("Private host error");
     const saved = await connect({ coEditing: mode === "room" }).save(review);
-    if (mode === "lost") throw new Error("Response lost");
+    if (mode.startsWith("lost")) throw new Error("Response lost");
     return saved;
   });
   await tab.exposeFunction("lookup", id => { lookups++; return connect().outcome(id); });
@@ -142,11 +143,18 @@ test("preview and save distinguish safe rejections, unknown writes and confirmed
   const original = await connect().open();
   const input = tab.getByLabel("Headline", { exact: true });
   const tap = name => tab.getByRole("button", { name, exact: true }).tap();
-  for (mode of ["room", "unknown", "lost", "reopen"]) {
+  for (mode of ["room", "unknown", "lost", "reopen", "lost-reopen"]) {
     await tab.setContent(await render(page.data.layout));
     await tab.addScriptTag({ type: "module", content: editor + `
       const root = document.querySelector("[data-canvas]");
-      await mountEditor(root, { open: openDesign, review: reviewHeadline, save: saveDraft, outcome: lookup });
+      window.delivery = [];
+      root.addEventListener("design-saved", event => window.delivery.push(["saved", event.detail]));
+      const open = ref => {
+        if (ref) window.delivery.push(["reopen", ref]);
+        return openDesign(ref);
+      };
+      const onSaved = (design, reviewId) => window.delivery.push(["picker", design, reviewId]);
+      await mountEditor(root, { open, review: reviewHeadline, save: saveDraft, outcome: lookup }, undefined, onSaved);
     ` });
     await tab.locator(".canvas-headline").tap();
     if (mode === "room") {
@@ -172,14 +180,24 @@ test("preview and save distinguish safe rejections, unknown writes and confirmed
       assert.match(text, /Save unconfirmed/);
       assert.ok(await tab.locator(".canvas-headline").isDisabled());
     }
-    if (mode === "room" || mode === "unknown") assert.deepEqual(await connect().open(), original);
-    else {
-      assert.equal((await connect().open()).headline, "A fresh start " + mode);
+    const delivery = await tab.evaluate(() => window.delivery);
+    const current = await connect().open();
+    if (mode === "room" || mode === "unknown") {
+      assert.deepEqual(current, original);
+      assert.deepEqual(delivery, []);
+    } else {
+      assert.equal(current.headline, "A fresh start " + mode);
+      const reviewId = delivery[1]?.[2];
+      assert.deepEqual(delivery, [
+        ["saved", current.resource], ["picker", current.resource, reviewId], ["reopen", current.resource],
+      ]);
+      assert.deepEqual(await connect().outcome(reviewId), current.resource);
       assert.match(text, /Draft saved/);
-      if (mode === "reopen") assert.match(text, /reopen/i);
+      if (mode.endsWith("reopen")) assert.match(text, /reopen/i);
     }
   }
-  assert.equal(lookups, 3);
+  assert.equal(lookups, 4);
+  assert.equal(saveCalls, 5);
 });
 
 test("a board choice needs a separate human save and hands off its exact review", async t => {
