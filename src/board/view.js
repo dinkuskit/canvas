@@ -31,11 +31,10 @@ export function mountBoard(root, sync, onPreview) {
     root.querySelector("output").textContent = Math.round(scale * 100) + "%";
   }
 
-  function zoom(amount) {
+  function zoom(amount, x = main.clientWidth / 2, y = main.clientHeight / 2, dx = 0, dy = 0) {
     const next = Math.max(.25, Math.min(2, scale * amount));
-    const x = main.clientWidth / 2, y = main.clientHeight / 2;
-    left = x - (x - left) * next / scale;
-    top = y - (y - top) * next / scale;
+    left = x + dx - (x - left) * next / scale;
+    top = y + dy - (y - top) * next / scale;
     scale = next;
     camera();
   }
@@ -125,9 +124,9 @@ export function mountBoard(root, sync, onPreview) {
     busy = true;
     try {
       const state = await sync(change);
-      if (stopped || drag) return;
+      if (stopped) return;
       conflict ||= state.conflict;
-      if (waiting.length) return;
+      if (drag || waiting.length) return;
       const changed = !initialized || cards.length !== state.cards.length || !nodes.size;
       cards = state.cards;
       for (const [id, node] of nodes) {
@@ -147,12 +146,13 @@ export function mountBoard(root, sync, onPreview) {
       if (!initialized) reset();
       else if (changed || change || !root.classList.contains("comparing")) layout();
       initialized = true;
-      if (conflict) status.textContent = "Moved elsewhere · synced";
+      if (!cards.length) status.textContent = "No cards · originals kept";
+      else if (conflict) status.textContent = "Moved elsewhere · synced";
       else if (change || !status.textContent.includes("elsewhere")) status.textContent = "Connected";
       conflict = false;
     } catch {
       if (stopped) return;
-      drag = null;
+      cancelGesture();
       conflict = false;
       waiting.length = 0;
       cards = [];
@@ -167,16 +167,53 @@ export function mountBoard(root, sync, onPreview) {
     }
   }
 
+  const pointers = new Map();
+  function cancelGesture() {
+    pointers.clear();
+    drag = null;
+    layout();
+  }
+  function span() {
+    const [a, b] = pointers.values();
+    const rect = main.getBoundingClientRect();
+    return {
+      x: (a.clientX + b.clientX) / 2 - rect.left,
+      y: (a.clientY + b.clientY) / 2 - rect.top,
+      distance: Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)),
+    };
+  }
+  main.onwheel = event => {
+    event.preventDefault();
+    if (drag) return;
+    const rect = main.getBoundingClientRect();
+    const units = event.deltaMode === 0 ? 1 : 16;
+    zoom(Math.exp(-event.deltaY * units * .002), event.clientX - rect.left, event.clientY - rect.top);
+  };
   main.onpointerdown = event => {
-    if (waiting.length || drag || event.target.closest("button") || !event.isPrimary) return;
+    if (waiting.length || pointers.size >= 2 || event.target.closest("button") || event.button !== 0) return;
+    pointers.set(event.pointerId, event);
+    main.setPointerCapture(event.pointerId);
+    if (pointers.size === 2) {
+      // A second finger takes over the camera. Never commit the tentative drag.
+      if (drag.card) place(drag.node, drag.card);
+      drag = { pinch: span() };
+      return;
+    }
     const node = event.target.closest("article");
     const card = !root.classList.contains("comparing") && cards.find(item => nodes.get(item.id) === node);
-    drag = { pointer: event.pointerId, node, card, x: event.clientX, y: event.clientY, left, top };
-    main.setPointerCapture(event.pointerId);
+    drag = { node, card, x: event.clientX, y: event.clientY, left, top };
   };
   main.onpointermove = event => {
-    if (drag?.pointer !== event.pointerId) return;
+    if (!pointers.has(event.pointerId)) return;
+    pointers.set(event.pointerId, event);
+    if (drag.pinch) {
+      const prev = drag.pinch;
+      const next = drag.pinch = span();
+      zoom(next.distance / prev.distance, prev.x, prev.y, next.x - prev.x, next.y - prev.y);
+      return;
+    }
     const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+    if (Math.hypot(dx, dy) < 5 && !drag.change && drag.card) return;
     if (!drag.card) {
       left = drag.left + dx;
       top = drag.top + dy;
@@ -187,23 +224,57 @@ export function mountBoard(root, sync, onPreview) {
       place(drag.node, drag.change);
     }
   };
-  main.onlostpointercapture = () => {
-    if (!drag) return;
-    drag = null;
-    layout();
+  main.onpointercancel = main.onlostpointercapture = event => {
+    if (pointers.has(event.pointerId)) cancelGesture();
   };
   main.onpointerup = event => {
-    if (drag?.pointer !== event.pointerId) return;
+    if (!pointers.delete(event.pointerId)) return;
+    if (pointers.size) {
+      const [remaining] = pointers.values();
+      drag = { x: remaining.clientX, y: remaining.clientY, left, top };
+      return;
+    }
     const { change } = drag;
     drag = null;
     if (change) submit(change);
   };
+  const resize = new ResizeObserver(() => {
+    if (initialized && !drag && root.classList.contains("comparing")) layout();
+  });
+  resize.observe(main);
   const timer = setInterval(() => refresh(), 650);
   refresh();
   return () => {
     stopped = true;
     waiting.length = 0;
+    resize.disconnect();
     clearInterval(timer);
     root.replaceChildren();
+  };
+}
+
+// The endpoint and its option documents are immutable for this mount.
+export function connectBoard(endpoint) {
+  const documents = new Map();
+  return async change => {
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ change, includePreviews: !documents.size }),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok) throw new Error("Board unavailable");
+      const state = await response.json();
+      for (const card of state.cards) {
+        if (card.preview) documents.set(card.id, card.preview);
+        card.preview = documents.get(card.id);
+        if (!card.preview) throw new Error("Missing preview");
+      }
+      return state;
+    } catch (error) {
+      documents.clear();
+      throw error;
+    }
   };
 }

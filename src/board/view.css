@@ -39,3 +39,9 @@
 .board article span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .board article button { flex-shrink:0 }
 .board[hidden] { display:none }
+.board main { min-height:0; overscroll-behavior:contain }
+.board article:focus-within { outline:3px solid #246958; outline-offset:3px }
+.board article:active { box-shadow:0 14px 36px #19322e30,0 0 0 2px #397866 }
+.board article strong { white-space:nowrap }
+.board footer { flex-wrap:wrap }
+.board [role=status] { font-variant-numeric:tabular-nums }
