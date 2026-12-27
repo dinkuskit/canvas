@@ -20,7 +20,11 @@ function snapshot({ resource, block, base, options }, previews) {
     const choice = { id, headline, label, by };
     if (target !== undefined) {
       const { design, base, before, blockKey, blockType, blockVersion, field } = target;
-      choice.target = { design, base, before, blockKey, blockType, blockVersion, field };
+      choice.target = {
+        design, base, before, blockKey, field,
+        ...(Object.hasOwn(target, "blockType") && { blockType }),
+        ...(Object.hasOwn(target, "blockVersion") && { blockVersion }),
+      };
     }
     return choice;
   });

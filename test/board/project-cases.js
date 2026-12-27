@@ -14,9 +14,10 @@ export async function projectCases({ db, connect, user, page }) {
   const ws = projects(db, action => action === "edit" ? edit : view, async ref => !!await connect().open(ref));
   const projectId = await ws.create("Weekend collection");
   const other = await ws.create("Independent");
+  const allowedIds = [projectId, other];
   const member = (request, _, id, ids) => {
     assert.deepEqual(ids, ["weekend", "daily"]);
-    return allowed && edit && [projectId, other].includes(id) &&
+    return allowed && edit && allowedIds.includes(id) &&
       { ...user, id: request.headers.get("editor"), name: "Editor" };
   };
   const options = { db, origin, resource, projectId, member, workspace: () => ws };
@@ -93,4 +94,36 @@ export async function projectCases({ db, connect, user, page }) {
   await storage.put(key, saved);
   assert.equal((await projectBoard(options).handle(request())).status, 403);
   await assert.rejects(save(), /unavailable/);
+
+  // Legacy home_opener v1 targets omit blockType and blockVersion together.
+  const legacyId = await ws.create("Legacy opener");
+  allowedIds.push(legacyId);
+  const legacyPair = {
+    ...pair,
+    options: pair.options.map(option => ({
+      ...option,
+      target: {
+        design: resource, base: pair.base, blockKey: pair.block,
+        field: "headline", before: pair.original,
+      },
+    })),
+  };
+  const legacyBoard = projectBoard({ ...options, projectId: legacyId });
+  assert.deepEqual(await legacyBoard.save(request(), legacyPair, previews), resource);
+  assert.equal((await read(projectBoard({ ...options, projectId: legacyId }))).cards.length, 2);
+
+  // Explicit undefined properties must remain present and fail validation.
+  const invalidId = await ws.create("Explicit undefined target");
+  allowedIds.push(invalidId);
+  const invalidPair = {
+    ...legacyPair,
+    options: legacyPair.options.map(option => ({
+      ...option,
+      target: { ...option.target, blockType: undefined, blockVersion: undefined },
+    })),
+  };
+  await assert.rejects(
+    projectBoard({ ...options, projectId: invalidId }).save(request(), invalidPair, previews),
+    /Invalid comparison/
+  );
 }
