@@ -107,4 +107,23 @@ test("local D1", async t => {
     assert.equal(current.liveRevisionId, page.liveRevisionId);
     assert.deepEqual(current.data, page.data);
   });
+
+  await t.test("a withdrawn option leaves no revision or receipt", async () => {
+    const { resource: design, base, headline: before } = await phone.open();
+    const target = { design, base, before, blockKey: "store-home-opener", field: "headline" };
+    const choice = { id: "a", label: "Option A", by: "Mira", headline: "Local favorites", target };
+    let allowed = true;
+    const editor = connect({ db: session, resolveOption: () => allowed ? choice : null });
+    const count = (await history()).length;
+    const review = await editor.reviewOption(base, choice.id);
+    allowed = false;
+    await assert.rejects(editor.save(review));
+    assert.equal(await editor.outcome(review.id), null);
+    assert.equal((await history()).length, count);
+    allowed = true;
+    const confirmed = await editor.reviewOption(base, choice.id);
+    const saved = await editor.save(confirmed);
+    assert.deepEqual(await connect().outcome(confirmed.id), saved);
+    assert.equal((await history()).length, count + 1);
+  });
 });

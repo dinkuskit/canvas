@@ -1,6 +1,6 @@
 // The host supplies trusted, sandboxed preview documents keyed by option ID.
 // No content writes or proposal approvals are exposed on this surface.
-export function mountBoard(root, sync) {
+export function mountBoard(root, sync, onPreview) {
   root.classList.add("board");
   root.innerHTML = `
     <header><strong>Canvas</strong><span>Home / Headline</span><aside></aside></header>
@@ -94,6 +94,23 @@ export function mountBoard(root, sync) {
       const { version } = cards.find(item => item.id === card.id);
       submit({ id: card.id, version, remove: true });
     };
+    if (onPreview) {
+      const preview = document.createElement("button");
+      preview.className = "preview-option";
+      preview.textContent = "Preview";
+      preview.setAttribute("aria-label", "Preview " + card.label);
+      preview.onclick = async () => {
+        preview.disabled = true;
+        try {
+          if (await onPreview(card.id) === false) preview.textContent = "Retry preview";
+        } catch {
+          preview.textContent = "Retry preview";
+        } finally {
+          preview.disabled = false;
+        }
+      };
+      node.querySelector("div").append(preview);
+    }
     nodes.set(card.id, node);
     plane.append(node);
   }
@@ -121,7 +138,10 @@ export function mountBoard(root, sync) {
           nodes.delete(id);
         }
       }
-      for (const card of cards) if (!nodes.has(card.id)) create(card, state.original);
+      for (const card of cards) {
+        if (!nodes.has(card.id)) create(card, state.original);
+        if (onPreview) nodes.get(card.id).querySelector(".preview-option").hidden = !state.current;
+      }
       root.querySelector("aside").textContent = state.people.join(" · ");
       root.querySelector("b").textContent = `Base ${state.revision.slice(-7)} · ${state.current ? "Unpublished options" : "Earlier options"}`;
       if (!initialized) reset();

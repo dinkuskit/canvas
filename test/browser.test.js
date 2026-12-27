@@ -1,3 +1,5 @@
+import { comparison } from "../src/board/session.js";
+import { renderOptions } from "./board/render.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
@@ -151,7 +153,8 @@ test("preview and save distinguish safe rejections, unknown writes and confirmed
         if (ref) window.delivery.push(["reopen", ref]);
         return openDesign(ref);
       };
-      await mountEditor(root, { open, review: reviewHeadline, save: saveDraft, outcome: lookup });
+      const onSaved = (design, reviewId) => window.delivery.push(["picker", design, reviewId]);
+      await mountEditor(root, { open, review: reviewHeadline, save: saveDraft, outcome: lookup }, undefined, onSaved);
     ` });
     await tab.locator(".canvas-headline").tap();
     if (mode === "room") {
@@ -184,11 +187,99 @@ test("preview and save distinguish safe rejections, unknown writes and confirmed
       assert.deepEqual(delivery, []);
     } else {
       assert.equal(current.headline, "A fresh start " + mode);
-      assert.deepEqual(delivery, [["saved", current.resource], ["reopen", current.resource]]);
+      const reviewId = delivery[1]?.[2];
+      assert.deepEqual(delivery, [
+        ["saved", current.resource], ["picker", current.resource, reviewId], ["reopen", current.resource],
+      ]);
+      assert.deepEqual(await connect().outcome(reviewId), current.resource);
       assert.match(text, /Draft saved/);
       if (mode.endsWith("reopen")) assert.match(text, /reopen/i);
     }
   }
   assert.equal(lookups, 4);
   assert.equal(saveCalls, 5);
+});
+
+test("a board choice needs a separate human save and hands off its exact review", async t => {
+  const { connect, page, pages, db, user } = await store(t);
+  const { resource, base, headline: before } = await connect().open();
+  const option = { id: "idea", label: "Option B", by: "Pi fixture", headline: "Made for the weekend" };
+  const target = { design: resource, base, before, blockKey: "store-home-opener", field: "headline" };
+  const pair = { resource, base, original: before, layout: page.data.layout, block: target.blockKey,
+    options: [{ id: "mine", label: "Option A", by: "Mira", headline: "Small joys" }, option] };
+  const sync = comparison({ db, pair });
+  const previews = await renderOptions(pair);
+  let allowed = true, rooms = true, saves = 0;
+  const editor = () => connect({
+    coEditing: rooms,
+    resolveOption: id => {
+      const choice = pair.options.find(o => o.id === id);
+      return allowed && choice && { ...choice, target };
+    },
+  });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const tab = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  tab.setDefaultTimeout(5000);
+  await tab.route("**/*", r => r.abort());
+  await tab.exposeFunction("syncBoard", async () => {
+    const state = await sync(() => ({ ...user, name: "Mira" }));
+    for (const card of state.cards) card.preview = previews[card.id];
+    return state;
+  });
+  await tab.exposeFunction("openDesign", ref => editor().open(ref));
+  await tab.exposeFunction("reviewOption", (base, id) => editor().reviewOption(base, id));
+  await tab.exposeFunction("saveDraft", async review => {
+    saves++;
+    await editor().save(review);
+    throw new Error("Lost response");
+  });
+  await tab.exposeFunction("outcome", id => editor().outcome(id));
+  await tab.setContent(await render(page.data.layout));
+  await tab.addStyleTag({ path: "src/board/view.css" });
+  await tab.addScriptTag({ type: "module", content: await readFile("src/board/view.js", "utf8") +
+    await readFile("src/editor.js", "utf8") + `
+      const root = document.querySelector("[data-canvas]");
+      const board = document.body.appendChild(document.createElement("div"));
+      const port = { open: openDesign, reviewOption, save: saveDraft, outcome };
+      const editor = await mountEditor(root, port, undefined, (design, reviewId) => {
+        window.saved = { design, reviewId };
+        throw new Error("Picker offline");
+      });
+      root.hidden = true;
+      const stop = mountBoard(board, syncBoard, async id => {
+        const ready = await editor.previewOption(id);
+        if (ready) { board.hidden = true; root.hidden = false; }
+        return ready;
+      });
+      window.back = () => { board.hidden = false; root.hidden = true; };
+    ` });
+  await tab.getByRole("button", { name: "Compare", exact: true }).tap();
+  const choose = () => tab.getByRole("button", { name: "Preview Option B" }).tap();
+  await choose();
+  await tab.getByText(/Proposal only/).waitFor();
+  assert.equal(await tab.getByRole("button", { name: "Save draft" }).count(), 0);
+  await tab.getByRole("button", { name: "Dismiss" }).tap();
+  await tab.evaluate(() => window.back());
+  rooms = false;
+  allowed = false;
+  await choose();
+  await tab.getByText("Retry preview").waitFor();
+  allowed = true;
+  await choose();
+  await tab.getByText(/Option B · Pi fixture/).waitFor();
+  assert.equal(await tab.locator(".canvas-review strong").innerText(), option.headline);
+  assert.deepEqual(await editor().open(), await connect().open(resource));
+  assert.equal(saves, 0);
+  await tab.screenshot({ path: "runs/option-preview.png" });
+  await tab.getByRole("button", { name: "Save draft" }).tap();
+  await tab.getByText(/Draft saved.*picker/).waitFor();
+  const { design, reviewId } = await tab.evaluate(() => window.saved);
+  assert.deepEqual(await editor().outcome(reviewId), design);
+  assert.equal((await editor().open(design)).headline, option.headline);
+  const current = await pages.findById("pages", page.id);
+  assert.equal(current.draftRevisionId, design.revision);
+  assert.equal(current.liveRevisionId, page.liveRevisionId);
+  assert.deepEqual(current.data, page.data);
+  assert.equal(saves, 1);
 });

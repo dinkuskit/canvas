@@ -50,6 +50,24 @@ The host supplies the immutable base layout, pinned Design and headline alternat
 
 The option attributed to Pi is a labeled fixture. There is no provider call or AI approval in this prototype. A human must separately review and save through the same draft operation. Publishing stays in EmDash.
 
+### Preview an option
+
+Import `mountBoard` from `@dinkuskit/canvas/board` and its styles from `@dinkuskit/canvas/board.css`. Use separate roots for the board and the rendered page.
+
+```js
+const editor = await mountEditor(pageRoot, port, ref, onSaved);
+const stop = mountBoard(boardRoot, sync, id => editor.previewOption(id));
+```
+
+Provide `port.reviewOption(base, id)` through the same authenticated transport. Only the option ID and current base travel from the browser. The host supplies `resolveOption(id)` to `canvas`. On preview and again at save, check the current user's access to this board and option, the intended Design and any required proposal approval. Return an immutable merchant-owned choice or deny access.
+
+```js
+{ id, by, label, headline,
+  target: { design, base, blockKey: "store-home-opener", field: "headline", before } }
+```
+
+Canvas compares the target with the current Home revision and shows the author and proposed text. A preview writes no draft. Room-enabled stores can only preview. On standalone stores the human must choose **Save draft**. Keep the review ID privately for recovery. The optional `onSaved(design, reviewId)` runs once after confirmation, before reopening. A failed reopen does not discard the receipt. The host must still check current permissions when linking or opening a Design. A project picker can retry linking via the receipt without invoking save again. Omit these callbacks for manual editing.
+
 ## Native editing coverage
 
 The browser fixture exercises native Edit mode on a top-level title before importing Canvas. A nested block headline instead uses a revision-guarded layout update. Tests verify stale writes in both directions. The fixture imports internal toolbar and save modules from the pinned EmDash build. It exercises the installed implementation through a local bridge and supplies synthetic identities.

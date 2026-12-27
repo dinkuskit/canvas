@@ -6,6 +6,7 @@ function guidance(error) {
     case "Use the native editor while co-editing is available.":
     case "Page changed. Reopen the design.":
     case "Page changed, access revoked or review changed. Reopen the design.":
+    case "Option changed. Reopen the board.":
     case "Review changed. Try again.":
       return message;
     case "Review expired or changed": return "Review expired or changed. Preview the headline again.";
@@ -16,7 +17,7 @@ function guidance(error) {
 
 // Attach to a dedicated, server-rendered preview of the merchant's Home page.
 // The supplied port calls only the authenticated Canvas operations.
-export async function mountEditor(root, port, ref) {
+export async function mountEditor(root, port, ref, onSaved) {
   // The host binds each rendered block to its stored _key. Static fallbacks
   // and visually identical siblings must never become the editing target.
   const targets = root.querySelectorAll('[data-canvas-block="store-home-opener"]');
@@ -61,7 +62,7 @@ export async function mountEditor(root, port, ref) {
 
   function start() {
     if (busy || view.historical) return;
-    input.value = pending?.headline ?? view.headline;
+    input.value = pending?.option ? view.headline : pending?.headline ?? view.headline;
     pending = undefined;
     review.hidden = true;
     form.hidden = false;
@@ -69,30 +70,46 @@ export async function mountEditor(root, port, ref) {
     input.focus();
   }
 
-  select.onclick = edit.onclick = start;
+  select.onclick = start;
   cancel.onclick = () => show("Changes canceled. Select the headline to edit.");
-  form.onsubmit = async event => {
+  form.onsubmit = event => {
     event.preventDefault();
-    if (busy) return;
+    return previewChange(() => port.review(view.base, input.value));
+  };
+
+  async function previewChange(request) {
+    if (busy || view.historical || select.disabled) return false;
     busy = true;
     preview.disabled = cancel.disabled = input.disabled = true;
+    review.hidden = true;
     try {
-      pending = await port.review(view.base, input.value);
+      pending = await request();
       select.textContent = pending.headline;
       review.querySelector("s").textContent = pending.before;
       review.querySelector("strong").textContent = pending.headline;
+      const source = pending.option ? pending.option.label + " · " + pending.option.by : "Preview";
+      status.textContent = source + (pending.proposalOnly
+        ? " · Proposal only. Continue in the native editor." : " · Your live page stays unchanged");
+      save.hidden = !!pending.proposalOnly;
+      edit.textContent = pending.option ? "Dismiss" : "Edit";
+      edit.onclick = pending.option ? cancel.onclick : start;
       form.hidden = true;
       review.hidden = false;
-      status.textContent = "Preview · Your live page stays unchanged";
-      save.focus();
+      (save.hidden ? edit : save).focus();
+      return true;
     } catch (error) {
+      pending = undefined;
+      select.textContent = view.headline;
       status.textContent = guidance(error) ?? "Could not preview. Check the text or reopen the design.";
+      return false;
     } finally {
       busy = preview.disabled = cancel.disabled = input.disabled = false;
     }
-  };
+  }
+
   save.onclick = async () => {
-    if (busy || !pending) return;
+    if (busy || !pending || pending.proposalOnly) return;
+    const reviewId = pending.id;
     busy = true;
     save.disabled = edit.disabled = true;
     try {
@@ -103,7 +120,7 @@ export async function mountEditor(root, port, ref) {
         rejection = guidance(error);
         // Even a rejected retry can have a receipt from an earlier attempt.
         try {
-          resource = await port.outcome(pending.id);
+          resource = await port.outcome(reviewId);
         } catch {
           // A failed lookup cannot confirm a write.
         }
@@ -115,8 +132,15 @@ export async function mountEditor(root, port, ref) {
       }
       // A confirmed revision belongs to the host even if the next read fails.
       root.dispatchEvent(new CustomEvent("design-saved", { detail: { ...resource } }));
+      let pickerFailed = false;
+      try {
+        await onSaved?.({ ...resource }, reviewId);
+      } catch {
+        pickerFailed = true;
+      }
       view = await port.open(resource);
       show(view.historical ? "Saved revision · A newer version exists" : "Draft saved · Your live page is unchanged");
+      if (pickerFailed) status.textContent = "Draft saved. Reopen the project picker to link it.";
     } catch {
       show("Draft saved. Check your access and reopen the design.");
       select.disabled = true;
@@ -127,4 +151,9 @@ export async function mountEditor(root, port, ref) {
 
   show(view.historical ? "Earlier revision · Read only" :
     view.draft ? "Saved draft · Select the headline to edit" : "Select the headline to edit");
+  return {
+    previewOption(id) {
+      return previewChange(() => port.reviewOption(view.base, id));
+    },
+  };
 }
