@@ -88,6 +88,13 @@ test("two editors compare pinned alternatives, move, reconnect and unlink", asyn
   await phone.getByText("Arrange").tap();
   await phone.getByText("Compare", { exact: true }).waitFor();
   await desktop.screenshot({ path: "runs/board-desktop.png" });
+  // Exercise the toolbar in the original touch context before attaching
+  // the low-level input session used only for continuous drag gestures.
+  const initialZoom = parseInt(await phone.locator("output").textContent(), 10);
+  await phone.getByRole("button", { name: "Zoom in", exact: true }).tap();
+  await phone.waitForFunction(start => parseInt(document.querySelector("output").textContent, 10) > start, initialZoom);
+  await phone.getByRole("button", { name: "Center" }).tap();
+  await phone.waitForFunction(start => parseInt(document.querySelector("output").textContent, 10) === start, initialZoom);
   const session = await phone.context().newCDPSession(phone);
   const touch = (type, x, y) => session.send("Input.dispatchTouchEvent", {
     type, touchPoints: type === "touchEnd" ? [] : [{ x, y }],
@@ -106,10 +113,6 @@ test("two editors compare pinned alternatives, move, reconnect and unlink", asyn
   const moved = (await sync(mira)).cards;
   assert.ok(moved[0].x > 0 && moved[0].y > 0);
   assert.equal(moved[1].x, 565);
-  const initialZoom = parseInt(await phone.locator("output").textContent(), 10);
-  await phone.getByLabel("Zoom in").tap();
-  // Touch activation can arrive after tap() resolves. Observe the actual zoom.
-  await phone.waitForFunction(start => parseInt(document.querySelector("output").textContent, 10) > start, initialZoom);
   const before = await phone.locator(".plane").getAttribute("style");
   await touch("touchStart", 300, 160);
   await touch("touchMove", 125, 160);
