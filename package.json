@@ -1,0 +1,32 @@
+{
+  "name": "@dinkuskit/canvas",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24.22.0"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./editor": "./src/editor.js",
+    "./editor.css": "./src/editor.css"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "model": "bin/model"
+  },
+  "dependencies": {
+    "@emdash-cms/auth": "1.8.0",
+    "emdash": "1.8.0",
+    "kysely": "0.29.5",
+    "ulidx": "2.4.1"
+  },
+  "devDependencies": {
+    "@astrojs/compiler-rs": "0.6.0",
+    "@emdash-cms/cloudflare": "1.8.0",
+    "@playwright/test": "1.61.1",
+    "astro": "7.5.3",
+    "miniflare": "5.20261217.1"
+  }
+}

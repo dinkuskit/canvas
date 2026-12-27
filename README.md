@@ -1,0 +1,55 @@
+# DinkusKit Canvas
+
+Select a store's HomeOpener headline on a phone, edit it, compare the preview and save an EmDash draft. Open the saved Design on another device by its exact revision. Publishing stays in the CMS.
+
+This first editor is an embeddable component for a trusted merchant host. It works without Workspace, Pi or MCP. It has no deployment, public write endpoint, Registry installation or model connection.
+
+## Run the proof
+
+Use Node from `.nvmrc`. With a local copy of [template-store](https://github.com/dinkuskit/template-store) at `../template-store` containing the pinned commit, run these commands from Canvas.
+
+```sh
+npm ci --ignore-scripts
+npx playwright install chromium
+mkdir -p runs/template
+git -C ../template-store archive afa24fa6604f7e98beb13bff6bd58246b9a2f301 \
+  starter/seed/seed.json starter/src/features/store-shell/blocks/HomeOpener.astro |
+  tar -xf - -C runs/template
+npm test
+```
+
+The tests migrate disposable SQLite and local workerd D1 databases with EmDash 1.8.0, apply the starter's pages schema, block types and Home seed, compile the original Astro component and render it with Astro's container. A test-only Playwright bridge connects isolated mobile and desktop Chromium contexts to request-scoped operations. Screenshots go into `runs/`. No shopper traffic, account, model or MCP endpoint is involved.
+
+Run `npm run model` with Java and `TLA2TOOLS_JAR` pointing at the checksum-verified TLC 1.7.4 jar from CI. The bounded model interleaves two editors, revocations, replay after disconnect, a native revision change and up to three saves. It checks authorization, base identity, single consumption, receipt correspondence and unchanged live content. The model assumes atomic persistence. Database tests separately exercise rollback.
+
+## Host integration
+
+1. Construct `canvas({ db, storeId, entryId, actor, coEditing })` per authenticated request from `@dinkuskit/canvas`. Resolve the Home page ID in the current store. Supply an EmDash SQLite or D1 database and `actor(db)` that reads current membership and EmDash role for the authenticated session and returns `{ id, storeId, role }`. Keep those bindings server-side. Set `coEditing: false` only when native co-editing is disabled throughout the store. Standalone saves fail closed for missing or enabled co-editing settings and when an EmDash room notifier is installed. An idle room can acquire a writer after a point-in-time check. Use native editing for room-enabled stores. The editor requires both draft read and edit-any permissions. Only published, unscheduled Home pages with a live revision and the unique version-one `store-home-opener` block are supported.
+2. Expose `open(ref?)`, `review(base, headline)`, `save(review)` and `outcome(id)` through the merchant's authenticated, CSRF-protected editor transport. Bind these operations to the human editor. Keep shared caches, public routes, assistants and MCP grants out of this transport. No publication operation is provided.
+3. Render the matching HomeOpener inside a dedicated `data-canvas` preview. Wrap the component directly in `<div data-canvas-block={value._key}>` using the stored block key. Leave static fallback markup unmarked. The editor rejects missing or ambiguous targets even if their text matches. Import `@dinkuskit/canvas/editor.css` and call `mountEditor(root, port, ref?)` from `@dinkuskit/canvas/editor`. Listen to `design-saved` on the root to persist or share the returned reference through the host. The editor emits it once after a confirmed save or recovered receipt, before trying to reopen the revision. The optional [Workspace](https://github.com/dinkuskit/workspace) picker accepts it directly.
+
+```json
+{"v":1,"storeId":"shop","owner":"canvas","kind":"design","id":"homeEntry","revision":"draftRevision"}
+```
+
+The Design identifies this page's visual layout at an exact EmDash revision. Missing or unrelated revisions fail closed. An older revision opens read-only. To recover prior text, preview it against the current base and save a new draft. Removing a Design from a project changes no EmDash content.
+
+## Save boundaries
+
+A review binds the actor, store, entry, block, base, original and proposed text and expires after five minutes. The latest review per editor and page supersedes the previous one. It writes no CMS revision. The explicit save rechecks permission and the exact review, then creates and stages a revision with EmDash's version and revision-pointer checks. The host must resolve current store membership on every request. The database checks that the EmDash account still has the supplied role and is enabled at commit.
+
+The adapter uses the pinned EmDash 1.8 schema. It inserts a revision, conditionally advances the draft pointer, consumes the review and records a receipt in one atomic D1 batch or SQLite transaction. The receipt requires both guarded updates. A missed update triggers a constraint failure inside the batch, rolling back every statement. Recheck these assumptions before upgrading EmDash.
+
+After a lost response, call `outcome(review.id)` before retrying. A later save does not replace that receipt. Reopening requires a retained revision and current access. A disconnect after commit may interrupt cache invalidation and the pruning request. If a save cannot be confirmed, reopen and inspect the current draft.
+
+## Experimental comparison board
+
+The local example in [test/board.test.js](test/board.test.js) connects two authorized browser contexts. Use **Compare** to see the same HomeOpener rendered with two alternative headlines, **Arrange** to move cards, and **Center** to return to the first card. Either editor can remove a card without deleting either alternative. Reconnect restores placements and reloads the alternatives.
+
+The host supplies the immutable base layout, pinned Design and headline alternatives from merchant-owned storage. The example writes them to `runs/board-merchant.json` so they remain readable without Canvas or Pi. Canvas stores placements separately. One in-process coordinator polls for changes, rechecks membership and draft access and expires presence after five seconds. This board is separate from an EmDash entry room. A production host still needs authenticated transport and durable merchant storage.
+
+The option attributed to Pi is a labeled fixture. There is no provider call or AI approval in this prototype. A human must separately review and save through the same draft operation. Publishing stays in EmDash.
+
+## Native editing coverage
+
+The browser fixture exercises native Edit mode on a top-level title before importing Canvas. A nested block headline instead uses a revision-guarded layout update. Tests verify stale writes in both directions. The fixture imports internal toolbar and save modules from the pinned EmDash build. It exercises the installed implementation through a local bridge and supplies synthetic identities.

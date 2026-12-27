@@ -1,0 +1,50 @@
+import { PluginStorageRepository } from "emdash";
+import { canvas } from "../index.js";
+
+// Experimental, one coordinator per comparison. The host supplies immutable,
+// merchant-owned alternatives and resolves current board membership from the
+// session on every call. Entry access is independently checked by Canvas.
+export function comparison({ db, pair, now = Date.now }) {
+  const { resource, base, options } = structuredClone(pair);
+  const { storeId, id: entryId, revision } = resource;
+  const ids = options.map(option => option.id);
+  if (typeof base !== "string" || !base || options.length !== 2 || new Set(ids).size !== 2 ||
+      options.some(o => typeof o.id !== "string" || !/^[a-z0-9-]{1,64}$/.test(o.id) || typeof o.headline !== "string" ||
+        !o.headline.trim() || o.headline.length > 160)) throw new Error("Invalid comparison");
+  const positions = new PluginStorageRepository(db, "dinkus-canvas", "placements", []);
+  const present = new Map();
+
+  return async function sync(member, change) {
+    const user = await member(db);
+    if (!user?.id || user.storeId !== storeId) throw new Error("Access denied");
+    const editor = canvas({ db, storeId, entryId, actor: () => user });
+    const view = await editor.open(resource);
+    const cards = [];
+    let conflict = false;
+    if (change && !ids.includes(change.id)) throw new Error("Unknown placement");
+    for (const [index, option] of options.entries()) {
+      const key = JSON.stringify([storeId, entryId, revision, ...ids, option.id]);
+      let row = await positions.getVersioned(key);
+      if (change && option.id === change.id) {
+        const { x, y, version, remove } = change;
+        if (remove !== true && ![x, y].every(v => Number.isFinite(v) && Math.abs(v) <= 1e6)) {
+          throw new Error("Invalid position");
+        }
+        const point = remove === true ? { removed: true } : { x, y };
+        conflict = row?.value.removed || version !== (row?.revision ?? null) ||
+          !(await positions.compareAndSet(key, version, point)).applied;
+        row = await positions.getVersioned(key);
+      }
+      if (!row?.value.removed) {
+        cards.push({ ...option, ...(row?.value ?? { x: index * 520, y: 0 }), version: row?.revision ?? null });
+      }
+    }
+    const time = now();
+    present.set(user.id, { name: user.name, seen: time });
+    for (const [id, peer] of present) if (time - peer.seen >= 5000) present.delete(id);
+    return {
+      cards, conflict, revision, original: view.headline, current: view.base === base,
+      people: Array.from(present.values(), peer => peer.name),
+    };
+  };
+}
