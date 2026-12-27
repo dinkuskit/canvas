@@ -6,8 +6,7 @@ import { createDialect } from "emdash/db/sqlite";
 import { Role } from "@emdash-cms/auth";
 import { canvas } from "../../src/index.js";
 
-export async function store(t) {
-  const db = new Kysely({ dialect: createDialect({ url: ":memory:" }) });
+export async function store(t, db = new Kysely({ dialect: createDialect({ url: ":memory:" }) })) {
   t.after(() => db.destroy());
   await runMigrations(db);
   const { version, collections, blockTypes, content } = JSON.parse(
@@ -20,8 +19,11 @@ export async function store(t) {
   const pages = new ContentRepository(db);
   const page = await pages.findBySlug("pages", "home");
   const user = { id: "merchant", storeId: "demo", role: Role.EDITOR };
+  await db.insertInto("users").values(["merchant", "other-editor"].map(id => ({
+    id, email: id + "@example.test", role: user.role, email_verified: 1,
+  }))).execute();
   const connect = options => canvas({
-    db, storeId: "demo", entryId: page.id, actor: () => user, ...options,
+    db, storeId: "demo", entryId: page.id, coEditing: false, actor: () => user, ...options,
   });
   return { db, user, connect, pages, page, home };
 }

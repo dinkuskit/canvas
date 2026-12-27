@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { RevisionRepository } from "emdash";
 import { Role } from "@emdash-cms/auth";
+import { checkRollback } from "./d1-cases.js";
 import { store } from "./helpers/store.js";
 
 test("stage only the headline, recover a lost response and reopen the exact prior revision", async t => {
@@ -33,6 +34,7 @@ test("stage only the headline, recover a lost response and reopen the exact prio
   const restore = await laptop.review((await laptop.open()).base, saved.headline);
   await laptop.save(restore);
   assert.equal((await laptop.open()).headline, saved.headline);
+  assert.deepEqual(await laptop.outcome(review.id), design);
   for (const change of [{ storeId: "foreign" }, { id: "other" }, { owner: "pi" }, { revision: "absent" }]) {
     await assert.rejects(laptop.open({ ...design, ...change }), /unavailable/);
   }
@@ -92,4 +94,30 @@ test("a newer review supersedes the old one and historical revisions are read-on
   const history = await editor.open(ref);
   assert.equal(history.headline, "Option two");
   await assert.rejects(editor.review(history.base, "Overwrite"), /Page changed/);
+});
+
+test("SQLite rolls back every partial save, then retries the unconsumed review", async t => {
+  await checkRollback(await store(t));
+});
+
+test("standalone saves require co-editing to be disabled, even if the room is idle", async t => {
+  const { connect } = await store(t);
+  const port = connect();
+  const before = await port.open();
+  const pending = await port.review(before.base, "A private preview");
+  for (const coEditing of [undefined, null, true]) {
+    const guarded = connect({ coEditing });
+    await assert.rejects(guarded.save(pending), /native editor/);
+    assert.equal(await guarded.outcome(pending.id), null);
+    assert.deepEqual(await guarded.open(), before);
+  }
+  const { setRoomNotifier, clearRoomNotifier } = await import("emdash/internal/co-editing/notifications");
+  const notifier = {};
+  setRoomNotifier(notifier);
+  try {
+    await assert.rejects(port.save(pending), /native editor/);
+    assert.deepEqual(await port.open(), before);
+  } finally {
+    clearRoomNotifier(notifier);
+  }
 });

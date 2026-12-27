@@ -1,4 +1,6 @@
+import { commitDraft } from "./draft-commit.js";
 import { ContentRepository, PluginStorageRepository, RevisionRepository } from "emdash";
+import { hasRoomNotifier } from "emdash/internal/co-editing/notifications";
 import { hasPermission } from "@emdash-cms/auth";
 
 const blockKey = "store-home-opener";
@@ -17,23 +19,23 @@ function opener(data) {
 }
 
 function bound(review, saved) {
-  return saved && Object.keys(saved).every(k => saved[k] === review[k]) &&
+  return review && saved && Object.keys(saved).every(k => saved[k] === review[k]) &&
     Object.keys(saved).length === Object.keys(review).length;
 }
 
 // Construct per request. The merchant's host binds the store, Home entry
 // and authenticated actor. Never accept these dependencies from a client.
-export function canvas({ db, storeId, entryId, actor, now = Date.now }) {
+export function canvas({ db, storeId, entryId, actor, coEditing, now = Date.now }) {
   check([storeId, entryId].every(id => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id)));
   const design = { v: 1, storeId, owner: "canvas", kind: "design", id: entryId };
 
   async function authorized(trx) {
     const user = await actor(trx);
-    check(user?.id && user.storeId === storeId && hasPermission(user, "content:read_drafts") &&
+    check(typeof user?.id === "string" && user.id && user.storeId === storeId && hasPermission(user, "content:read_drafts") &&
       hasPermission(user, "content:edit_any"), "Access denied");
     const storage = new PluginStorageRepository(trx, "dinkus-canvas", "reviews", []);
     const key = JSON.stringify([storeId, entryId, user.id]);
-    return { actorId: user.id, storage, key };
+    return { actorId: user.id, role: user.role, storage, key };
   }
 
   async function load(trx, ref) {
@@ -56,7 +58,7 @@ export function canvas({ db, storeId, entryId, actor, now = Date.now }) {
       historical: revision.id !== current,
       draft: revision.id === page.draftRevisionId,
     };
-    return { pages, revisions, page, revision, block, view };
+    return { page, revision, block, view };
   }
 
   return {
@@ -84,26 +86,29 @@ export function canvas({ db, storeId, entryId, actor, now = Date.now }) {
     },
 
     async save(review) {
-      return db.transaction().execute(async trx => {
-        const { actorId, storage, key } = await authorized(trx);
-        const row = await storage.getVersioned(key);
-        const pending = row?.value.pending;
-        check(bound(review, pending) && pending.expires > now(), "Review expired or changed");
-        const { pages, revisions, page, revision, block, view } = await load(trx);
-        check(view.base === pending.base && view.headline === pending.before, "Page changed. Reopen the design.");
-        block.headline = pending.headline;
-        const draft = await revisions.create({ collection, entryId, data: revision.data, authorId: actorId });
-        // Compare the exact version, updated time, live and draft pointers in EmDash.
-        check(await pages.stageDraftRevision(collection, entryId, draft.id, page), "Page changed");
-        const receipt = { id: pending.id, resource: { ...design, revision: draft.id } };
-        check((await storage.compareAndSet(key, row.revision, { receipt })).applied, "Review changed");
-        return receipt.resource;
-      });
+      const { actorId, role, storage, key } = await authorized(db);
+      // A native room may accept pending edits after a standalone save.
+      // Checking isOpen() cannot exclude a concurrent join.
+      check(coEditing === false && !hasRoomNotifier(), "Use the native editor while co-editing is available.");
+      const row = await storage.getVersioned(key);
+      const pending = row?.value.pending;
+      check(bound(review, pending) && pending.actorId === actorId && pending.storeId === storeId &&
+        pending.entryId === entryId && pending.blockKey === blockKey, "Review expired or changed");
+      const { page, revision, block, view } = await load(db);
+      check(view.base === pending.base && view.headline === pending.before, "Page changed. Reopen the design.");
+      check(pending.expires > now(), "Review expired or changed");
+      block.headline = pending.headline;
+      return commitDraft(db, { page, data: revision.data, role, key, row, design });
     },
 
     // Resolve a lost save response before offering any further action.
     async outcome(id) {
       const { storage, key } = await authorized(db);
+      if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id)) return null;
+      const receipts = new PluginStorageRepository(db, "dinkus-canvas", "receipts", []);
+      const saved = await receipts.get(id);
+      if (saved) return saved.key === key ? (await load(db, saved.resource)).view.resource : null;
+      // Compatibility with reviews saved before per-review receipts.
       const receipt = (await storage.get(key))?.receipt;
       if (!receipt || receipt.id !== id) return null;
       return (await load(db, receipt.resource)).view.resource;

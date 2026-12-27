@@ -1,8 +1,13 @@
 // Attach to a dedicated, server-rendered preview of the merchant's Home page.
 // The supplied port calls only the authenticated Canvas operations.
 export async function mountEditor(root, port, ref) {
-  const heading = root.querySelector("[data-home-opener] :is(h1,h2)");
-  if (!heading) throw new Error("Home opener missing");
+  // The host binds each rendered block to its stored _key. Static fallbacks
+  // and visually identical siblings must never become the editing target.
+  const targets = root.querySelectorAll('[data-canvas-block="store-home-opener"]');
+  if (targets.length !== 1) throw new Error("Expected one keyed Home opener");
+  const headings = targets[0].querySelectorAll(":scope > [data-home-opener] > :is(h1,h2)");
+  if (headings.length !== 1) throw new Error("Expected one Home opener headline");
+  const [heading] = headings;
   let view = await port.open(ref);
   const panel = document.createElement("section");
   panel.className = "canvas-panel";
