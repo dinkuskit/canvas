@@ -129,7 +129,7 @@ test("two editors compare pinned alternatives, move, reconnect and unlink", asyn
   await phone.waitForFunction(() => document.querySelectorAll("article")[1]?.style.transform.includes("-44px"));
   assert.deepEqual((await sync(mira)).cards, moved);
   allowed = false;
-  await desktop.getByText("Disconnected", { exact: false }).waitFor();
+  await desktop.getByText("Access removed · check project permissions", { exact: true }).waitFor();
   assert.equal(await desktop.locator("article").count(), 0);
   await desktop.context().close();
   await phone.context().close();

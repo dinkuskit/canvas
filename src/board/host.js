@@ -34,8 +34,10 @@ export function boardHost({ origin, db, pair, member, previews }) {
         id, by, label, version, x, y, preview: includePreviews ? documents.get(id) : undefined,
       }));
       return Response.json({ ...state, cards }, { headers });
-    } catch {
-      return deny(403);
+    } catch (error) {
+      if (error?.message === "Access denied") return deny(403);
+      if (error?.message === "Invalid position" || error?.message === "Unknown placement") return deny(400);
+      return deny(503);
     }
   };
 }
