@@ -13,11 +13,14 @@ async function checksum(value) {
   return btoa(String.fromCharCode(...new Uint8Array(digest)));
 }
 
-function snapshot({ resource, block, base, options }, previews) {
-  const choices = options.map(({ id, headline, label, by, target }) => {
+function snapshot({ resource, block, base, field, options }, previews) {
+  const choices = options.map(({ id, headline, value, text, label, by, target }) => {
     if (![by, label].every(s => typeof s === "string" && s.trim() && s.length <= 160) ||
         typeof previews[id] !== "string" || !previews[id].trim()) throw new Error("Missing preview");
-    const choice = { id, headline, label, by };
+    const choice = { id, label, by };
+    if (headline !== undefined) choice.headline = headline;
+    if (value !== undefined) choice.value = value;
+    if (text !== undefined) choice.text = text;
     if (target !== undefined) {
       const { design, base, before, blockKey, blockType, blockVersion, field } = target;
       choice.target = {
@@ -29,7 +32,7 @@ function snapshot({ resource, block, base, options }, previews) {
     return choice;
   });
   const documents = Object.fromEntries(choices.map(({ id }) => [id, previews[id]]));
-  return { v: 1, pair: { resource, block, base, options: choices }, documents };
+  return { v: 1, pair: { resource, block, base, ...(field !== undefined && { field }), options: choices }, documents };
 }
 
 // One immutable comparison per project and exact Design. The host binds

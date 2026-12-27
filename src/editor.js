@@ -1,15 +1,25 @@
+const FIELD_META = {
+  headline: { label: "Headline", max: 160, multiline: false },
+  eyebrow: { label: "Eyebrow", max: 80, multiline: false },
+  deck: { label: "Deck", max: 320, multiline: true },
+  heading: { label: "Heading", max: 160, multiline: false },
+};
+
 // The host can reject with private transport details. Only show known remedies.
-function guidance(error) {
+function guidance(error, field = "headline") {
   const message = error?.message;
+  if (typeof message === "string" &&
+      /^Enter a new (?:headline|eyebrow|deck|heading) of up to (?:80|160|320) characters\.$/.test(message)) {
+    return message;
+  }
   switch (message) {
-    case "Enter a new headline of up to 160 characters.":
     case "Use the native editor while co-editing is available.":
     case "Page changed. Reopen the design.":
     case "Page changed, access revoked or review changed. Reopen the design.":
     case "Option changed. Reopen the board.":
     case "Review changed. Try again.":
       return message;
-    case "Review expired or changed": return "Review expired or changed. Preview the headline again.";
+    case "Review expired or changed": return `Review expired or changed. Preview the ${field} again.`;
     case "Access denied": return "Check your permission to edit drafts.";
     case "Design unavailable": return "Design unavailable. Reopen the design.";
   }
@@ -19,26 +29,35 @@ function guidance(error) {
 // The supplied port calls only the authenticated Canvas operations.
 export async function mountEditor(root, port, ref, onSaved) {
   let view = await port.open(ref);
+  const field = view.field ?? "headline";
+  const meta = Object.hasOwn(FIELD_META, field) ? FIELD_META[field] : null;
+  if (!meta) throw new Error("Unsupported field");
+  const currentValue = () => view.value ?? view.headline;
   // Compare raw keys instead of interpolating CMS values into selectors.
   const targets = [...root.querySelectorAll("[data-canvas-block]")]
     .filter(node => node.dataset.canvasBlock === view.blockKey);
   if (targets.length !== 1) throw new Error("Expected one keyed hero");
   const [target] = targets;
-  let headings = [...target.querySelectorAll('[data-canvas-field="headline"]')]
-    .filter(node => node.closest("[data-canvas-block]") === target);
-  if (!headings.length && view.blockType === "home_opener" && view.blockVersion === 1 &&
-      view.blockKey === "store-home-opener" && !target.querySelector("[data-canvas-field]")) {
-    headings = target.querySelectorAll(":scope > [data-home-opener]:not([data-canvas-block]) > :is(h1,h2)");
+  let elements = [...target.querySelectorAll("[data-canvas-field]")]
+    .filter(node => node.dataset.canvasField === field && node.closest("[data-canvas-block]") === target);
+  if (!elements.length && field === "headline" && view.blockType === "home_opener" &&
+      view.blockVersion === 1 && view.blockKey === "store-home-opener" && !target.querySelector("[data-canvas-field]")) {
+    elements = target.querySelectorAll(":scope > [data-home-opener]:not([data-canvas-block]) > :is(h1,h2)");
   }
-  if (headings.length !== 1 || !headings[0].matches("h1,h2")) throw new Error("Expected one hero headline");
-  const [heading] = headings;
+  if (elements.length !== 1 || (field === "headline" && !elements[0].matches("h1,h2"))) {
+    throw new Error(field === "headline" ? "Expected one hero headline" : `Expected one ${field}`);
+  }
+  const [element] = elements;
+  const control = meta.multiline
+    ? `<textarea maxlength="${meta.max}" rows="3" required></textarea>`
+    : `<input maxlength="${meta.max}" required autocomplete="off">`;
   const panel = document.createElement("section");
   panel.className = "canvas-panel";
-  panel.setAttribute("aria-label", "Headline editor");
+  panel.setAttribute("aria-label", `${meta.label} editor`);
   panel.innerHTML = `
     <p class="canvas-status" role="status"></p>
     <form hidden>
-      <label>Headline<input maxlength="160" required autocomplete="off"></label>
+      <label>${meta.label}${control}</label>
       <div class="canvas-actions"><button type="button">Cancel</button><button>Preview</button></div>
     </form>
     <div class="canvas-review" hidden>
@@ -48,18 +67,18 @@ export async function mountEditor(root, port, ref, onSaved) {
   root.append(panel);
   const status = panel.querySelector("[role=status]");
   const form = panel.querySelector("form");
-  const input = form.querySelector("input");
+  const input = form.querySelector("input,textarea");
   const review = panel.querySelector(".canvas-review");
   const [cancel, preview, edit, save] = panel.querySelectorAll("button");
   const select = document.createElement("button");
   select.type = "button";
   select.className = "canvas-headline";
-  heading.replaceChildren(select);
+  element.replaceChildren(select);
   let pending;
   let busy = false;
 
   function show(message) {
-    select.textContent = view.headline;
+    select.textContent = currentValue();
     select.disabled = view.historical;
     form.hidden = review.hidden = true;
     pending = undefined;
@@ -68,16 +87,16 @@ export async function mountEditor(root, port, ref, onSaved) {
 
   function start() {
     if (busy || view.historical) return;
-    input.value = pending?.option ? view.headline : pending?.headline ?? view.headline;
+    input.value = pending?.option ? currentValue() : (pending?.value ?? pending?.headline ?? currentValue());
     pending = undefined;
     review.hidden = true;
     form.hidden = false;
-    status.textContent = "Home / Headline";
+    status.textContent = `Home / ${meta.label}`;
     input.focus();
   }
 
   select.onclick = start;
-  cancel.onclick = () => show("Changes canceled. Select the headline to edit.");
+  cancel.onclick = () => show(`Changes canceled. Select the ${field} to edit.`);
   form.onsubmit = event => {
     event.preventDefault();
     return previewChange(() => port.review(view.base, input.value));
@@ -90,9 +109,10 @@ export async function mountEditor(root, port, ref, onSaved) {
     review.hidden = true;
     try {
       pending = await request();
-      select.textContent = pending.headline;
+      const next = pending.value ?? pending.headline;
+      select.textContent = next;
       review.querySelector("s").textContent = pending.before;
-      review.querySelector("strong").textContent = pending.headline;
+      review.querySelector("strong").textContent = next;
       const source = pending.option ? pending.option.label + " · " + pending.option.by : "Preview";
       status.textContent = source + (pending.proposalOnly
         ? " · Proposal only. Continue in the native editor." : " · Your live page stays unchanged");
@@ -105,8 +125,8 @@ export async function mountEditor(root, port, ref, onSaved) {
       return true;
     } catch (error) {
       pending = undefined;
-      select.textContent = view.headline;
-      status.textContent = guidance(error) ?? "Could not preview. Check the text or reopen the design.";
+      select.textContent = currentValue();
+      status.textContent = guidance(error, field) ?? "Could not preview. Check the text or reopen the design.";
       return false;
     } finally {
       busy = preview.disabled = cancel.disabled = input.disabled = false;
@@ -123,7 +143,7 @@ export async function mountEditor(root, port, ref, onSaved) {
       try {
         resource = await port.save(pending);
       } catch (error) {
-        rejection = guidance(error);
+        rejection = guidance(error, field);
         // Even a rejected retry can have a receipt from an earlier attempt.
         try {
           resource = await port.outcome(reviewId);
@@ -146,7 +166,9 @@ export async function mountEditor(root, port, ref, onSaved) {
       }
       const reopened = await port.open(resource);
       if (reopened.blockKey !== view.blockKey || reopened.blockType !== view.blockType ||
-          reopened.blockVersion !== view.blockVersion) throw new Error("Hero changed");
+          reopened.blockVersion !== view.blockVersion || (reopened.field ?? "headline") !== field) {
+        throw new Error("Hero changed");
+      }
       view = reopened;
       show(view.historical ? "Saved revision · A newer version exists" : "Draft saved · Your live page is unchanged");
       if (pickerFailed) status.textContent = "Draft saved. Reopen the project picker to link it.";
@@ -159,7 +181,7 @@ export async function mountEditor(root, port, ref, onSaved) {
   };
 
   show(view.historical ? "Earlier revision · Read only" :
-    view.draft ? "Saved draft · Select the headline to edit" : "Select the headline to edit");
+    view.draft ? `Saved draft · Select the ${field} to edit` : `Select the ${field} to edit`);
   return {
     previewOption(id) {
       return previewChange(() => port.reviewOption(view.base, id));

@@ -1,27 +1,36 @@
 import { PluginStorageRepository } from "emdash";
 import { canvas } from "../index.js";
-import { isLegacy, matchesTarget } from "../hero.js";
+import { fieldLimit, isLegacy, matchesTarget, optionText } from "../hero.js";
 
 // Experimental, one coordinator per comparison. The host supplies immutable,
 // merchant-owned alternatives and resolves current board membership from the
 // session on every call. Entry access is independently checked by Canvas.
 export function comparison({ db, pair, projectId, now = Date.now }) {
-  const { resource, base, block: blockKey, options } = structuredClone(pair);
+  const { resource, base, block: blockKey, field: pairField, options } = structuredClone(pair);
   const { storeId, id: entryId, revision } = resource;
   const ids = options.map(option => option.id);
+  const boardField = pairField;
   if (typeof base !== "string" || !base || options.length !== 2 || new Set(ids).size !== 2 ||
-      options.some(o => typeof o.id !== "string" || !/^[a-z0-9-]{1,64}$/.test(o.id) || typeof o.headline !== "string" ||
-        !o.headline.trim() || o.headline.length > 160)) throw new Error("Invalid comparison");
+      options.some(o => {
+        const text = optionText(o);
+        return typeof o.id !== "string" || !/^[a-z0-9-]{1,64}$/.test(o.id) || typeof text !== "string" ||
+          !text.trim() || text.length > 320;
+      })) throw new Error("Invalid comparison");
   const positions = new PluginStorageRepository(db, "dinkus-canvas", "placements", []);
   const present = new Map();
 
   return async function sync(member, change) {
     const user = await member(db);
     if (!user?.id || user.storeId !== storeId) throw new Error("Access denied");
-    const editor = canvas({ db, storeId, entryId, blockKey, actor: () => user });
+    const editor = canvas({ db, storeId, entryId, blockKey, field: boardField, actor: () => user });
     const view = await editor.open(resource);
+    const limit = fieldLimit(view.blockType, view.field);
+    if (options.some(o => optionText(o).length > limit)) throw new Error("Invalid comparison");
     const placement = [storeId, entryId, revision];
-    if (!isLegacy(view)) placement.push(view.blockKey);
+    if (!isLegacy(view)) {
+      placement.push(view.blockKey);
+      if (pairField !== undefined || view.field !== "headline") placement.push(view.field);
+    }
     if (projectId !== undefined) placement.unshift("project", projectId);
     // Pinned comparisons remain readable even when a newer draft exists.
     const pinned = { ...view, base };
