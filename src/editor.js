@@ -1,3 +1,20 @@
+// The host can reject with private transport details. Only show known remedies.
+function guidance(error) {
+  const message = error?.message;
+  switch (message) {
+    case "Enter a new headline of up to 160 characters.":
+    case "Use the native editor while co-editing is available.":
+    case "Page changed. Reopen the design.":
+    case "Page changed, access revoked or review changed. Reopen the design.":
+    case "Option changed. Reopen the board.":
+    case "Review changed. Try again.":
+      return message;
+    case "Review expired or changed": return "Review expired or changed. Preview the headline again.";
+    case "Access denied": return "Check your permission to edit drafts.";
+    case "Design unavailable": return "Design unavailable. Reopen the design.";
+  }
+}
+
 // Attach to a dedicated, server-rendered preview of the merchant's Home page.
 // The supplied port calls only the authenticated Canvas operations.
 export async function mountEditor(root, port, ref, onSaved) {
@@ -80,10 +97,10 @@ export async function mountEditor(root, port, ref, onSaved) {
       review.hidden = false;
       (save.hidden ? edit : save).focus();
       return true;
-    } catch {
+    } catch (error) {
       pending = undefined;
       select.textContent = view.headline;
-      status.textContent = "Could not preview. Check the text or reopen the design.";
+      status.textContent = guidance(error) ?? "Could not preview. Check the text or reopen the design.";
       return false;
     } finally {
       busy = preview.disabled = cancel.disabled = input.disabled = false;
@@ -96,8 +113,23 @@ export async function mountEditor(root, port, ref, onSaved) {
     busy = true;
     save.disabled = edit.disabled = true;
     try {
-      const resource = await port.save(pending).catch(() => port.outcome(reviewId));
-      if (!resource) throw new Error("Unconfirmed");
+      let resource, rejection;
+      try {
+        resource = await port.save(pending);
+      } catch (error) {
+        rejection = guidance(error);
+        // Even a rejected retry can have a receipt from an earlier attempt.
+        try {
+          resource = await port.outcome(reviewId);
+        } catch {
+          // A failed lookup cannot confirm a write.
+        }
+      }
+      if (!resource) {
+        show(rejection ?? "Save unconfirmed. Reopen the design before trying again.");
+        select.disabled = !rejection;
+        return;
+      }
       view = await port.open(resource);
       show(view.historical ? "Saved revision · A newer version exists" : "Draft saved · Your live page is unchanged");
       root.dispatchEvent(new CustomEvent("design-saved", { detail: resource }));
@@ -107,7 +139,7 @@ export async function mountEditor(root, port, ref, onSaved) {
         status.textContent = "Draft saved. Reopen the project picker to link it.";
       }
     } catch {
-      show("Save unconfirmed. Reopen the design before trying again.");
+      show("Draft saved. Check your access and reopen the design.");
       select.disabled = true;
     } finally {
       busy = save.disabled = edit.disabled = false;

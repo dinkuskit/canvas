@@ -117,6 +117,71 @@ test("manual HomeOpener preview and exact draft across isolated browsers, no Pi 
   t.diagnostic("Saved and reopened revision " + ref.revision);
 });
 
+test("preview and save distinguish safe rejections, unknown writes and confirmed drafts", async t => {
+  const { connect, page } = await store(t);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const tab = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  tab.setDefaultTimeout(5000);
+  await tab.route("**/*", route => route.abort());
+  let mode, lookups = 0;
+  await tab.exposeFunction("openDesign", ref => {
+    if (ref && mode === "reopen") throw new Error("Private host error");
+    return connect().open(ref);
+  });
+  await tab.exposeFunction("reviewHeadline", (...args) => connect().review(...args));
+  await tab.exposeFunction("saveDraft", async review => {
+    if (mode === "unknown") throw new Error("Private host error");
+    const saved = await connect({ coEditing: mode === "room" }).save(review);
+    if (mode === "lost") throw new Error("Response lost");
+    return saved;
+  });
+  await tab.exposeFunction("lookup", id => { lookups++; return connect().outcome(id); });
+  const editor = await readFile("src/editor.js", "utf8");
+  const status = tab.getByRole("status");
+  const original = await connect().open();
+  const input = tab.getByLabel("Headline", { exact: true });
+  const tap = name => tab.getByRole("button", { name, exact: true }).tap();
+  for (mode of ["room", "unknown", "lost", "reopen"]) {
+    await tab.setContent(await render(page.data.layout));
+    await tab.addScriptTag({ type: "module", content: editor + `
+      const root = document.querySelector("[data-canvas]");
+      await mountEditor(root, { open: openDesign, review: reviewHeadline, save: saveDraft, outcome: lookup });
+    ` });
+    await tab.locator(".canvas-headline").tap();
+    if (mode === "room") {
+      await input.fill("   ");
+      await tap("Preview");
+      await status.filter({ hasNotText: "Home / Headline" }).waitFor();
+      assert.match(await status.innerText(), /Enter a new headline/);
+      assert.ok(await input.isEditable());
+    }
+    await input.fill("A fresh start " + mode);
+    await tap("Preview");
+    await tab.getByRole("button", { name: "Save draft" }).waitFor();
+    await tap("Save draft");
+    await tab.locator(".canvas-review").waitFor({ state: "hidden" });
+    const text = await status.innerText();
+    assert.doesNotMatch(text, /Private host error/);
+    if (mode === "room") {
+      await tab.screenshot({ path: "runs/room-guidance.png" });
+      assert.match(text, /Use the native editor/);
+      assert.doesNotMatch(text, /unconfirmed/);
+    }
+    if (mode === "unknown") {
+      assert.match(text, /Save unconfirmed/);
+      assert.ok(await tab.locator(".canvas-headline").isDisabled());
+    }
+    if (mode === "room" || mode === "unknown") assert.deepEqual(await connect().open(), original);
+    else {
+      assert.equal((await connect().open()).headline, "A fresh start " + mode);
+      assert.match(text, /Draft saved/);
+      if (mode === "reopen") assert.match(text, /reopen/i);
+    }
+  }
+  assert.equal(lookups, 3);
+});
+
 test("a board choice needs a separate human save and hands off its exact review", async t => {
   const { connect, page, pages, db, user } = await store(t);
   const { resource, base, headline: before } = await connect().open();
