@@ -10,8 +10,9 @@ export async function renderOptions(pair) {
   const { css, code } = await transform(await readFile(file, "utf8"), {
     filename: "HomeOpener.astro", internalURL: "astro/compiler-runtime", resolvePath: path => path,
   });
-  await writeFile("runs/BoardOpener.mjs", code.replace(/^import "HomeOpener\.astro\?astro&type=style.*$/gm, ""));
-  const { default: HomeOpener } = await import("../../runs/BoardOpener.mjs");
+  const module = `runs/BoardOpener-${process.pid}.mjs`;
+  await writeFile(module, code.replace(/^import "HomeOpener\.astro\?astro&type=style.*$/gm, ""));
+  const { default: HomeOpener } = await import(`../../${module}`);
   const astro = await experimental_AstroContainer.create();
   const matches = layout.filter(block => block._key === pair.block);
   if (matches.length !== 1 || matches[0]._type !== "home_opener" || matches[0]._version !== 1) {

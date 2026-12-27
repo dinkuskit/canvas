@@ -19,13 +19,14 @@ function opener(data) {
 }
 
 function bound(review, saved) {
-  return review && saved && Object.keys(saved).every(k => saved[k] === review[k]) &&
+  return review && saved && Object.keys(saved).every(k =>
+    Object.hasOwn(review, k) && (k === "option" ? bound(review[k], saved[k]) : saved[k] === review[k])) &&
     Object.keys(saved).length === Object.keys(review).length;
 }
 
 // Construct per request. The merchant's host binds the store, Home entry
 // and authenticated actor. Never accept these dependencies from a client.
-export function canvas({ db, storeId, entryId, actor, coEditing, now = Date.now }) {
+export function canvas({ db, storeId, entryId, actor, coEditing, resolveOption, now = Date.now }) {
   check([storeId, entryId].every(id => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id)));
   const design = { v: 1, storeId, owner: "canvas", kind: "design", id: entryId };
 
@@ -61,41 +62,79 @@ export function canvas({ db, storeId, entryId, actor, coEditing, now = Date.now 
     return { page, revision, block, view };
   }
 
+  const standalone = () => coEditing === false && !hasRoomNotifier();
+
+  // The host resolves an immutable option under the current project and
+  // proposal permissions. Never accept its headline or target from the card.
+  async function resolve(id, view) {
+    check(typeof resolveOption === "function" && typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id));
+    const choice = await resolveOption(id);
+    check(choice?.id === id);
+    const { by, label, target, headline } = choice;
+    check([by, label].every(text => typeof text === "string" && text.trim() && text.length <= 160));
+    check(bound(target?.design, view.resource) && target.base === view.base &&
+      target.blockKey === blockKey && target.field === "headline" && target.before === view.headline,
+      "Option changed. Reopen the board.");
+    return { option: { id, by, label }, headline };
+  }
+
+  async function prepare(base, headline, id) {
+    const { actorId, storage, key } = await authorized(db);
+    const { view } = await load(db);
+    check(view.base === base, "Page changed. Reopen the design.");
+    let option;
+    if (id !== undefined) {
+      const choice = await resolve(id, view);
+      option = choice.option;
+      headline = choice.headline;
+    }
+    check(typeof headline === "string" && headline.trim() && headline.length <= 160 &&
+      headline !== view.headline, "Enter a new headline of up to 160 characters.");
+    const pending = {
+      id: crypto.randomUUID(), storeId, actorId, entryId, blockKey, base,
+      before: view.headline, headline, expires: now() + ttl,
+      ...(option && { option }),
+      ...(!standalone() && { proposalOnly: true }),
+    };
+    const row = await storage.getVersioned(key);
+    const result = await storage.compareAndSet(key, row?.revision ?? null, {
+      pending, receipt: row?.value.receipt ?? null,
+    });
+    check(result.applied, "Review changed. Try again.");
+    return pending;
+  }
+
   return {
     async open(ref) {
       await authorized(db);
       return (await load(db, ref)).view;
     },
 
-    async review(base, headline) {
-      const { actorId, storage, key } = await authorized(db);
-      const { view } = await load(db);
-      check(view.base === base, "Page changed. Reopen the design.");
-      check(typeof headline === "string" && headline.trim() && headline.length <= 160 &&
-        headline !== view.headline, "Enter a new headline of up to 160 characters.");
-      const pending = {
-        id: crypto.randomUUID(), storeId, actorId, entryId, blockKey, base,
-        before: view.headline, headline, expires: now() + ttl,
-      };
-      const row = await storage.getVersioned(key);
-      const result = await storage.compareAndSet(key, row?.revision ?? null, {
-        pending, receipt: row?.value.receipt ?? null,
-      });
-      check(result.applied, "Review changed. Try again.");
-      return pending;
+    review(base, headline) {
+      return prepare(base, headline);
+    },
+
+    reviewOption(base, id) {
+      return prepare(base, undefined, id);
     },
 
     async save(review) {
       const { actorId, role, storage, key } = await authorized(db);
       // A native room may accept pending edits after a standalone save.
       // Checking isOpen() cannot exclude a concurrent join.
-      check(coEditing === false && !hasRoomNotifier(), "Use the native editor while co-editing is available.");
+      check(standalone(), "Use the native editor while co-editing is available.");
       const row = await storage.getVersioned(key);
       const pending = row?.value.pending;
       check(bound(review, pending) && pending.actorId === actorId && pending.storeId === storeId &&
         pending.entryId === entryId && pending.blockKey === blockKey, "Review expired or changed");
       const { page, revision, block, view } = await load(db);
       check(view.base === pending.base && view.headline === pending.before, "Page changed. Reopen the design.");
+      if (pending.option) {
+        const choice = await resolve(pending.option.id, view);
+        check(bound(choice.option, pending.option) && choice.headline === pending.headline,
+          "Option changed. Reopen the board.");
+      }
+      check(!pending.proposalOnly && standalone(), "Use the native editor while co-editing is available.");
       check(pending.expires > now(), "Review expired or changed");
       block.headline = pending.headline;
       return commitDraft(db, { page, data: revision.data, role, key, row, design });

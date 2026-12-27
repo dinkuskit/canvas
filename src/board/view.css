@@ -34,3 +34,8 @@
 .board article p { margin:4px 16px; padding:12px 4px; border-top:1px solid #e3e5df; font-size:17px; font-weight:600 }
 .board article small { display:block; color:#58655e; margin-bottom:5px; font-weight:500 }
 .board article s { text-decoration-color:#8b948e }
+
+.board article .preview-option { margin-left:0; background:#233439; color:white }
+.board article span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.board article button { flex-shrink:0 }
+.board[hidden] { display:none }
