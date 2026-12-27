@@ -23,6 +23,8 @@ export function mountBoard(root, sync, onPreview) {
 
   function place(node, card) {
     node.style.transform = `translate(${card.x}px,${card.y}px)`;
+    node.dataset.x = String(Math.round(card.x));
+    node.dataset.y = String(Math.round(card.y));
   }
 
   function camera() {
@@ -154,8 +156,9 @@ export function mountBoard(root, sync, onPreview) {
         status.textContent = saved ? "Saved to project" : "Connected";
       }
       conflict = false;
-    } catch {
+    } catch (error) {
       if (stopped) return;
+      const denied = error?.status === 401 || error?.status === 403;
       cancelGesture();
       conflict = false;
       waiting.length = 0;
@@ -164,7 +167,13 @@ export function mountBoard(root, sync, onPreview) {
       nodes.clear();
       root.querySelector("aside").textContent = "";
       root.querySelector("b").textContent = "";
-      status.textContent = "Disconnected · retrying";
+      if (denied) {
+        stopped = true;
+        clearInterval(timer);
+        status.textContent = "Access removed · check project permissions";
+      } else {
+        status.textContent = "Disconnected · retrying";
+      }
     } finally {
       busy = false;
       if (waiting.length) refresh(waiting.shift());
@@ -268,7 +277,7 @@ export function connectBoard(endpoint) {
         body: JSON.stringify({ change, includePreviews: !documents.size }),
         signal: AbortSignal.timeout(10000),
       });
-      if (!response.ok) throw new Error("Board unavailable");
+      if (!response.ok) throw Object.assign(new Error("Board unavailable"), { status: response.status });
       const state = await response.json();
       for (const card of state.cards) {
         if (card.preview) documents.set(card.id, card.preview);

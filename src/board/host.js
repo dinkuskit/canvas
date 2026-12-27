@@ -19,6 +19,13 @@ export function projectBoard(options) {
   return { save, handle: transport(options.origin, resolve) };
 }
 
+const deniedErrors = new Set([
+  "Access denied",
+  "Resource unavailable",
+  "Project unavailable",
+  "Comparison unavailable",
+]);
+
 function transport(origin, resolve) {
   const headers = { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" };
   const deny = status => new Response(null, { status, headers });
@@ -47,8 +54,10 @@ function transport(origin, resolve) {
         id, by, label, version, x, y, preview: includePreviews ? preview(id) : undefined,
       }));
       return Response.json({ ...state, cards }, { headers });
-    } catch {
-      return deny(403);
+    } catch (error) {
+      if (deniedErrors.has(error?.message)) return deny(403);
+      if (error?.message === "Invalid position" || error?.message === "Unknown placement") return deny(400);
+      return deny(503);
     }
   };
 }
