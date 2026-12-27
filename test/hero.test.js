@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { chromium } from "@playwright/test";
-import { RevisionRepository } from "emdash";
+import { PluginStorageRepository, RevisionRepository } from "emdash";
 import { comparison } from "../src/board/session.js";
 import { store } from "./helpers/store.js";
 
@@ -40,7 +40,7 @@ test("a host selects one supported, uniquely keyed instance", async t => {
     await assert.rejects(connect().open(), /unavailable/);
   }
   await stage([hero]);
-  assert.deepEqual(await connect().open(), await editor.open());
+  assert.equal((await editor.open()).blockKey, hero._key);
   await stage([sibling, hero]);
   await assert.rejects(connect().open(), /unavailable/);
   await assert.rejects(connect({ blockKey: "absent" }).open(), /unavailable/);
@@ -56,6 +56,72 @@ test("a host selects one supported, uniquely keyed instance", async t => {
   await stage([hero, sibling]);
   await assert.rejects(editor.save(pending), /Page changed/);
   assert.equal((await editor.open()).headline, hero.headline);
+});
+
+test("omitting blockKey never follows another hero or an ambiguous legacy key", async t => {
+  const { connect, stage, home } = await setup(t);
+  const original = home.data.layout.find(block => block._key === "store-home-opener");
+  for (const layout of [
+    [sibling], [hero], [original, original], [original, { ...original, _type: "other" }],
+    [{ ...hero, _key: original._key }], [{ ...original, _type: "other" }],
+    [{ ...original, _version: 2 }], [{ ...original, headline: 42 }],
+  ]) {
+    await stage(layout);
+    await assert.rejects(connect().open(), /unavailable/);
+  }
+  await stage([original]);
+  for (const blockKey of ["", null, 1, "unavailable", "not valid"]) {
+    await assert.rejects(connect({ blockKey }).open(), /unavailable/);
+  }
+});
+
+test("a legacy host recovers old designs and options but must preview again before saving", async t => {
+  const { db, user, page, home, stage, pages, revisions, connect } = await setup(t);
+  const blockKey = "store-home-opener";
+  const original = home.data.layout.find(block => block._key === blockKey);
+  const previous = await stage([sibling, original, hero]);
+  const current = await pages.findById("pages", page.id);
+
+  // Persist the pre-selection shapes, independent of the new editor's output.
+  const key = JSON.stringify([user.storeId, page.id, user.id]);
+  const resource = { v: 1, storeId: user.storeId, owner: "canvas", kind: "design", id: page.id, revision: previous.id };
+  const base = JSON.stringify([current.version, current.updatedAt, current.liveRevisionId, current.draftRevisionId]);
+  const pending = {
+    id: crypto.randomUUID(), storeId: user.storeId, actorId: user.id, entryId: page.id, blockKey, base,
+    before: original.headline, headline: "Before the upgrade", expires: Date.now() + 300000,
+  };
+  const receipt = { id: crypto.randomUUID(), resource };
+  const reviews = new PluginStorageRepository(db, "dinkus-canvas", "reviews", []);
+  const receipts = new PluginStorageRepository(db, "dinkus-canvas", "receipts", []);
+  assert.ok((await reviews.compareAndSet(key, null, { pending, receipt })).applied);
+  const savedId = crypto.randomUUID();
+  assert.ok((await receipts.compareAndSet(savedId, null, { key, resource })).applied);
+  const option = {
+    id: "season", by: "Designer", label: "New season", headline: "New arrivals",
+    target: { design: resource, base, blockKey, field: "headline", before: original.headline },
+  };
+
+  const editor = connect({ resolveOption: () => option });
+  const view = await editor.open(resource);
+  assert.equal(view.blockKey, blockKey);
+  assert.equal(view.base, base);
+  assert.deepEqual(view, await connect({ blockKey }).open());
+  assert.deepEqual(await editor.outcome(receipt.id), resource);
+  assert.deepEqual(await editor.outcome(savedId), resource);
+  await assert.rejects(editor.save(pending), /Page changed/);
+  assert.equal(await editor.outcome(pending.id), null);
+  assert.deepEqual(await pages.findById("pages", page.id), current);
+
+  const fresh = await editor.reviewOption(base, option.id);
+  const saved = await editor.save(fresh);
+  const expected = structuredClone(previous.data);
+  expected.layout[1].headline = option.headline;
+  assert.deepEqual((await revisions.findById(saved.revision)).data, expected);
+  assert.deepEqual(await connect().outcome(savedId), resource);
+  const prior = await connect().open(resource);
+  assert.equal(prior.historical, true);
+  assert.equal(prior.headline, original.headline);
+  assert.equal((await pages.findById("pages", page.id)).liveRevisionId, page.liveRevisionId);
 });
 
 test("board and reviewed options bind the type, version and exact field even with a legacy key", async t => {

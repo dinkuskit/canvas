@@ -60,7 +60,7 @@ test("manual HomeOpener preview and exact draft across isolated browsers, no Pi 
     await tab.route("**/*", route => { requests.push(route.request().url()); return route.abort(); });
     // Test-only bridge. Each operation goes to a newly bound EmDash host.
     for (const op of ["open", "review", "save", "outcome"]) {
-      await tab.exposeFunction("canvas_" + op, (...args) => connect({ blockKey: "store-home-opener" })[op](...args));
+      await tab.exposeFunction("canvas_" + op, (...args) => connect()[op](...args));
     }
     const revision = await revisions.findById(ref?.revision ?? reordered.id);
     await tab.setContent(await render(revision.data.layout));

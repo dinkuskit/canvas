@@ -13,18 +13,16 @@ function check(condition, message = "Design unavailable") {
 
 function hero(data, blockKey) {
   check(Array.isArray(data.layout));
-  const supported = block => block?._version === 1 &&
-    (block._type === "home_opener" || block._type === "store_hero");
-  // A host can omit the key only on pages with a single supported hero.
-  if (blockKey === undefined) {
-    const candidates = data.layout.filter(supported);
-    check(candidates.length === 1);
-    blockKey = candidates[0]._key;
-  }
-  check(typeof blockKey === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(blockKey));
-  const matches = data.layout.filter(block => block?._key === blockKey);
-  check(matches.length === 1 && supported(matches[0]) && typeof matches[0].headline === "string");
-  return matches[0];
+  // Keyless hosts have always edited this exact HomeOpener. Never infer
+  // another target from page order or the number of supported blocks.
+  const key = blockKey === undefined ? "store-home-opener" : blockKey;
+  check(typeof key === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(key));
+  const matches = data.layout.filter(block => block?._key === key);
+  check(matches.length === 1);
+  const [block] = matches;
+  check(block._version === 1 && typeof block.headline === "string");
+  check(block._type === "home_opener" || (blockKey !== undefined && block._type === "store_hero"));
+  return block;
 }
 
 // Construct per request. The merchant's host binds the store, Home entry
