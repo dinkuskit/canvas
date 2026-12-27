@@ -83,8 +83,10 @@ test("two editors compare pinned alternatives, move, reconnect and unlink", asyn
     }
   }
   await phone.getByText("Compare", { exact: true }).tap();
+  await phone.locator(".board.comparing").waitFor();
   await phone.screenshot({ path: "runs/board-phone.png" });
   await phone.getByText("Arrange").tap();
+  await phone.getByText("Compare", { exact: true }).waitFor();
   await desktop.screenshot({ path: "runs/board-desktop.png" });
   const session = await phone.context().newCDPSession(phone);
   const touch = (type, x, y) => session.send("Input.dispatchTouchEvent", {
@@ -104,14 +106,15 @@ test("two editors compare pinned alternatives, move, reconnect and unlink", asyn
   const moved = (await sync(mira)).cards;
   assert.ok(moved[0].x > 0 && moved[0].y > 0);
   assert.equal(moved[1].x, 565);
-  const initialZoom = await phone.locator("output").textContent();
+  const initialZoom = parseInt(await phone.locator("output").textContent(), 10);
   await phone.getByLabel("Zoom in").tap();
-  assert.notEqual(await phone.locator("output").textContent(), initialZoom);
+  // Touch activation can arrive after tap() resolves. Observe the actual zoom.
+  await phone.waitForFunction(start => parseInt(document.querySelector("output").textContent, 10) > start, initialZoom);
   const before = await phone.locator(".plane").getAttribute("style");
   await touch("touchStart", 300, 160);
   await touch("touchMove", 125, 160);
   await touch("touchEnd");
-  assert.notEqual(await phone.locator(".plane").getAttribute("style"), before);
+  await phone.waitForFunction(previous => document.querySelector(".plane").getAttribute("style") !== previous, before);
 
   allowed = false;
   await desktop.getByText("Disconnected", { exact: false }).waitFor();
