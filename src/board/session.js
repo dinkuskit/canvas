@@ -29,7 +29,7 @@ export function comparison({ db, pair, projectId, now = Date.now }) {
     const placement = [storeId, entryId, revision];
     if (!isLegacy(view)) {
       placement.push(view.blockKey);
-      if (pairField !== undefined || view.field !== "headline") placement.push(view.field);
+      if (view.field !== "headline") placement.push(view.field);
     }
     if (projectId !== undefined) placement.unshift("project", projectId);
     // Pinned comparisons remain readable even when a newer draft exists.

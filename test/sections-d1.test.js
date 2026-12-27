@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { Kysely } from "kysely";
-import { RevisionRepository } from "emdash";
+import { PluginStorageRepository, RevisionRepository } from "emdash";
 import { canvas } from "../src/index.js";
 import { projectBoard } from "../src/board/host.js";
 import { comparison } from "../src/board/session.js";
@@ -151,4 +151,45 @@ test("projectBoard saves and reopens deck (>160 chars) and heading comparisons w
   const specView = await specPort.open();
   await specPort.save(await specPort.review(specView.base, "Care and dimensions"));
   assert.equal((await specPort.open()).value, "Care and dimensions");
+
+  // Backward compatibility 1: pre-upgrade headline snapshot checksum ({ id, headline, label, by })
+  // matches identical retry through projectBoard.save on D1.
+  const heroView = await make({ blockKey: "hero-main" }).open();
+  const legacyProjectId = await ws.create("Pre-upgrade headline retry");
+  const legacyKey = JSON.stringify(["demo", legacyProjectId, page.id, heroView.resource.revision]);
+  const legacyTargetFor = v => ({
+    design: v.resource, base: v.base, before: v.value, blockKey: v.blockKey,
+    field: v.field, blockType: v.blockType, blockVersion: v.blockVersion,
+  });
+  const legacyPair = {
+    resource: heroView.resource,
+    block: "hero-main",
+    base: heroView.base,
+    options: [
+      { id: "opt-a", headline: "Headline A", label: "A", by: "Mira", target: legacyTargetFor(heroView) },
+      { id: "opt-b", headline: "Headline B", label: "B", by: "Jon", target: legacyTargetFor(heroView) },
+    ],
+  };
+  const legacyDocs = { "opt-a": "<h1>Headline A</h1>", "opt-b": "<h1>Headline B</h1>" };
+  const legacyData = { v: 1, pair: legacyPair, documents: legacyDocs };
+  const digestBytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([legacyKey, legacyData])));
+  const legacyChecksum = btoa(String.fromCharCode(...new Uint8Array(digestBytes)));
+  const comparisons = new PluginStorageRepository(db, "dinkus-canvas", "comparisons", []);
+  await comparisons.put(legacyKey, { data: legacyData, checksum: legacyChecksum });
+  const legacyBoard = projectBoard({
+    origin, db, projectId: legacyProjectId, resource: heroView.resource,
+    workspace: () => ws,
+    member: () => ({ ...user, name: "Mira" }),
+  });
+  await legacyBoard.save(req(), legacyPair, legacyDocs);
+  assert.equal((await comparisons.get(legacyKey)).checksum, legacyChecksum);
+
+  // Backward compatibility 2: omitted pair.field and explicit field: "headline" share placements.
+  const implicitSync = comparison({ db, pair: legacyPair });
+  const moved = await implicitSync(() => ({ ...user, name: "Mira" }), { id: "opt-a", version: null, x: 77, y: -15 });
+  const explicitSync = comparison({ db, pair: { ...legacyPair, field: "headline" } });
+  const reopened = await explicitSync(() => ({ ...user, name: "Mira" }));
+  assert.equal(reopened.cards[0].x, 77);
+  assert.equal(reopened.cards[0].y, -15);
+  assert.equal(reopened.cards[0].version, moved.cards[0].version);
 });

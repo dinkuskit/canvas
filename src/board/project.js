@@ -17,8 +17,7 @@ function snapshot({ resource, block, base, field, options }, previews) {
   const choices = options.map(({ id, headline, value, text, label, by, target }) => {
     if (![by, label].every(s => typeof s === "string" && s.trim() && s.length <= 160) ||
         typeof previews[id] !== "string" || !previews[id].trim()) throw new Error("Missing preview");
-    const choice = { id, label, by };
-    if (headline !== undefined) choice.headline = headline;
+    const choice = { id, ...(headline !== undefined && { headline }), label, by };
     if (value !== undefined) choice.value = value;
     if (text !== undefined) choice.text = text;
     if (target !== undefined) {
