@@ -5,7 +5,7 @@ import { isLegacy, matchesTarget } from "../hero.js";
 // Experimental, one coordinator per comparison. The host supplies immutable,
 // merchant-owned alternatives and resolves current board membership from the
 // session on every call. Entry access is independently checked by Canvas.
-export function comparison({ db, pair, now = Date.now }) {
+export function comparison({ db, pair, projectId, now = Date.now }) {
   const { resource, base, block: blockKey, options } = structuredClone(pair);
   const { storeId, id: entryId, revision } = resource;
   const ids = options.map(option => option.id);
@@ -22,6 +22,7 @@ export function comparison({ db, pair, now = Date.now }) {
     const view = await editor.open(resource);
     const placement = [storeId, entryId, revision];
     if (!isLegacy(view)) placement.push(view.blockKey);
+    if (projectId !== undefined) placement.unshift("project", projectId);
     // Pinned comparisons remain readable even when a newer draft exists.
     const pinned = { ...view, base };
     for (const { target } of options) {
@@ -52,6 +53,7 @@ export function comparison({ db, pair, now = Date.now }) {
     present.set(user.id, { name: user.name, seen: time });
     for (const [id, peer] of present) if (time - peer.seen >= 5000) present.delete(id);
     return {
+      ...(projectId !== undefined && { saved: true }),
       cards, conflict, revision, original: view.headline, current: view.base === base,
       people: Array.from(present.values(), peer => peer.name),
     };

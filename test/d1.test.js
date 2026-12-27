@@ -1,3 +1,4 @@
+import { projectCases } from "./board/project-cases.js";
 import { boardHost } from "../src/board/host.js";
 import { checkRollback } from "./d1-cases.js";
 import { RevisionRepository } from "emdash";
@@ -44,6 +45,8 @@ test("local D1", async t => {
   const laptop = connect({ actor: () => ({ ...user, id: "other-editor" }) });
   const history = () => new RevisionRepository(db).findByEntry("pages", page.id);
   const adapter = session.getExecutor().adapter;
+
+  await t.test("Workspace links and saved comparisons on D1", () => projectCases(fixture));
 
   await t.test("board HTTP projection, stale replay and revoked access on D1", async () => {
     const origin = "https://example.test";

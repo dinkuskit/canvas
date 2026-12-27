@@ -6,12 +6,13 @@ import { createDialect } from "emdash/db/sqlite";
 import { Role } from "@emdash-cms/auth";
 import { canvas } from "../../src/index.js";
 
-export async function store(t, db = new Kysely({ dialect: createDialect({ url: ":memory:" }) })) {
+export async function store(t, db = new Kysely({ dialect: createDialect({ url: ":memory:" }) }), { seed = "template", setup } = {}) {
   t.after(() => db.destroy());
   await runMigrations(db);
   const { version, collections, blockTypes, content } = JSON.parse(
-    await readFile("runs/template/starter/seed/seed.json", "utf8"));
+    await readFile(`runs/${seed}/starter/seed/seed.json`, "utf8"));
   const home = content.pages.find(p => p.slug === "home");
+  setup?.(home);
   await applySeed(db, {
     version, collections: collections.filter(c => c.slug === "pages"),
     blockTypes, content: { pages: [home] },
