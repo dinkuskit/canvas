@@ -4,14 +4,56 @@ import { chromium } from "@playwright/test";
 import { store } from "./helpers/store.js";
 import { renderOptions } from "./board/render.js";
 import { alternatives, listen } from "./board/http.js";
+import { boardHost } from "../src/board/host.js";
 import { comparison } from "../src/board/session.js";
 
-test("revoked access stops polling, transient 503 recovers, and card datasets track coordinates", async t => {
+test("boardHost reserves 403 for access denial and keeps validation or lookup errors recoverable", async t => {
+  const { db, connect, page, user } = await store(t);
+  const pair = await alternatives(connect, page);
+  const previews = await renderOptions(pair);
+  const origin = "https://board.example";
+  let mode = "ok";
+  const handle = boardHost({
+    origin,
+    db,
+    pair,
+    previews,
+    member: () => {
+      if (mode === "outage") throw new Error("Lookup unavailable");
+      if (mode === "denied") return null;
+      return { ...user, name: "Mira" };
+    },
+  });
+  const post = change => handle(new Request(origin + "/comparison", {
+    method: "POST",
+    headers: { origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ includePreviews: true, change }),
+  }));
+
+  assert.equal((await post()).status, 200);
+  assert.equal((await post({ id: "weekend", version: null, x: 1000001, y: 0 })).status, 400);
+  assert.equal((await post({ id: "missing", version: null, x: 0, y: 0 })).status, 400);
+  mode = "outage";
+  assert.equal((await post()).status, 503);
+  mode = "ok";
+  assert.equal((await post()).status, 200);
+  mode = "denied";
+  assert.equal((await post()).status, 403);
+});
+
+test("revoked access stops polling, transient errors recover, and card datasets track coordinates", async t => {
   const { db, connect, page, user } = await store(t);
   const pair = await alternatives(connect, page);
   const previews = await renderOptions(pair);
   const sync = comparison({ db, pair });
-  const mira = () => ({ ...user, name: "Mira" });
+  const mira = () => {
+    if (miraOutage) {
+      miraOutage = false;
+      throw new Error("Temporary lookup failure");
+    }
+    return { ...user, name: "Mira" };
+  };
+  let miraOutage = false;
   let jonAllowed = true;
   const jon = () => jonAllowed && { ...user, id: "other-editor", name: "Jon" };
   const members = new Map([["fixture=mira", mira], ["fixture=jon", jon]]);
@@ -89,15 +131,12 @@ test("revoked access stops polling, transient 503 recovers, and card datasets tr
   const dragOverflow = await phone.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
   assert.equal(dragOverflow, true);
 
-  // Transient HTTP 503 clears cards, reports retrying status, and recovers on the next poll.
-  let failTransient = true;
-  await phone.route(host.origin + "/comparison", route => {
-    if (failTransient) {
-      failTransient = false;
-      return route.fulfill({ status: 503, body: "" });
-    }
-    return route.continue();
-  });
+  // Transient member lookup failure goes through boardHost as 503 and recovers on the next poll.
+  const transientResponse = phone.waitForResponse(
+    res => res.url() === host.origin + "/comparison" && res.status() === 503
+  );
+  miraOutage = true;
+  await transientResponse;
   await phone.getByText("Disconnected · retrying", { exact: true }).waitFor();
   assert.equal(await phone.locator("article").count(), 0);
   await phone.getByText("Connected", { exact: true }).waitFor();
