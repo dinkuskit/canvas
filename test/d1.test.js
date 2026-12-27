@@ -126,4 +126,26 @@ test("local D1", async t => {
     assert.deepEqual(await connect().outcome(confirmed.id), saved);
     assert.equal((await history()).length, count + 1);
   });
+
+  await t.test("a mixed layout stages only the keyed StoreHero headline", async () => {
+    const revisions = new RevisionRepository(db);
+    const current = await pages.findById("pages", page.id);
+    const before = await revisions.findById(current.draftRevisionId);
+    const hero = { _key: "banner", _type: "store_hero", _version: 1, layout: "compact",
+      headline: (await phone.open()).headline, primary_href: "/catalog" };
+    before.data.layout.unshift(hero);
+    const mixed = await revisions.create({
+      collection: "pages", entryId: page.id, data: before.data, authorId: user.id,
+    });
+    assert.ok(await pages.stageDraftRevision("pages", page.id, mixed.id, current));
+    const editor = connect({ db: session, blockKey: hero._key });
+    const pending = await editor.review((await editor.open()).base, "One selected hero");
+    const other = connect({ blockKey: "store-home-opener" });
+    await assert.rejects(other.save(pending), /Page changed/);
+    const design = await editor.save(pending);
+    assert.deepEqual(await editor.outcome(pending.id), design);
+    hero.headline = pending.headline;
+    assert.deepEqual((await revisions.findById(design.revision)).data, before.data);
+    assert.equal((await pages.findById("pages", page.id)).liveRevisionId, page.liveRevisionId);
+  });
 });

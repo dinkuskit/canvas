@@ -1,9 +1,9 @@
 import { commitDraft } from "./draft-commit.js";
+import { bound, isLegacy, matchesTarget } from "./hero.js";
 import { ContentRepository, PluginStorageRepository, RevisionRepository } from "emdash";
 import { hasRoomNotifier } from "emdash/internal/co-editing/notifications";
 import { hasPermission } from "@emdash-cms/auth";
 
-const blockKey = "store-home-opener";
 const collection = "pages";
 const ttl = 5 * 60 * 1000;
 
@@ -11,22 +11,25 @@ function check(condition, message = "Design unavailable") {
   if (!condition) throw new Error(message);
 }
 
-function opener(data) {
-  const matches = data.layout?.filter(block => block._key === blockKey);
-  check(matches?.length === 1 && matches[0]._type === "home_opener" && matches[0]._version === 1);
-  check(typeof matches[0].headline === "string");
+function hero(data, blockKey) {
+  check(Array.isArray(data.layout));
+  const supported = block => block?._version === 1 &&
+    (block._type === "home_opener" || block._type === "store_hero");
+  // A host can omit the key only on pages with a single supported hero.
+  if (blockKey === undefined) {
+    const candidates = data.layout.filter(supported);
+    check(candidates.length === 1);
+    blockKey = candidates[0]._key;
+  }
+  check(typeof blockKey === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(blockKey));
+  const matches = data.layout.filter(block => block?._key === blockKey);
+  check(matches.length === 1 && supported(matches[0]) && typeof matches[0].headline === "string");
   return matches[0];
-}
-
-function bound(review, saved) {
-  return review && saved && Object.keys(saved).every(k =>
-    Object.hasOwn(review, k) && (k === "option" ? bound(review[k], saved[k]) : saved[k] === review[k])) &&
-    Object.keys(saved).length === Object.keys(review).length;
 }
 
 // Construct per request. The merchant's host binds the store, Home entry
 // and authenticated actor. Never accept these dependencies from a client.
-export function canvas({ db, storeId, entryId, actor, coEditing, resolveOption, now = Date.now }) {
+export function canvas({ db, storeId, entryId, actor, coEditing, blockKey, resolveOption, now = Date.now }) {
   check([storeId, entryId].every(id => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id)));
   const design = { v: 1, storeId, owner: "canvas", kind: "design", id: entryId };
 
@@ -51,10 +54,16 @@ export function canvas({ db, storeId, entryId, actor, coEditing, resolveOption, 
     }
     const revision = await revisions.findById(ref?.revision ?? current);
     check(revision?.collection === collection && revision.entryId === entryId);
-    const block = opener(revision.data);
+    const block = hero(revision.data, blockKey);
+    const identity = { blockKey: block._key, blockType: block._type, blockVersion: block._version };
+    // Preserve old proposal bases for the original opener. A review based
+    // on another instance on the very same page must also be stale.
+    const base = [page.version, page.updatedAt, page.liveRevisionId, page.draftRevisionId];
+    if (!isLegacy(identity)) base.push(block._key, block._type, block._version);
     const view = {
       resource: { ...design, revision: revision.id },
-      base: revision.id !== current ? null : JSON.stringify([page.version, page.updatedAt, page.liveRevisionId, page.draftRevisionId]),
+      base: revision.id !== current ? null : JSON.stringify(base),
+      ...identity,
       headline: block.headline,
       historical: revision.id !== current,
       draft: revision.id === page.draftRevisionId,
@@ -72,9 +81,7 @@ export function canvas({ db, storeId, entryId, actor, coEditing, resolveOption, 
     check(choice?.id === id);
     const { by, label, target, headline } = choice;
     check([by, label].every(text => typeof text === "string" && text.trim() && text.length <= 160));
-    check(bound(target?.design, view.resource) && target.base === view.base &&
-      target.blockKey === blockKey && target.field === "headline" && target.before === view.headline,
-      "Option changed. Reopen the board.");
+    check(matchesTarget(target, view), "Option changed. Reopen the board.");
     return { option: { id, by, label }, headline };
   }
 
@@ -91,7 +98,8 @@ export function canvas({ db, storeId, entryId, actor, coEditing, resolveOption, 
     check(typeof headline === "string" && headline.trim() && headline.length <= 160 &&
       headline !== view.headline, "Enter a new headline of up to 160 characters.");
     const pending = {
-      id: crypto.randomUUID(), storeId, actorId, entryId, blockKey, base,
+      id: crypto.randomUUID(), storeId, actorId, entryId, base,
+      blockKey: view.blockKey, blockType: view.blockType, blockVersion: view.blockVersion, field: "headline",
       before: view.headline, headline, expires: now() + ttl,
       ...(option && { option }),
       ...(!standalone() && { proposalOnly: true }),
@@ -126,9 +134,11 @@ export function canvas({ db, storeId, entryId, actor, coEditing, resolveOption, 
       const row = await storage.getVersioned(key);
       const pending = row?.value.pending;
       check(bound(review, pending) && pending.actorId === actorId && pending.storeId === storeId &&
-        pending.entryId === entryId && pending.blockKey === blockKey, "Review expired or changed");
+        pending.entryId === entryId, "Review expired or changed");
       const { page, revision, block, view } = await load(db);
-      check(view.base === pending.base && view.headline === pending.before, "Page changed. Reopen the design.");
+      check(pending.blockKey === view.blockKey && pending.blockType === view.blockType &&
+        pending.blockVersion === view.blockVersion && pending.field === "headline" &&
+        view.base === pending.base && view.headline === pending.before, "Page changed. Reopen the design.");
       if (pending.option) {
         const choice = await resolve(pending.option.id, view);
         check(bound(choice.option, pending.option) && choice.headline === pending.headline,

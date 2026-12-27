@@ -18,14 +18,20 @@ function guidance(error) {
 // Attach to a dedicated, server-rendered preview of the merchant's Home page.
 // The supplied port calls only the authenticated Canvas operations.
 export async function mountEditor(root, port, ref, onSaved) {
-  // The host binds each rendered block to its stored _key. Static fallbacks
-  // and visually identical siblings must never become the editing target.
-  const targets = root.querySelectorAll('[data-canvas-block="store-home-opener"]');
-  if (targets.length !== 1) throw new Error("Expected one keyed Home opener");
-  const headings = targets[0].querySelectorAll(":scope > [data-home-opener] > :is(h1,h2)");
-  if (headings.length !== 1) throw new Error("Expected one Home opener headline");
-  const [heading] = headings;
   let view = await port.open(ref);
+  // Compare raw keys instead of interpolating CMS values into selectors.
+  const targets = [...root.querySelectorAll("[data-canvas-block]")]
+    .filter(node => node.dataset.canvasBlock === view.blockKey);
+  if (targets.length !== 1) throw new Error("Expected one keyed hero");
+  const [target] = targets;
+  let headings = [...target.querySelectorAll('[data-canvas-field="headline"]')]
+    .filter(node => node.closest("[data-canvas-block]") === target);
+  if (!headings.length && view.blockType === "home_opener" && view.blockVersion === 1 &&
+      view.blockKey === "store-home-opener" && !target.querySelector("[data-canvas-field]")) {
+    headings = target.querySelectorAll(":scope > [data-home-opener]:not([data-canvas-block]) > :is(h1,h2)");
+  }
+  if (headings.length !== 1 || !headings[0].matches("h1,h2")) throw new Error("Expected one hero headline");
+  const [heading] = headings;
   const panel = document.createElement("section");
   panel.className = "canvas-panel";
   panel.setAttribute("aria-label", "Headline editor");
@@ -138,7 +144,10 @@ export async function mountEditor(root, port, ref, onSaved) {
       } catch {
         pickerFailed = true;
       }
-      view = await port.open(resource);
+      const reopened = await port.open(resource);
+      if (reopened.blockKey !== view.blockKey || reopened.blockType !== view.blockType ||
+          reopened.blockVersion !== view.blockVersion) throw new Error("Hero changed");
+      view = reopened;
       show(view.historical ? "Saved revision · A newer version exists" : "Draft saved · Your live page is unchanged");
       if (pickerFailed) status.textContent = "Draft saved. Reopen the project picker to link it.";
     } catch {
