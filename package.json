@@ -10,6 +10,7 @@
   "exports": {
     ".": "./src/index.js",
     "./board": "./src/board/view.js",
+    "./board/host": "./src/board/host.js",
     "./board.css": "./src/board/view.css",
     "./editor": "./src/editor.js",
     "./editor.css": "./src/editor.css"

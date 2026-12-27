@@ -1,3 +1,4 @@
+import { boardHost } from "../src/board/host.js";
 import { checkRollback } from "./d1-cases.js";
 import { RevisionRepository } from "emdash";
 import test from "node:test";
@@ -43,6 +44,33 @@ test("local D1", async t => {
   const laptop = connect({ actor: () => ({ ...user, id: "other-editor" }) });
   const history = () => new RevisionRepository(db).findByEntry("pages", page.id);
   const adapter = session.getExecutor().adapter;
+
+  await t.test("board HTTP projection, stale replay and revoked access on D1", async () => {
+    const origin = "https://example.test";
+    const { base, resource } = await phone.open();
+    const pair = { base, resource, block: "store-home-opener", options: [
+      { id: "a", headline: "First", by: "Jon", label: "A", privateNote: "internal" },
+      { id: "b", headline: "Second", by: "Mira", label: "B" },
+    ] };
+    let allowed = true;
+    const host = () => boardHost({ origin, db, pair, member: () => allowed && user,
+      previews: { a: "<h1>First</h1>", b: "<h1>Second</h1>" } });
+    const post = (change, source = origin) => host()(new Request(origin, {
+      method: "POST", headers: { origin: source, "Content-Type": "application/json" },
+      body: JSON.stringify({ includePreviews: true, change }),
+    }));
+    const move = { id: "a", version: null, x: -120, y: 33 };
+    assert.equal((await post(move, "https://elsewhere.test")).status, 403);
+    assert.equal((await post({ ...move, headline: "Untrusted" })).status, 400);
+    const state = await (await post(move)).json();
+    assert.equal(state.conflict, false);
+    assert.equal(state.cards[0].privateNote, undefined);
+    assert.equal((await (await post({ ...move, x: 444 })).json()).conflict, true);
+    allowed = false;
+    assert.equal((await post({ id: "a", version: state.cards[0].version, remove: true })).status, 403);
+    allowed = true;
+    assert.deepEqual((await (await post()).json()).cards, state.cards);
+  });
 
   await t.test("request-scoped and raw editors race on the same base", async () => {
     const count = (await history()).length;

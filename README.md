@@ -47,7 +47,7 @@ After a lost response, call `outcome(review.id)` before retrying. A later save d
 
 The local example in [test/board.test.js](test/board.test.js) connects two authorized browser contexts. Use **Compare** to see the same block rendered with two alternative headlines, **Arrange** to move cards, and **Center** to return to the first card. Either editor can remove a card without deleting either alternative. Reconnect restores placements and reloads the alternatives.
 
-The host supplies the immutable base layout, pinned Design and headline alternatives from merchant-owned storage. The example writes them to `runs/board-merchant.json` so they remain readable without Canvas or Pi. Canvas stores placements separately. One in-process coordinator polls for changes, rechecks membership and draft access and expires presence after five seconds. This board is separate from an EmDash entry room. A production host still needs authenticated transport and durable merchant storage.
+The host supplies the immutable base layout, pinned Design and headline alternatives from merchant-owned storage. The example writes them to `runs/board-merchant.json` so they remain readable without Canvas or Pi. Canvas stores placements separately. One in-process coordinator polls for changes, rechecks membership and draft access and expires presence after five seconds. This board is separate from an EmDash entry room. The Fetch adapter below needs merchant session resolution and durable storage.
 
 The option attributed to Pi is a labeled fixture. There is no provider call or AI approval in this prototype. A human must separately review and save through the same draft operation. Publishing stays in EmDash.
 
@@ -76,3 +76,33 @@ Canvas compares the target with the current Home revision and shows the author a
 The browser fixture exercises native Edit mode on a top-level title before importing Canvas. A nested block headline instead uses a revision-guarded layout update. Tests verify stale writes in both directions. The fixture imports internal toolbar and save modules from the pinned EmDash build. It exercises the installed implementation through a local bridge and supplies synthetic identities.
 
 [Hero selection tests](test/hero.test.js) stage mixed native blocks in EmDash SQLite and use a minimal marked browser fixture to isolate selection. A second editor stages a new revision while a board participant stops polling. The test checks stale previews, access loss and preserved drafts with co-editing enabled. It uses the EmDash repositories directly and opens no live co-editing socket. [D1 tests](test/d1.test.js) cover saving just the selected StoreHero in a mixed layout.
+
+### Run the multiplayer board locally
+
+After installing dependencies and extracting the pinned starter files under **Run the proof**, run `node test/board/demo.js`. Open the two printed links in separate browser profiles (a regular and a private window work). Drag a card, pinch with two fingers or roll the wheel over a detail. Drag the background to pan. **Compare** temporarily fits both previews without moving either placement. Close a window, move a card from the other one, then reopen the first link. Ctrl+C ends the disposable store.
+
+This example binds to loopback. Its two synthetic identities share a disposable SQLite database and require no account or provider. Never expose the fixture server publicly. Use the merchant host below for real authorization and durable storage.
+
+### Host a comparison in your own account
+
+1. Choose a unique same-origin path per immutable comparison. In the trusted EmDash host, load the pinned pair and render two self-contained storefront documents keyed by option ID. Use the same saved block key for both. Keep all layout access in that host. Only include the selected hero and approved public styling in the documents. Never place unrelated draft fields or private URLs in them.
+2. Mount the Fetch handler below behind the host's session middleware and request size limit. Set `origin` to the configured HTTPS origin. Resolve the session, board membership, option access and current EmDash role on **every** request. Deny with null. Supply a persistent EmDash database. Keep one handler per comparison for shared presence. Never reuse a path or option ID for a different source.
+3. Mount the browser component on the same origin. It polls every 650 ms. A failed request clears the previews and queued gestures. Reconnect reads the latest accepted positions. A conflicting move refreshes the card. Moves made while disconnected are not queued.
+
+```js
+// Merchant server
+import { boardHost } from "@dinkuskit/canvas/board/host";
+const handleComparison = boardHost({ origin, db, pair, previews, member: resolveCurrentEditor });
+// Route POST for this comparison to handleComparison(request).
+```
+
+```js
+// Merchant browser bundle
+import { connectBoard, mountBoard } from "@dinkuskit/canvas/board";
+import "@dinkuskit/canvas/board.css";
+const stop = mountBoard(root, connectBoard(comparisonPath));
+```
+
+The placement endpoint has no content write or publication operation. Keep the optional preview callback in the authenticated editor. For a separate board origin, the intended bridge grants one selected headline and returns one proposed headline for explicit review. Recheck the key, revision, grant and role in EmDash before review. A scoped grant cannot read the layout or use the editor session endpoint. This example does not implement cross-origin authorization.
+
+For Cloudflare, a guided installer would bind the merchant's existing EmDash identity and D1 database, route each comparison to one coordinator for presence, then verify access and reconnect with two editors. A managed host can supply the same dependencies. Today these are manual integration steps. The tests use local D1 and a loopback server. No installer, distributed presence or deployed Worker is included.

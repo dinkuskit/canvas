@@ -1,0 +1,41 @@
+import { comparison } from "./session.js";
+
+// One immutable comparison per URL. Mount inside the merchant's authenticated
+// host. Only the host has access to the Design, renderer and proposal records.
+export function boardHost({ origin, db, pair, member, previews }) {
+  const sync = comparison({ db, pair });
+  const documents = new Map(pair.options.map(({ id }) => [id, previews[id]]));
+  if ([...documents.values()].some(doc => typeof doc !== "string" || !doc)) {
+    throw new Error("Missing preview");
+  }
+  const headers = { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" };
+  const deny = status => new Response(null, { status, headers });
+
+  return async request => {
+    if (request.method !== "POST" || new URL(request.url).origin !== origin ||
+        request.headers.get("origin") !== origin ||
+        request.headers.get("content-type") !== "application/json") return deny(403);
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return deny(400);
+    }
+    const { change, includePreviews } = body ?? {};
+    if (typeof includePreviews !== "boolean" || (change !== undefined &&
+        (!change || typeof change.id !== "string" || !Object.hasOwn(change, "version") ||
+          Object.keys(change).some(key => !["id", "version", "x", "y", "remove"].includes(key))))) {
+      return deny(400);
+    }
+    try {
+      const state = await sync(db => member(request, db), change);
+      // Never spread option records into the browser response.
+      const cards = state.cards.map(({ id, by, label, version, x, y }) => ({
+        id, by, label, version, x, y, preview: includePreviews ? documents.get(id) : undefined,
+      }));
+      return Response.json({ ...state, cards }, { headers });
+    } catch {
+      return deny(403);
+    }
+  };
+}

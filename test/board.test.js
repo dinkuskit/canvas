@@ -4,18 +4,8 @@ import { readFile, writeFile } from "node:fs/promises";
 import { chromium } from "@playwright/test";
 import { store } from "./helpers/store.js";
 import { renderOptions } from "./board/render.js";
+import { alternatives, listen } from "./board/http.js";
 import { comparison } from "../src/board/session.js";
-
-async function alternatives(connect, page) {
-  const { resource, base, headline } = await connect().open();
-  return {
-    resource, base, original: headline, layout: page.data.layout, block: "store-home-opener",
-    options: [
-      { id: "weekend", label: "Option A", by: "Mira", headline: "Made for the weekend" },
-      { id: "daily", label: "Option B", by: "Pi fixture · Draft only", headline: "Everyday goods, chosen well" },
-    ],
-  };
-}
 
 test("independent placement versions, stale writers, membership and presence expiry", async t => {
   const { db, connect, user, page } = await store(t);
@@ -47,28 +37,25 @@ test("two editors compare pinned alternatives, move, reconnect and unlink", asyn
   const archive = async () => JSON.parse(await readFile(file, "utf8"));
   let sync = comparison({ db, pair: await archive() });
   const previews = await renderOptions(await archive());
-  const script = await readFile("src/board/view.js", "utf8");
-  const css = await readFile("src/board/view.css", "utf8");
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const mira = () => ({ ...user, name: "Mira" });
   let allowed = true;
   const jon = () => allowed && { ...user, id: "other-editor", name: "Jon" };
+  const members = new Map([["fixture=mira", mira], ["fixture=jon", jon]]);
+  const host = await listen(db, pair, previews, members);
+  t.after(host.close);
   async function device(member, width, height) {
     const context = await browser.newContext({ viewport: { width, height }, isMobile: width < 500, hasTouch: width < 500 });
     const tab = await context.newPage();
     tab.setDefaultTimeout(6000);
-    await tab.route("**/*", route => route.abort());
-    // Only send the rendered documents after this request is authorized.
-    await tab.exposeFunction("syncBoard", async change => {
-      const state = await sync(member, change);
-      for (const card of state.cards) card.preview = previews[card.id];
-      return state;
-    });
-    await tab.setContent(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-      <style>body { margin:0 }${css}</style><div id="root"></div>`);
-    await tab.addScriptTag({ type: "module", content: script +
-      `\nmountBoard(document.querySelector("#root"), syncBoard);` });
+    await tab.route("**/*", route => new URL(route.request().url()).origin === host.origin ? route.continue() : route.abort());
+    const first = tab.waitForResponse(host.origin + "/comparison");
+    await tab.goto(host.origin + (member === mira ? "/mira" : "/jon"));
+    const response = await first;
+    assert.match(response.headers()["cache-control"], /no-store/);
+    assert.deepEqual(Object.keys((await response.json()).cards[0]).sort(),
+      ["by", "id", "label", "preview", "version", "x", "y"]);
     await tab.getByText("Connected", { exact: true }).waitFor();
     return tab;
   }
@@ -99,6 +86,18 @@ test("two editors compare pinned alternatives, move, reconnect and unlink", asyn
   const touch = (type, x, y) => session.send("Input.dispatchTouchEvent", {
     type, touchPoints: type === "touchEnd" ? [] : [{ x, y }],
   });
+  const pinch = (type, distance) => session.send("Input.dispatchTouchEvent", { type,
+    touchPoints: distance ? [1, -1].map((sign, i) => ({ id: i + 1, x: 195 + sign * distance, y: 400 })) : [],
+  });
+  await pinch("touchStart", 40);
+  await pinch("touchMove", 75);
+  await pinch("touchEnd");
+  await phone.waitForFunction(() => parseInt(document.querySelector("output").textContent) > 100);
+  await phone.getByText("Center").click();
+  await desktop.mouse.move(180, 280);
+  await desktop.mouse.wheel(0, -120);
+  await desktop.waitForFunction(() => parseInt(document.querySelector("output").textContent) > 100);
+  await desktop.getByText("Center").click();
   await touch("touchStart", 100, 345);
   await touch("touchMove", 134, 380);
   await touch("touchEnd");
@@ -110,7 +109,7 @@ test("two editors compare pinned alternatives, move, reconnect and unlink", asyn
   await desktop.mouse.move(rect.x + 135, rect.y + 50);
   await desktop.mouse.up();
   await phone.waitForFunction(() => document.querySelectorAll("article")[1].style.transform.includes("-70px"));
-  const moved = (await sync(mira)).cards;
+  let moved = (await sync(mira)).cards;
   assert.ok(moved[0].x > 0 && moved[0].y > 0);
   assert.equal(moved[1].x, 565);
   const before = await phone.locator(".plane").getAttribute("style");
@@ -119,6 +118,16 @@ test("two editors compare pinned alternatives, move, reconnect and unlink", asyn
   await touch("touchEnd");
   await phone.waitForFunction(previous => document.querySelector(".plane").getAttribute("style") !== previous, before);
 
+  await phone.context().setOffline(true);
+  await phone.getByText(/Disconnected/).waitFor();
+  const newer = await sync(jon, { id: moved[1].id, version: moved[1].version, x: 510, y: -44 });
+  assert.equal(newer.conflict, false);
+  assert.equal((await sync(mira, moved[1])).conflict, true);
+  moved = newer.cards;
+  await phone.context().setOffline(false);
+  await phone.getByText("Connected", { exact: true }).waitFor();
+  await phone.waitForFunction(() => document.querySelectorAll("article")[1]?.style.transform.includes("-44px"));
+  assert.deepEqual((await sync(mira)).cards, moved);
   allowed = false;
   await desktop.getByText("Disconnected", { exact: false }).waitFor();
   assert.equal(await desktop.locator("article").count(), 0);
