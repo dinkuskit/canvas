@@ -1,6 +1,6 @@
 # DinkusKit Canvas
 
-Select a store's HomeOpener headline on a phone, edit it, compare the preview and save an EmDash draft. Open the saved Design on another device by its exact revision. Publishing stays in the CMS.
+Select a native StoreHero or HomeOpener headline on a phone, edit it, compare the preview and save an EmDash draft. Open the saved Design on another device by its exact revision. Publishing stays in the CMS.
 
 This first editor is an embeddable component for a trusted merchant host. It works without Workspace, Pi or MCP. It has no deployment, public write endpoint, Registry installation or model connection.
 
@@ -24,15 +24,16 @@ Run `npm run model` with Java and `TLA2TOOLS_JAR` pointing at the checksum-verif
 
 ## Host integration
 
-1. Construct `canvas({ db, storeId, entryId, actor, coEditing })` per authenticated request from `@dinkuskit/canvas`. Resolve the Home page ID in the current store. Supply an EmDash SQLite or D1 database and `actor(db)` that reads current membership and EmDash role for the authenticated session and returns `{ id, storeId, role }`. Keep those bindings server-side. Set `coEditing: false` only when native co-editing is disabled throughout the store. Standalone saves fail closed for missing or enabled co-editing settings and when an EmDash room notifier is installed. An idle room can acquire a writer after a point-in-time check. Use native editing for room-enabled stores. The editor requires both draft read and edit-any permissions. Only published, unscheduled Home pages with a live revision and the unique version-one `store-home-opener` block are supported.
+1. Construct `canvas({ db, storeId, entryId, actor, coEditing, blockKey })` per authenticated request from `@dinkuskit/canvas`. Resolve the Home page ID in the current store. Supply an EmDash SQLite or D1 database and `actor(db)` that reads current membership and EmDash role for the authenticated session and returns `{ id, storeId, role }`. Keep those bindings server-side. Set `coEditing: false` only when native co-editing is disabled throughout the store. Standalone saves fail closed for missing or enabled co-editing settings and when an EmDash room notifier is installed. An idle room can acquire a writer after a point-in-time check. Use native editing for room-enabled stores. The editor requires both draft read and edit-any permissions. Only published, unscheduled Home pages with a live revision are supported.
 2. Expose `open(ref?)`, `review(base, headline)`, `save(review)` and `outcome(id)` through the merchant's authenticated, CSRF-protected editor transport. Bind these operations to the human editor. Keep shared caches, public routes, assistants and MCP grants out of this transport. No publication operation is provided.
-3. Render the matching HomeOpener inside a dedicated `data-canvas` preview. Wrap the component directly in `<div data-canvas-block={value._key}>` using the stored block key. Leave static fallback markup unmarked. The editor rejects missing or ambiguous targets even if their text matches. Import `@dinkuskit/canvas/editor.css` and call `mountEditor(root, port, ref?)` from `@dinkuskit/canvas/editor`. Listen to `design-saved` on the root to persist or share the returned reference through the host. The editor emits it once after a confirmed save or recovered receipt, before trying to reopen the revision. The optional [Workspace](https://github.com/dinkuskit/workspace) picker accepts it directly.
+3. Select one version-one `store_hero` or `home_opener` in the revision's `layout`. Supply its unique stored `_key` as `blockKey` on each request, including reopen and recovery. Keys may contain 1–128 letters (ASCII), digits, underscores or hyphens. Omitting the key preserves the original host behavior. Only a unique `home_opener` v1 with key `store-home-opener` can open, even alongside other heroes. Every other selection needs an explicit key, including a lone StoreHero. `open()` returns `blockKey`, `blockType` and `blockVersion` with an opaque `base` for this selection. Reopen before changing selections.
+4. Render the selected block inside a dedicated `data-canvas` preview. Put `data-canvas-block={value._key}` on one container and `data-canvas-field="headline"` on its headline’s `h1` or `h2`. Leave static fallback markup unmarked. Missing or ambiguous targets fail closed. Import `@dinkuskit/canvas/editor.css` and call `mountEditor(root, port, ref?)` from `@dinkuskit/canvas/editor`. Listen to `design-saved` on the root to persist or share the returned reference through the host. The editor emits it once after a confirmed save or recovered receipt, before trying to reopen the revision. The optional [Workspace](https://github.com/dinkuskit/workspace) picker accepts it directly.
 
 ```json
 {"v":1,"storeId":"shop","owner":"canvas","kind":"design","id":"homeEntry","revision":"draftRevision"}
 ```
 
-The Design identifies this page's visual layout at an exact EmDash revision. Missing or unrelated revisions fail closed. An older revision opens read-only. To recover prior text, preview it against the current base and save a new draft. Removing a Design from a project changes no EmDash content.
+A Design link identifies this page's visual layout at an exact EmDash revision. Missing or unrelated revisions fail closed. An older revision opens read-only. To recover prior text, preview it against the current base and save a new draft. Removing a Design from a project changes no EmDash content.
 
 ## Save boundaries
 
@@ -44,7 +45,7 @@ After a lost response, call `outcome(review.id)` before retrying. A later save d
 
 ## Experimental comparison board
 
-The local example in [test/board.test.js](test/board.test.js) connects two authorized browser contexts. Use **Compare** to see the same HomeOpener rendered with two alternative headlines, **Arrange** to move cards, and **Center** to return to the first card. Either editor can remove a card without deleting either alternative. Reconnect restores placements and reloads the alternatives.
+The local example in [test/board.test.js](test/board.test.js) connects two authorized browser contexts. Use **Compare** to see the same block rendered with two alternative headlines, **Arrange** to move cards, and **Center** to return to the first card. Either editor can remove a card without deleting either alternative. Reconnect restores placements and reloads the alternatives.
 
 The host supplies the immutable base layout, pinned Design and headline alternatives from merchant-owned storage. The example writes them to `runs/board-merchant.json` so they remain readable without Canvas or Pi. Canvas stores placements separately. One in-process coordinator polls for changes, rechecks membership and draft access and expires presence after five seconds. This board is separate from an EmDash entry room. A production host still needs authenticated transport and durable merchant storage.
 
@@ -63,11 +64,15 @@ Provide `port.reviewOption(base, id)` through the same authenticated transport. 
 
 ```js
 { id, by, label, headline,
-  target: { design, base, blockKey: "store-home-opener", field: "headline", before } }
+  target: { design, base, blockKey, blockType, blockVersion, field: "headline", before } }
 ```
+
+Use the same stored key in `pair.block` on multi-hero boards. Each choice carries the target above. Keep the previous wrapper around `[data-home-opener]` only when rendering the original `home_opener` v1 with key `store-home-opener`. Its older choices may omit type and version together. Existing Design links and save receipts still point to their exact revisions. Pending reviews created before type, version and field were bound cannot be saved. Reopen the Design and preview again to create a new review.
 
 Canvas compares the target with the current Home revision and shows the author and proposed text. A preview writes no draft. Room-enabled stores can only preview. On standalone stores the human must choose **Save draft**. Keep the review ID privately for recovery. The optional `onSaved(design, reviewId)` runs once after confirmation, before reopening. A failed reopen does not discard the receipt. The host must still check current permissions when linking or opening a Design. A project picker can retry linking via the receipt without invoking save again. Omit these callbacks for manual editing.
 
 ## Native editing coverage
 
 The browser fixture exercises native Edit mode on a top-level title before importing Canvas. A nested block headline instead uses a revision-guarded layout update. Tests verify stale writes in both directions. The fixture imports internal toolbar and save modules from the pinned EmDash build. It exercises the installed implementation through a local bridge and supplies synthetic identities.
+
+[Hero selection tests](test/hero.test.js) stage mixed native blocks in EmDash SQLite and use a minimal marked browser fixture to isolate selection. A second editor stages a new revision while a board participant stops polling. The test checks stale previews, access loss and preserved drafts with co-editing enabled. It uses the EmDash repositories directly and opens no live co-editing socket. [D1 tests](test/d1.test.js) cover saving just the selected StoreHero in a mixed layout.

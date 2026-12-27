@@ -1,11 +1,12 @@
 import { PluginStorageRepository } from "emdash";
 import { canvas } from "../index.js";
+import { isLegacy, matchesTarget } from "../hero.js";
 
 // Experimental, one coordinator per comparison. The host supplies immutable,
 // merchant-owned alternatives and resolves current board membership from the
 // session on every call. Entry access is independently checked by Canvas.
 export function comparison({ db, pair, now = Date.now }) {
-  const { resource, base, options } = structuredClone(pair);
+  const { resource, base, block: blockKey, options } = structuredClone(pair);
   const { storeId, id: entryId, revision } = resource;
   const ids = options.map(option => option.id);
   if (typeof base !== "string" || !base || options.length !== 2 || new Set(ids).size !== 2 ||
@@ -17,13 +18,21 @@ export function comparison({ db, pair, now = Date.now }) {
   return async function sync(member, change) {
     const user = await member(db);
     if (!user?.id || user.storeId !== storeId) throw new Error("Access denied");
-    const editor = canvas({ db, storeId, entryId, actor: () => user });
+    const editor = canvas({ db, storeId, entryId, blockKey, actor: () => user });
     const view = await editor.open(resource);
+    const placement = [storeId, entryId, revision];
+    if (!isLegacy(view)) placement.push(view.blockKey);
+    // Pinned comparisons remain readable even when a newer draft exists.
+    const pinned = { ...view, base };
+    for (const { target } of options) {
+      if (target === undefined && isLegacy(view)) continue;
+      if (!matchesTarget(target, pinned)) throw new Error("Invalid comparison");
+    }
     const cards = [];
     let conflict = false;
     if (change && !ids.includes(change.id)) throw new Error("Unknown placement");
     for (const [index, option] of options.entries()) {
-      const key = JSON.stringify([storeId, entryId, revision, ...ids, option.id]);
+      const key = JSON.stringify([...placement, ...ids, option.id]);
       let row = await positions.getVersioned(key);
       if (change && option.id === change.id) {
         const { x, y, version, remove } = change;

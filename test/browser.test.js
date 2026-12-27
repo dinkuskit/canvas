@@ -98,7 +98,7 @@ test("manual HomeOpener preview and exact draft across isolated browsers, no Pi 
   assert.equal(await laptop.locator("h1").innerText(), sibling.headline);
   assert.deepEqual((await revisions.findById(ref.revision)).data.layout.find(b => b._key === sibling._key), sibling);
 
-  // Missing or duplicate markers and ambiguous headings fail before opening.
+  // Missing or duplicate markers and ambiguous headings fail before any edit controls mount.
   await laptop.addScriptTag({ type: "module", content: editor + "window.mount = mountEditor;" });
   await laptop.waitForFunction(() => window.mount);
   const failures = await laptop.evaluate(async () => {
@@ -107,11 +107,12 @@ test("manual HomeOpener preview and exact draft across isolated browsers, no Pi 
     return Promise.all([block, key + block + "</div>" + key + block, key + block + block].map(async html => {
       const root = document.createElement("main");
       root.innerHTML = html;
-      return window.mount(root, { open() { throw new Error("Opened"); } }).catch(e => e.message);
+      const view = { blockKey: "store-home-opener", blockType: "home_opener", blockVersion: 1 };
+      return window.mount(root, { open: () => view }).catch(e => e.message);
     }));
   });
-  assert.deepEqual(failures, ["Expected one keyed Home opener", "Expected one keyed Home opener",
-    "Expected one Home opener headline"]);
+  assert.deepEqual(failures, ["Expected one keyed hero", "Expected one keyed hero",
+    "Expected one hero headline"]);
   assert.deepEqual(requests, []);
   await laptop.screenshot({ path: "runs/laptop-draft.png" });
   t.diagnostic("Saved and reopened revision " + ref.revision);
