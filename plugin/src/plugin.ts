@@ -202,7 +202,8 @@ async function upsertSharedDesign(
   }
 
   const shareId = crypto.randomUUID();
-  const placementId = `plc_${crypto.randomUUID()}`;
+  // Match the legacy Worker's "shared-headline" card ID so plugin-first upgrades keep saved coordinates.
+  const placementId = "shared-headline";
   const designId = `dsn_${crypto.randomUUID()}`;
   const first: SharedDesign = {
     placementId,

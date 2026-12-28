@@ -276,6 +276,7 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
       const row = db.prepare("SELECT id, data FROM _plugin_storage WHERE plugin_id = 'dinkus-canvas' AND collection = 'shares'").get();
       assert.ok(row, "persisted share row exists");
       const current = JSON.parse(row.data);
+      assert.equal(current.designs[0].placementId, "shared-headline", "fresh v2 share keeps shared-headline initial placementId for plugin-first upgrades");
       const legacyV1 = {
         entryId: current.entryId,
         target: current.target,
@@ -567,6 +568,7 @@ test("real workerd Durable Object migrates pre-upgrade board-v1 storage into can
   const legacyToken = "tok_legacy_workerd_upgrade";
   const tokens = new Set([legacyToken]);
   const proposals = [];
+  let pluginVersion = 1;
 
   const mockSite = createServer(async (req, res) => {
     const origin = `http://127.0.0.1:${mockSite.address().port}`;
@@ -609,21 +611,61 @@ test("real workerd Durable Object migrates pre-upgrade board-v1 storage into can
       for await (const c of req) chunks.push(c);
       const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       if (rpc.params?.name === "dinkus-canvas__board_open") {
-        // Legacy v1 plugin response shape (no designs array)
         res.writeHead(200, { "content-type": "application/json" });
+        const body = pluginVersion === 1
+          ? {
+            label: "Store hero headline",
+            text: "Everyday essentials",
+            limit: 160,
+            expiresAt: "2027-01-04T00:00:00.000Z",
+            proposals,
+          }
+          : {
+            boardId: shareId,
+            title: "Canvas Board",
+            label: "Store hero headline",
+            text: "Everyday essentials",
+            limit: 160,
+            expiresAt: "2027-01-04T00:00:00.000Z",
+            designs: [
+              {
+                placementId: "shared-headline",
+                designId: "dsn_primary_home",
+                pageId: "home",
+                pageTitle: "Home",
+                route: "",
+                revisionId: "rev_home_1",
+                label: "Store hero headline",
+                before: "Everyday essentials",
+                text: "Everyday essentials",
+                limit: 160,
+                by: "Editor",
+                createdAt: "2026-12-28T00:00:00.000Z",
+              },
+              {
+                placementId: "plc_events_2",
+                designId: "dsn_events_2",
+                pageId: "events",
+                pageTitle: "Events",
+                route: "",
+                revisionId: "rev_events_1",
+                label: "Store hero headline",
+                before: "Autumn Screening",
+                text: "Autumn Screening",
+                limit: 160,
+                by: "Editor",
+                createdAt: "2026-12-28T00:00:01.000Z",
+              },
+            ],
+            proposals,
+          };
         res.end(JSON.stringify({
           jsonrpc: "2.0",
           id: 1,
           result: {
             content: [{
               type: "text",
-              text: JSON.stringify({
-                label: "Store hero headline",
-                text: "Everyday essentials",
-                limit: 160,
-                expiresAt: "2027-01-04T00:00:00.000Z",
-                proposals,
-              }),
+              text: JSON.stringify(body),
             }],
           },
         }));
@@ -858,4 +900,17 @@ const seedWorker :Workerd.Worker = (
   assert.equal(postRestart.cards[0].version, 3);
   assert.equal(postRestart.cards[0].x, 330);
   assert.equal(postRestart.cards[0].y, 215);
+
+  // Step 4: Upgraded v2 plugin response keeps migrated (330, 215, v3) on "shared-headline" alongside new designs
+  pluginVersion = 2;
+  const v2AfterUpgrade = await (await fetch(`${worker.origin}/api/state`, {
+    method: "POST",
+    headers: { Cookie: shardedCookie, Origin: worker.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ target }),
+  })).json();
+  assert.equal(v2AfterUpgrade.cards.length, 2);
+  const migratedHome = v2AfterUpgrade.cards.find(c => c.id === "shared-headline");
+  assert.equal(migratedHome.version, 3);
+  assert.equal(migratedHome.x, 330);
+  assert.equal(migratedHome.y, 215);
 });
