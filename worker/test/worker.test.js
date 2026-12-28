@@ -329,6 +329,8 @@ test("full board flow: escaping, Referrer-Policy, CSRF, target binding across sh
   assert.match(boardHtml, /touch-action:none/);
   assert.match(boardHtml, /pointercancel/);
   assert.match(boardHtml, /lostpointercapture/);
+  assert.match(boardHtml, /overflow:auto/);
+  assert.match(boardHtml, /id="center-btn"/);
 
   // CSRF check blocks cross-origin POST /api/propose
   const crossPropose = await worker.fetch(
@@ -571,4 +573,30 @@ test("temporary EmDash 503 preserves valid sessions while proposal errors render
   );
   assert.equal(limitRes.status, 400);
   assert.match(await limitRes.text(), /maximum number of open proposals/i);
+
+  // Far-right and negative saved positions remain reachable inside scrollable surface while preserving shared coordinates
+  mode = "ok";
+  await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, move: { id: "shared-headline", version: null, x: 500, y: 24 } }),
+    }),
+    mock.env,
+  );
+  const farHtml = await (await worker.fetch(new Request(`${workerOrigin}/board`, { headers: { Cookie: cookie } }), mock.env)).text();
+  assert.match(farHtml, /data-x="500" data-y="24"/);
+  assert.match(farHtml, /min-width:812px/);
+
+  await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, move: { id: "shared-headline", version: 1, x: -200, y: -80 } }),
+    }),
+    mock.env,
+  );
+  const negHtml = await (await worker.fetch(new Request(`${workerOrigin}/board`, { headers: { Cookie: cookie } }), mock.env)).text();
+  assert.match(negHtml, /data-x="-200" data-y="-80"/);
+  assert.match(negHtml, /translate\(16px,16px\)/);
 });

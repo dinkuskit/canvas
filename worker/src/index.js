@@ -53,7 +53,8 @@ function html(status, body, extraHeaders) {
       main{max-width:960px;margin:0 auto;padding:24px 16px}
       header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}
       .card{background:#fff;border:1px solid #d5d7d0;border-radius:14px;padding:18px;margin-bottom:16px}
-      .board-surface{position:relative;min-height:360px;background:radial-gradient(#c7cbc4 1px,transparent 1px) #fafaf6 0 0/20px 20px;border:1px solid #d5d7d0;border-radius:14px;overflow:hidden;margin-bottom:16px}
+      .board-surface{position:relative;height:360px;background:radial-gradient(#c7cbc4 1px,transparent 1px) #fafaf6 0 0/20px 20px;border:1px solid #d5d7d0;border-radius:14px;overflow:auto;margin-bottom:16px}
+      .board-plane{position:relative;min-width:100%;min-height:100%}
       .tile{position:absolute;width:280px;padding:14px;background:#fff;border:1px solid #9eaaa5;border-radius:12px;box-shadow:0 4px 14px #19322e14;cursor:grab;user-select:none;touch-action:none}
       .tile:active{cursor:grabbing}
       .meta{font-size:12px;color:#526168;margin-bottom:4px}
@@ -169,22 +170,31 @@ function renderBoardPage(session, shared, boardState, message) {
     text: shared.text,
   };
   const cardPos = boardState.cards.find(c => c.id === currentCard.id) ?? { x: 24, y: 24, version: null };
+  const ox = Math.max(0, 16 - cardPos.x);
+  const oy = Math.max(0, 16 - cardPos.y);
+  const planeW = Math.max(360, Math.round(cardPos.x + ox + 312));
+  const planeH = Math.max(340, Math.round(cardPos.y + oy + 160));
 
   return `<header>
       <div>
         <h1>Canvas Board</h1>
         <div class="status">Presence: <span id="people">${initialPeople || "You"}</span> · <span id="sync-status">Connected</span></div>
       </div>
-      <form method="post" action="/api/signout">
-        ${targetInputs(session)}
-        <button type="submit" class="secondary">Sign out</button>
-      </form>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button type="button" id="center-btn" class="secondary">Center card</button>
+        <form method="post" action="/api/signout">
+          ${targetInputs(session)}
+          <button type="submit" class="secondary">Sign out</button>
+        </form>
+      </div>
     </header>
     ${message ? `<div class="card" role="status">${escapeHtml(message)}</div>` : ""}
     <div class="board-surface" id="surface">
-      <div class="tile" id="tile-shared" data-id="${escapeHtml(currentCard.id)}" style="transform:translate(${Math.round(cardPos.x)}px,${Math.round(cardPos.y)}px)">
-        <div class="meta">${escapeHtml(currentCard.label)} · shared until ${escapeHtml(String(shared.expiresAt).slice(0, 10))}</div>
-        <h2>${escapeHtml(currentCard.text)}</h2>
+      <div class="board-plane" id="plane" style="min-width:${planeW}px;min-height:${planeH}px">
+        <div class="tile" id="tile-shared" data-id="${escapeHtml(currentCard.id)}" data-x="${Math.round(cardPos.x)}" data-y="${Math.round(cardPos.y)}" style="transform:translate(${Math.round(cardPos.x + ox)}px,${Math.round(cardPos.y + oy)}px)">
+          <div class="meta">${escapeHtml(currentCard.label)} · shared until ${escapeHtml(String(shared.expiresAt).slice(0, 10))}</div>
+          <h2>${escapeHtml(currentCard.text)}</h2>
+        </div>
       </div>
     </div>
     <section class="card">
@@ -204,14 +214,36 @@ function renderBoardPage(session, shared, boardState, message) {
       (() => {
         const cards = ${initialCards};
         const target = ${targetJson};
+        const surface = document.getElementById("surface");
+        const plane = document.getElementById("plane");
         const tile = document.getElementById("tile-shared");
+        const centerBtn = document.getElementById("center-btn");
         const statusEl = document.getElementById("sync-status");
         const peopleEl = document.getElementById("people");
         let cur = cards.find(c => c.id === "shared-headline") || { id: "shared-headline", x: 24, y: 24, version: null };
         let drag = null;
         let stopped = false;
         let timer = null;
-        const paint = c => { tile.style.transform = "translate(" + Math.round(c.x) + "px," + Math.round(c.y) + "px)"; };
+        let originOffset = { x: 0, y: 0 };
+        const paint = c => {
+          originOffset = { x: Math.max(0, 16 - c.x), y: Math.max(0, 16 - c.y) };
+          const dx = Math.round(c.x + originOffset.x);
+          const dy = Math.round(c.y + originOffset.y);
+          plane.style.minWidth = Math.max(surface.clientWidth, dx + 312) + "px";
+          plane.style.minHeight = Math.max(surface.clientHeight, dy + 160) + "px";
+          tile.style.transform = "translate(" + dx + "px," + dy + "px)";
+          tile.dataset.x = String(Math.round(c.x));
+          tile.dataset.y = String(Math.round(c.y));
+        };
+        const centerCard = () => {
+          const dx = Math.round(cur.x + originOffset.x);
+          const dy = Math.round(cur.y + originOffset.y);
+          surface.scrollLeft = Math.max(0, dx - Math.max(16, Math.round((surface.clientWidth - 280) / 2)));
+          surface.scrollTop = Math.max(0, dy - 24);
+        };
+        paint(cur);
+        centerCard();
+        centerBtn.addEventListener("click", centerCard);
         const stopSync = msg => { stopped = true; if (timer) clearInterval(timer); statusEl.textContent = msg; };
         async function sync(move) {
           if (stopped) return;
