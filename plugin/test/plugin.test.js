@@ -201,7 +201,7 @@ test("Canvas in a real EmDash site", { timeout: 300_000 }, async t => {
     const before = contentRows(data);
     const { id } = before.pages[0];
     const shared = await open();
-    assert.deepEqual(Object.keys(shared).sort(), ["expiresAt", "label", "limit", "proposals", "text"]);
+    assert.deepEqual(Object.keys(shared).sort(), ["boardId", "designs", "expiresAt", "label", "limit", "proposals", "text", "title"]);
     assert.equal(JSON.stringify(shared).includes("Made to last"), false);
     for (const [name, args] of [
       ["content_get", { collection: "pages", id }],

@@ -85,6 +85,11 @@ export async function pkceChallenge(verifier) {
   return base64Url(new Uint8Array(digest));
 }
 
+export async function sha256Hex(value) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(value)));
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
 function rejectRedirect(response) {
   if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
     throw new Error("REDIRECT_REJECTED");

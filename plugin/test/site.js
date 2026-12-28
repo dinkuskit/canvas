@@ -33,7 +33,7 @@ export async function startSite({ data, port, canvas, mode = "dev" }) {
   delete env.NODE_ENV;
   const child = production
     ? spawn(process.execPath, [`${data}/dist/server/entry.mjs`], { cwd: root, env: { ...env, NODE_ENV: "production", HOST: "127.0.0.1", PORT: String(port) } })
-    : spawn(process.execPath, [astro, "dev", "--host", "127.0.0.1", "--port", String(port)], { cwd: root, env });
+    : spawn(process.execPath, [astro, "dev", "--ignore-lock", "--host", "127.0.0.1", "--port", String(port)], { cwd: root, env });
   let log = "";
   child.stdout.on("data", chunk => { log += chunk; });
   child.stderr.on("data", chunk => { log += chunk; });
