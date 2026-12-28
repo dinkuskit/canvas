@@ -726,4 +726,36 @@ test("review regressions: isolated coexisting legacy pairs, unsupported/unrender
   }).handle(req());
   assert.equal(reopenedProtoPlacement.status, 200);
   assert.ok((await reopenedProtoPlacement.json()).cards.find(c => c.id === "__proto__").preview.includes("<h1>Proto Placement Preview</h1>"));
+
+  // 8. boardHost startup preview validation uses the same fallback resolver as response projection
+  const fallbackCompHost = boardHost({
+    origin,
+    db,
+    pair: {
+      ...preUpgradePair,
+      options: [
+        { id: "weekend", placementId: "home-slot-a", label: "Slot A", by: "Mira", headline: "Weekend drop", target: latestTarget },
+      ],
+    },
+    previews: { weekend: "<h1>Weekend Fallback</h1>" },
+    member: () => mira(),
+  });
+  const fallbackCompRes = await fallbackCompHost(req());
+  assert.equal(fallbackCompRes.status, 200);
+  assert.ok((await fallbackCompRes.json()).cards[0].preview.includes("<h1>Weekend Fallback</h1>"));
+
+  const fallbackMultiHost = boardHost({
+    origin,
+    db,
+    storeId: "demo",
+    boardId: "fallback-multi-preview",
+    items: [
+      { placementId: "home-slot-a", designId: "design-home-v9", label: "Home", by: "Mira" },
+    ],
+    previews: { "home-slot-a": "<h1>Placement Keyed Preview</h1>" },
+    member: () => mira(),
+  });
+  const fallbackMultiRes = await fallbackMultiHost(req());
+  assert.equal(fallbackMultiRes.status, 200);
+  assert.ok((await fallbackMultiRes.json()).cards[0].preview.includes("<h1>Placement Keyed Preview</h1>"));
 });

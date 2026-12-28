@@ -1,31 +1,33 @@
 import { projectComparison } from "./project.js";
 import { board, comparison } from "./session.js";
 
-function makePreviewLookup(previews, requiredKeys = []) {
+function makePreviewLookup(previews, initialItems = []) {
+  let lookup;
   if (typeof previews === "function") {
-    return card => {
+    lookup = card => {
       const doc = previews(card);
       if (typeof doc !== "string" || !doc) throw new Error("Missing preview");
       return doc;
     };
+  } else {
+    const map = previews instanceof Map
+      ? new Map(previews)
+      : new Map(Object.entries(previews ?? {}));
+    lookup = card => {
+      const candidates = typeof card === "string"
+        ? [card]
+        : [card.previewKey, card.placementId, card.id, card.optionId, card.designId].filter(k => typeof k === "string");
+      for (const key of candidates) {
+        const doc = map.get(key);
+        if (typeof doc === "string" && doc) return doc;
+      }
+      throw new Error("Missing preview");
+    };
   }
-  const map = previews instanceof Map
-    ? new Map(previews)
-    : new Map(Object.entries(previews ?? {}));
-  for (const key of requiredKeys) {
-    const doc = map.get(key);
-    if (typeof doc !== "string" || !doc) throw new Error("Missing preview");
+  if (typeof previews !== "function") {
+    for (const item of initialItems) lookup(item);
   }
-  return card => {
-    const candidates = typeof card === "string"
-      ? [card]
-      : [card.previewKey, card.placementId, card.id, card.optionId, card.designId].filter(k => typeof k === "string");
-    for (const key of candidates) {
-      const doc = map.get(key);
-      if (typeof doc === "string" && doc) return doc;
-    }
-    throw new Error("Missing preview");
-  };
+  return lookup;
 }
 
 // Mount inside the merchant's authenticated host. Supports both pinned
@@ -35,17 +37,11 @@ export function boardHost(options) {
   const { origin, db, pair, member, previews, boardId, projectId, storeId, title, items, resolveAccess, forkDesign } = options;
   if (pair !== undefined) {
     const sync = comparison({ db, pair, projectId, boardId });
-    const requiredKeys = Array.isArray(pair.options)
-      ? pair.options.map(option => option.previewKey ?? option.placementId ?? option.id)
-      : [];
-    const preview = makePreviewLookup(previews, requiredKeys);
+    const preview = makePreviewLookup(previews, Array.isArray(pair.options) ? pair.options : []);
     const active = { sync, member, preview, allowMutations: false, allowFork: false };
     return transport(origin, () => active);
   }
-  const requiredKeys = Array.isArray(items)
-    ? items.map(item => item.previewKey ?? item.designId ?? item.placementId ?? item.id)
-    : [];
-  const preview = makePreviewLookup(previews, requiredKeys);
+  const preview = makePreviewLookup(previews, Array.isArray(items) ? items : []);
   const validatePlacement = item => {
     try {
       preview(item);
