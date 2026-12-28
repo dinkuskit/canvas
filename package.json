@@ -2,11 +2,28 @@
   "name": "@dinkuskit/canvas",
   "version": "0.0.0",
   "private": true,
+  "description": "Preview and compare storefront edits and save EmDash drafts in a trusted merchant host",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dinkuskit/canvas.git"
+  },
   "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=24.22.0"
   },
+  "files": [
+    "src/index.js",
+    "src/draft-commit.js",
+    "src/hero.js",
+    "src/editor.js",
+    "src/editor.css",
+    "src/board/host.js",
+    "src/board/project.js",
+    "src/board/session.js",
+    "src/board/view.js",
+    "src/board/view.css"
+  ],
   "exports": {
     ".": "./src/index.js",
     "./board": "./src/board/view.js",

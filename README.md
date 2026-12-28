@@ -134,3 +134,15 @@ return board.handle(request);
 - Wire the Workspace `mountProjects` port's `add` to the save action and `open` to Workspace. On `resource-open`, mount the normal board with a unique URL for that project and Design revision. Reconstruct the handler from those identities on restart. No original render inputs are needed. Keep the EmDash revision, project and plugin storage together. There is no recovery from deletion or rollback of the database itself.
 - Workspace links the Design first. A failure before the comparison is stored can leave a plain Design link. Retry with identical inputs. Canvas checks the stored bytes before confirming. Concurrent different first saves cannot replace each other. Use another project or Design revision for a different pair. Each project starts with its own placements. Unlinking hides the board and preserves the source. Reopening never reattaches a removed link.
 - The [browser test](test/resume.test.js) uses two Chromium contexts, the pinned Workspace picker, the real StoreHero renderer and a new process on the same SQLite file. Its [loopback host](test/board/project-host.js) is a synthetic example with one Design per project. The [storage tests](test/board/project-cases.js) run on SQLite and local D1. The bounded [project model](docs/tla/Project.tla) exercises competing saves, lost replies, unlinking and restart under atomic storage operations. Permission checks are per request. The model does not simulate revocation in the middle of a database operation.
+
+## Try the npm package locally
+
+Use Node from `.nvmrc` and run `npm pack` in this checkout. From your EmDash 1.8.0 host project, install the resulting tarball.
+
+```sh
+npm install /path/to/dinkuskit-canvas-0.0.0.tgz
+```
+
+This private preview packages the editor, board, trusted host adapters and stylesheets. The merchant host supplies authentication, page access and preview rendering. Installing the library does not start a board server or register an EmDash plugin.
+
+See the [isolated install check](proof/npm-preview/PROOF.md) to verify each public import.
