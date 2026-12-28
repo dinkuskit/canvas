@@ -19,6 +19,7 @@
 }
 .board .jump-menu ul { list-style:none; margin:8px 0 0; padding:0; max-height:240px; overflow:auto; display:grid; gap:4px }
 .board .jump-menu li {
+  content-visibility:auto; contain-intrinsic-size:auto 32px;
   display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 10px;
   border-radius:10px; cursor:pointer;
 }
