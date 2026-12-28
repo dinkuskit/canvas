@@ -1,0 +1,48 @@
+{
+  "$schema": "./node_modules/@emdash-cms/plugin-cli/schemas/emdash-plugin.schema.json",
+  "slug": "dinkus-canvas",
+  "publisher": "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
+  "name": "Canvas",
+  "description": "Propose a page headline, approve it, then review it in the EmDash editor before anything is saved.",
+  "license": "MIT",
+  "author": {
+    "name": "DinkusKit",
+    "url": "https://github.com/dinkuskit"
+  },
+  "security": {
+    "url": "https://github.com/dinkuskit/canvas/security"
+  },
+  "repo": "https://github.com/dinkuskit/canvas",
+  // No content capability. The plugin sees page text only when an editor
+  // presses a button in the panel, and can only suggest a change to the open
+  // form. EmDash saves and publishes.
+  "capabilities": ["admin.editor-draft:read", "admin.editor-draft:patch"],
+  "allowedHosts": [],
+  "storage": {
+    "proposals": { "indexes": ["entryId", "status", "createdAt"] },
+    "shares": { "indexes": ["entryId", "createdAt"] }
+  },
+  "admin": {
+    "settingsSchema": {
+      "boardUrl": {
+        "type": "url",
+        "label": "Board address (optional)",
+        "description": "Leave empty to work entirely in EmDash. With an address, editors can share one headline at a time and open it on that board.",
+        "placeholder": "https://board.example.com/open"
+      }
+    },
+    "pages": [{ "path": "/overview", "label": "Canvas", "icon": "layout" }],
+    "editorPanels": [
+      {
+        "id": "canvas",
+        "title": "Canvas",
+        "route": "editor/panel",
+        "collections": ["pages"],
+        "draft": {
+          "read": { "fields": ["title", "layout"] },
+          "patch": { "fields": ["title", "layout"] }
+        }
+      }
+    ]
+  }
+}
