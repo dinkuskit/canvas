@@ -239,11 +239,11 @@ function normalizeDesigns(sharedData) {
   }
   return [{
     placementId: "shared-headline",
-    designId: "shared-headline",
+    designId: "",
     pageId: "home",
     pageTitle: String(sharedData?.label || "Page"),
     route: "",
-    revisionId: "legacy",
+    revisionId: "",
     label: String(sharedData?.label || "Headline"),
     before: String(sharedData?.text ?? ""),
     text: String(sharedData?.text ?? ""),
@@ -283,9 +283,9 @@ function mergeBoardCards(designs, persistedCards, includePreviews) {
     return {
       id: d.placementId,
       placementId: d.placementId,
-      designId: d.designId,
+      ...(d.designId && { designId: d.designId }),
       pageId: d.pageId,
-      revisionId: d.revisionId,
+      ...(d.revisionId && { revisionId: d.revisionId }),
       page: d.pageTitle || d.pageId,
       ...(d.route && { route: d.route }),
       group: d.pageId,
@@ -365,23 +365,24 @@ if (bootstrapEl && root) {
   function syncDesignOptions(cards) {
     latestCards = cards;
     const prev = designSelect.value;
-    const nextKey = cards.map(c => c.designId + "|" + c.revisionId + "|" + c.text).join("\\n");
+    const nextKey = cards.map(c => (c.designId || "") + "|" + (c.revisionId || "") + "|" + c.id + "|" + c.text).join("\\n");
     if (designSelect.dataset.key !== nextKey) {
       designSelect.dataset.key = nextKey;
       designSelect.replaceChildren();
       for (const card of cards) {
         const opt = document.createElement("option");
-        opt.value = card.designId || card.id;
+        opt.value = card.designId || "";
+        opt.dataset.cardId = card.id;
         opt.dataset.revisionId = card.revisionId || "";
         opt.dataset.limit = String(card.limit || 160);
         opt.textContent = (card.page || card.route || "Page") + " · " + (card.text || card.label);
         designSelect.append(opt);
       }
-      if (prev && cards.some(c => (c.designId || c.id) === prev)) {
+      if (prev && cards.some(c => (c.designId || "") === prev)) {
         designSelect.value = prev;
       }
     }
-    const chosen = cards.find(c => (c.designId || c.id) === designSelect.value) || cards[0];
+    const chosen = cards.find(c => (c.designId || "") === designSelect.value) || cards[0];
     textInput.maxLength = chosen?.limit || 160;
     submitBtn.disabled = cards.length === 0;
   }
@@ -411,7 +412,7 @@ if (bootstrapEl && root) {
   renderProposals(latestProposals);
 
   designSelect.addEventListener("change", () => {
-    const chosen = latestCards.find(c => (c.designId || c.id) === designSelect.value);
+    const chosen = latestCards.find(c => (c.designId || "") === designSelect.value);
     if (chosen?.limit) textInput.maxLength = chosen.limit;
   });
 
@@ -425,21 +426,19 @@ if (bootstrapEl && root) {
 
   proposeForm.addEventListener("submit", async event => {
     event.preventDefault();
-    const chosen = latestCards.find(c => (c.designId || c.id) === designSelect.value) || latestCards[0];
+    const chosen = latestCards.find(c => (c.designId || "") === designSelect.value) || latestCards[0];
     const text = textInput.value.trim();
     if (!chosen || !text) return;
     submitBtn.disabled = true;
     drawerStatus.textContent = "Sending proposal…";
     try {
+      const payload = { target, text };
+      if (chosen.designId) payload.designId = chosen.designId;
+      if (chosen.revisionId) payload.revisionId = chosen.revisionId;
       const res = await fetch("/api/propose", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          target,
-          designId: chosen.designId || chosen.id,
-          revisionId: chosen.revisionId || undefined,
-          text,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -481,7 +480,7 @@ function renderBoardHtml(session, sharedData, boardState, notice) {
   const target = { site: session.siteOrigin, plugin: session.pluginId, share: session.shareId };
 
   const fallbackCards = cards.map(c =>
-    `<article data-id="${escapeHtml(c.id)}" data-design-id="${escapeHtml(c.designId)}" data-page-id="${escapeHtml(c.pageId)}" data-revision-id="${escapeHtml(c.revisionId)}" data-x="${Math.round(c.x)}" data-y="${Math.round(c.y)}"><h2>${escapeHtml(c.text)}</h2><p>${escapeHtml(c.page)}${c.route ? ` (${escapeHtml(c.route)})` : ""} · ${escapeHtml(c.label)}</p></article>`).join("");
+    `<article data-id="${escapeHtml(c.id)}"${c.designId ? ` data-design-id="${escapeHtml(c.designId)}"` : ""} data-page-id="${escapeHtml(c.pageId)}"${c.revisionId ? ` data-revision-id="${escapeHtml(c.revisionId)}"` : ""} data-x="${Math.round(c.x)}" data-y="${Math.round(c.y)}"><h2>${escapeHtml(c.text)}</h2><p>${escapeHtml(c.page)}${c.route ? ` (${escapeHtml(c.route)})` : ""} · ${escapeHtml(c.label)}</p></article>`).join("");
   const fallbackProposals = proposals.length
     ? `<ul>${proposals.map(p => `<li><strong>${escapeHtml(p.text)}</strong> (${escapeHtml(p.by)} · ${escapeHtml(p.status)})</li>`).join("")}</ul>`
     : `<p>No proposals sent from this board yet.</p>`;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -264,6 +265,31 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
   assert.deepEqual([...shareUrl.searchParams.keys()], ["site", "plugin", "share"]);
   const shareId = shareUrl.searchParams.get("share");
 
+  // Rewrite the persisted share in EmDash storage to an exact pre-upgrade v1 record
+  // (no `v`, no `designs` array, shorter original expiresAt) to verify real upgrade compatibility.
+  const originalExpiresAt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
+  {
+    const db = new DatabaseSync(`${siteData}/site.db`);
+    try {
+      const row = db.prepare("SELECT id, data FROM _plugin_storage WHERE plugin_id = 'dinkus-canvas' AND collection = 'shares'").get();
+      assert.ok(row, "persisted share row exists");
+      const current = JSON.parse(row.data);
+      const legacyV1 = {
+        entryId: current.entryId,
+        target: current.target,
+        label: current.label,
+        text: current.text,
+        limit: current.limit,
+        sharedBy: current.sharedBy,
+        createdAt: current.createdAt,
+        expiresAt: originalExpiresAt,
+      };
+      db.prepare("UPDATE _plugin_storage SET data = ? WHERE id = ?").run(JSON.stringify(legacyV1), row.id);
+    } finally {
+      db.close();
+    }
+  }
+
   const boardA = await approveOAuthAndOpenBoard(contextA, shareHref);
   assert.equal(await boardA.locator("article[data-id]").count(), 1);
   assert.equal(await boardA.locator('[data-action="remove"]:visible').count(), 0, "Worker board hides remove button");
@@ -276,10 +302,23 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
     });
     return res.json();
   }, target);
-  const originalExpiresAt = initialStateSnap.expiresAt;
-  assert.ok(originalExpiresAt, "initial share has expiresAt");
+  assert.equal(initialStateSnap.expiresAt, originalExpiresAt, "persisted v1 share loads with original expiresAt");
+  assert.equal(initialStateSnap.cards[0].id, "shared-headline", "persisted v1 share preserves shared-headline placementId");
 
-  // 3. Share 2 designs on `events` (current headline + alternative variant) -> 2 pages, 3 designs total.
+  // Save a custom coordinate on the legacy v1 card before upgrading it to v2 by adding Events designs.
+  const preUpgradeMove = await boardA.evaluate(async t => {
+    const res = await fetch("/api/state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: t, change: { id: "shared-headline", version: null, x: 215, y: 145 } }),
+    });
+    return res.json();
+  }, target);
+  assert.equal(preUpgradeMove.cards[0].x, 215);
+  assert.equal(preUpgradeMove.cards[0].y, 145);
+  assert.equal(preUpgradeMove.cards[0].version, 1);
+
+  // 3. Share 2 designs on `events` (current headline + alternative variant) -> upgrades persisted v1 share in place to 2 pages, 3 designs.
   await openCanvasPanel(eventsId);
   await panelBtn("Suggest wording").click();
   const eventsShareForm1 = settings.getByRole("group", { name: "Share with board" });
@@ -296,7 +335,7 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
 
   await until(async () => (await boardA.locator("article[data-id]").count()) === 3, "3 cards appear on board A");
 
-  // Verify 4 distinct identity dimensions, preserved share expiry, no fabricated entry-ID routes, and zero leakage.
+  // Verify 4 distinct identity dimensions, preserved v1 placement coordinates & expiry, no fabricated routes, and zero leakage.
   const stateSnap = await boardA.evaluate(async t => {
     const res = await fetch("/api/state", {
       method: "POST",
@@ -306,6 +345,11 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
     return res.json();
   }, target);
   assert.equal(stateSnap.expiresAt, originalExpiresAt, "adding designs preserves original 7-day share expiry");
+  const upgradedLegacyCard = stateSnap.cards.find(c => c.id === "shared-headline");
+  assert.ok(upgradedLegacyCard, "upgraded v1 share retains shared-headline placementId");
+  assert.equal(upgradedLegacyCard.x, 215, "upgraded v1 share preserves saved x");
+  assert.equal(upgradedLegacyCard.y, 145, "upgraded v1 share preserves saved y");
+  assert.equal(upgradedLegacyCard.version, 1, "upgraded v1 share preserves saved version");
   assert.equal(stateSnap.cards.length, 3);
   assert.equal(new Set(stateSnap.cards.map(c => c.pageId)).size, 2);
   assert.equal(new Set(stateSnap.cards.map(c => c.designId)).size, 3);
@@ -395,7 +439,7 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
     return res.json();
   }, target);
   const movedCard = canonicalAfterMove.cards.find(c => c.id === movedId);
-  assert.equal(movedCard.version, 1);
+  assert.equal(movedCard.version, 2);
 
   // Stale placement move returns conflict: true without overwriting.
   const staleMoveRes = await boardA.evaluate(async ({ t, id }) => {
@@ -450,7 +494,7 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
     return res.json();
   }, target);
   const persistedMoved = afterRestart.cards.find(c => c.id === movedId);
-  assert.equal(persistedMoved.version, 1);
+  assert.equal(persistedMoved.version, 2);
   assert.equal(persistedMoved.x, movedCard.x);
   assert.equal(persistedMoved.y, movedCard.y);
 

@@ -141,7 +141,16 @@ function createFakeEmDash(siteOrigin, { crossOriginMeta = false, scopeOverride =
             result: { content: [{ type: "text", text: JSON.stringify({ error: "SHARE_UNAVAILABLE" }) }] },
           });
         }
-        const entry = { id: randomUUID(), text: rpc.params.arguments.text, by: "Collaborator", status: "open" };
+        // Legacy v1 plugin enforces z.strictObject({ share, text }) and rejects extra keys.
+        const extraKeys = Object.keys(rpc.params.arguments).filter(k => k !== "share" && k !== "text");
+        if (extraKeys.length) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { content: [{ type: "text", text: JSON.stringify({ error: "INVALID_INPUT", extraKeys }) }] },
+          });
+        }
+        const entry = { id: randomUUID(), text: rpc.params.arguments.text, by: "Collaborator", status: "open", args: rpc.params.arguments };
         proposals.push(entry);
         return Response.json({
           jsonrpc: "2.0",
@@ -944,6 +953,25 @@ test("pre-upgrade board-v1 shared-headline coordinates migrate once and stay syn
   assert.equal(newUserState.cards[0].y, 185);
   assert.equal(newUserState.cards[0].version, 2);
   assert.equal("route" in newUserState.cards[0], false, "unknown route omitted instead of fabricated");
+  assert.equal("designId" in newUserState.cards[0], false, "legacy v1 response omits synthetic designId");
+  assert.equal("revisionId" in newUserState.cards[0], false, "legacy v1 response omits synthetic revisionId");
+
+  // Upgraded Worker JSON proposal against strict legacy v1 plugin forwards ONLY { share, text }
+  const card = newUserState.cards[0];
+  const drawerPayload = { target, text: "Spring Screening" };
+  if (card.designId) drawerPayload.designId = card.designId;
+  if (card.revisionId) drawerPayload.revisionId = card.revisionId;
+  const legacyProposeRes = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: shardedCookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify(drawerPayload),
+    }),
+    shardedEnv,
+  );
+  assert.equal(legacyProposeRes.status, 200);
+  assert.equal((await legacyProposeRes.json()).ok, true);
+  assert.deepEqual(Object.keys(fake.proposals.at(-1).args).sort(), ["share", "text"]);
 
   // Legacy cookie holder moves v2 -> v3 and new user sees v3 immediately
   const legacyMove = await (await worker.fetch(
