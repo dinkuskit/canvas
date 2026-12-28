@@ -13,10 +13,10 @@ export function boardHost({ origin, db, pair, member, previews }) {
   return transport(origin, () => board);
 }
 
-// Save is a trusted server operation, never a browser-supplied pair or HTML.
+// Save and option are trusted server operations, never browser-supplied data.
 export function projectBoard(options) {
-  const { save, resolve } = projectComparison(options);
-  return { save, handle: transport(options.origin, resolve) };
+  const { save, resolve, option } = projectComparison(options);
+  return { save, option, handle: transport(options.origin, resolve) };
 }
 
 const deniedErrors = new Set([

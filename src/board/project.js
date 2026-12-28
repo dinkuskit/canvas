@@ -1,5 +1,6 @@
 import { PluginStorageRepository } from "emdash";
-import { bound } from "../hero.js";
+import { canvas } from "../index.js";
+import { bound, fieldLimit, isLegacy, matchesTarget, optionText } from "../hero.js";
 import { comparison } from "./session.js";
 
 // Only trusted host renders. The inert, sandboxed preview has no network
@@ -73,6 +74,30 @@ export function projectComparison({ db, projectId, resource, workspace, member }
     return projects.open(projectId, ref);
   }
 
+  async function option(request, id) {
+    await workspace(request).open(projectId, ref);
+    const { data: { pair } } = await read();
+    const user = await editor(request, pair);
+    if (!user?.id || user.storeId !== ref.storeId) throw new Error("Access denied");
+    const view = await canvas({
+      db, storeId: ref.storeId, entryId: ref.id, blockKey: pair.block,
+      field: pair.field, actor: () => user,
+    }).open(ref);
+    if (typeof id !== "string" || !/^[a-z0-9-]{1,64}$/.test(id)) return null;
+    const choice = pair.options.find(item => item.id === id);
+    if (!choice) return null;
+    const text = optionText(choice);
+    const limit = fieldLimit(view.blockType, view.field);
+    if (typeof text !== "string" || !text.trim() || text.length > limit) {
+      throw new Error("Comparison unavailable");
+    }
+    const pinned = { ...view, base: pair.base };
+    if ((choice.target !== undefined || !isLegacy(view)) && !matchesTarget(choice.target, pinned)) {
+      throw new Error("Comparison unavailable");
+    }
+    return structuredClone(choice);
+  }
+
   let board;
   async function resolve(request) {
     await workspace(request).open(projectId, ref);
@@ -86,5 +111,5 @@ export function projectComparison({ db, projectId, resource, workspace, member }
     }
     return board;
   }
-  return { save, resolve };
+  return { save, resolve, option };
 }

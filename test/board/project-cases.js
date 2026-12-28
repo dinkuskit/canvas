@@ -90,9 +90,44 @@ export async function projectCases({ db, connect, user, page }) {
   assert.equal((await read(independent)).cards.length, 2);
   assert.deepEqual(await storage.get(key), saved);
 
+  // option(request, id) is server-only, returns sanitized choices, and rechecks
+  // access and storage checksum on every call (no stale cache reuse).
+  const expectedChoice = saved.data.pair.options[0];
+  const resolved = await resumed.option(request(), "weekend");
+  assert.deepEqual(resolved, expectedChoice);
+  assert.equal("note" in resolved, false);
+  resolved.headline = "mutated";
+  assert.deepEqual(await resumed.option(request(), "weekend"), expectedChoice);
+  assert.equal(await resumed.option(request(), "missing"), null);
+  assert.equal(await resumed.option(request(), ""), null);
+  assert.equal(await resumed.option(request(), 123), null);
+  assert.equal(await resumed.option(request(), "__proto__"), null);
+
+  view = false;
+  await assert.rejects(resumed.option(request(), "weekend"), /Access denied/);
+  view = true;
+  allowed = false;
+  await assert.rejects(resumed.option(request(), "weekend"), /Access denied/);
+  allowed = true;
+  edit = false;
+  await assert.rejects(resumed.option(request(), "weekend"), /Access denied/);
+  edit = true;
+  await assert.rejects(
+    projectBoard({ ...options, member: () => ({ ...user, storeId: "other-store" }) }).option(request(), "weekend"),
+    /Access denied/
+  );
+  await assert.rejects(
+    projectBoard({ ...options, member: () => ({ ...user, role: "viewer" }) }).option(request(), "weekend"),
+    /Access denied/
+  );
+  await ws.remove(projectId, resource);
+  await assert.rejects(resumed.option(request(), "weekend"), /Resource unavailable/);
+  await ws.add(projectId, resource);
+
   saved.data.documents.daily = "";
   await storage.put(key, saved);
   assert.equal((await projectBoard(options).handle(request())).status, 403);
+  await assert.rejects(resumed.option(request(), "weekend"), /Comparison unavailable/);
   await assert.rejects(save(), /unavailable/);
 
   // Legacy home_opener v1 targets omit blockType and blockVersion together.
