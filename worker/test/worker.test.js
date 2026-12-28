@@ -6,6 +6,12 @@ import test from "node:test";
 import { parseAllowedOrigins, validateSiteOrigin } from "../src/auth.js";
 import { BOARD_VIEW_CSS, BOARD_VIEW_JS } from "../src/board-assets.js";
 import { CanvasBoardRoom, createWorkerHandler } from "../src/index.js";
+import {
+  MAX_WS_PAYLOAD_BYTES,
+  checkAttachment,
+  checkPayloadByteLimit,
+  safeCloseArgs,
+} from "../src/room.js";
 
 function makeRoomSql(db) {
   return {
@@ -1054,4 +1060,151 @@ test("pre-upgrade board-v1 shared-headline coordinates migrate once and stay syn
   );
   assert.equal(replayCb.status, 403);
   assert.match(await replayCb.text(), /Sign-in expired/i);
+});
+
+test("opt-in WS default off, /health revision/disposable gating, and server-enforced viewer restrictions on HTTP paths", async t => {
+  const siteOrigin = "https://events.example";
+  const workerOrigin = "https://board.example";
+  const fake = createFakeEmDash(siteOrigin);
+  const worker = createWorkerHandler({ fetchImpl: fake.fetchImpl });
+  const mock = createMockEnv(siteOrigin);
+  t.after(mock.close);
+  const share = randomUUID();
+  const target = { site: siteOrigin, plugin: "dinkus-canvas", share };
+
+  // Default /health omits disposable and reports wsEnabled: false
+  const defaultHealth = await (await worker.fetch(new Request(`${workerOrigin}/health`), mock.env)).json();
+  assert.equal(defaultHealth.ok, true);
+  assert.equal(defaultHealth.wsEnabled, false);
+  assert.equal("disposable" in defaultHealth, false);
+  assert.equal("revision" in defaultHealth, false);
+
+  // Explicit disposable + 40-hex revision exposed on /health
+  const rev = "a".repeat(40);
+  const disposableEnv = {
+    ...mock.env,
+    BOARD_WS_ENABLED: "1",
+    BOARD_DISPOSABLE_TARGET: "1",
+    BOARD_BUILD_REVISION: rev,
+  };
+  const dispHealth = await (await worker.fetch(new Request(`${workerOrigin}/health`), disposableEnv)).json();
+  assert.equal(dispHealth.wsEnabled, true);
+  assert.equal(dispHealth.disposable, true);
+  assert.equal(dispHealth.revision, rev);
+
+  const flow = await signIn(worker, mock.env, fake, { workerOrigin, siteOrigin, share });
+  const cb = await worker.fetch(
+    new Request(`${workerOrigin}/callback?code=${flow.code}&state=${flow.state}`, { headers: { Cookie: flow.nonceCookie } }),
+    mock.env,
+  );
+  const cookie = cookiePair(cb, "canvas_board_session").pair;
+
+  // WS upgrade fails closed with 404 when BOARD_WS_ENABLED is unset
+  const wsOff = await worker.fetch(
+    new Request(`${workerOrigin}/api/ws?${new URLSearchParams(target)}`, {
+      headers: { Cookie: cookie, Origin: workerOrigin, Upgrade: "websocket" },
+    }),
+    mock.env,
+  );
+  assert.equal(wsOff.status, 404);
+  assert.equal((await wsOff.json()).error, "WEBSOCKET_DISABLED");
+
+  // Default /board uses 650ms polling transport when BOARD_WS_ENABLED is unset
+  const boardHtml = await (await worker.fetch(new Request(`${workerOrigin}/board`, { headers: { Cookie: cookie } }), mock.env)).text();
+  assert.match(boardHtml, /"transport":\{"mode":"polling","wsEnabled":false\}/);
+  assert.match(boardHtml, /"role":"editor"/);
+
+  // Cross-origin WS rejected with 403 even when WS is enabled
+  const crossWs = await worker.fetch(
+    new Request(`${workerOrigin}/api/ws?${new URLSearchParams(target)}`, {
+      headers: { Cookie: cookie, Origin: "https://evil.example", Upgrade: "websocket" },
+    }),
+    disposableEnv,
+  );
+  assert.equal(crossWs.status, 403);
+
+  // Server-enforced read-only share restricts authorized user to viewer on BOTH /api/state moves and /api/propose
+  const readOnlyEnv = { ...mock.env, BOARD_READ_ONLY_SHARES: share };
+  const readState = await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target }),
+    }),
+    readOnlyEnv,
+  );
+  assert.equal(readState.status, 200);
+  const readData = await readState.json();
+  assert.equal(readData.role, "viewer");
+  assert.equal(readData.cards[0].version, null);
+
+  // Attempted move (even with spoofed client role field) fails closed with 403 FORBIDDEN_READ_ONLY and 0 mutation
+  const blockedMove = await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, role: "editor", change: { id: "shared-headline", version: null, x: 99, y: 88 } }),
+    }),
+    readOnlyEnv,
+  );
+  assert.equal(blockedMove.status, 403);
+  assert.equal((await blockedMove.json()).error, "FORBIDDEN_READ_ONLY");
+
+  // Attempted HTTP proposal (JSON + form) fails closed with 403 FORBIDDEN_READ_ONLY and 0 board_propose calls
+  const blockedPropose = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, text: "Unauthorized proposal" }),
+    }),
+    readOnlyEnv,
+  );
+  assert.equal(blockedPropose.status, 403);
+  assert.equal((await blockedPropose.json()).error, "FORBIDDEN_READ_ONLY");
+  assert.equal(fake.proposals.length, 0);
+
+  // Confirm card remained completely unmutated
+  const afterState = await (await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target }),
+    }),
+    readOnlyEnv,
+  )).json();
+  assert.equal(afterState.cards[0].version, null);
+  assert.equal(afterState.seq, 0);
+});
+
+test("WS byte guards enforce exact 16,384 vs 16,385 UTF-8 bytes and forbid attachment credentials/previews", () => {
+  // 4-byte emoji 🚀: 4096 chars = 16384 bytes (str.length = 8192 < 16384)
+  const emojiExact = "🚀".repeat(MAX_WS_PAYLOAD_BYTES / 4);
+  assert.ok(emojiExact.length < MAX_WS_PAYLOAD_BYTES);
+  assert.equal(checkPayloadByteLimit(emojiExact).ok, true);
+  assert.equal(checkPayloadByteLimit(emojiExact).bytes, 16_384);
+
+  const emojiOver = `${emojiExact}a`;
+  assert.ok(emojiOver.length < MAX_WS_PAYLOAD_BYTES);
+  const overRes = checkPayloadByteLimit(emojiOver);
+  assert.equal(overRes.ok, false);
+  assert.equal(overRes.code, "PAYLOAD_TOO_LARGE");
+  assert.equal(overRes.bytes, 16_385);
+
+  // 3-byte CJK 中 and 2-byte é boundaries
+  const cjkExact = `${"中".repeat(5461)}a`; // 5461*3 + 1 = 16384
+  assert.equal(checkPayloadByteLimit(cjkExact).ok, true);
+  assert.equal(checkPayloadByteLimit(`${cjkExact}a`).code, "PAYLOAD_TOO_LARGE");
+  const latinExact = "é".repeat(8192); // 8192*2 = 16384
+  assert.equal(checkPayloadByteLimit(latinExact).ok, true);
+  assert.equal(checkPayloadByteLimit(`${latinExact}a`).code, "PAYLOAD_TOO_LARGE");
+
+  // Attachment rejects credentials and previews
+  assert.equal(checkAttachment({ v: 1, accessToken: "secret" }).code, "ATTACHMENT_CREDENTIAL_FORBIDDEN");
+  assert.equal(checkAttachment({ v: 1, refreshToken: "secret" }).code, "ATTACHMENT_CREDENTIAL_FORBIDDEN");
+  assert.equal(checkAttachment({ v: 1, preview: "<h1>x</h1>" }).code, "PERSISTED_PREVIEW_FORBIDDEN");
+  assert.equal(checkAttachment({ v: 1, sessionId: "ok", role: "editor" }).ok, true);
+
+  // Hibernation close code sanitizer strips non-sendable codes
+  assert.deepEqual(safeCloseArgs(1006, "abnormal"), []);
+  assert.deepEqual(safeCloseArgs(4403, "Access revoked"), [4403, "Access revoked"]);
 });

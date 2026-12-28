@@ -1,9 +1,70 @@
+import {
+  BOARD_ROLES,
+  callMcpTool,
+  isAuthOrShareDenial,
+  mergeBoardCards,
+  normalizeDesigns,
+  parseAllowedOrigins,
+  resolveSessionRole,
+  sha256Hex,
+} from "./auth.js";
+
 const PENDING_TTL_MS = 10 * 60 * 1000;
 const PRESENCE_TTL_MS = 15 * 1000;
-const MAX_COORD = 1e6;
+const SHARD_PREFIX_RE = /^([0-9a-f]{32})\./;
+const CLIENT_OP_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+export const MAX_COORD = 1e6;
+export const MAX_WS_PAYLOAD_BYTES = 16_384;
+export const MAX_ATTACHMENT_BYTES = 16_384;
+export const MAX_HIBERNATION_TAGS = 10;
+export const MAX_HIBERNATION_TAG_CHARS = 256;
+export const DEFAULT_MAX_REPLAY_EVENTS = 256;
+export const DEFAULT_PING_MESSAGE = "ping";
+export const DEFAULT_PONG_MESSAGE = "pong";
+
+export const WS_CLOSE_CODES = Object.freeze({
+  NORMAL: 1000,
+  GOING_AWAY: 1001,
+  POLICY_VIOLATION: 1008,
+  MESSAGE_TOO_BIG: 1009,
+  UNAUTHORIZED: 4401,
+  ACCESS_REVOKED: 4403,
+  BOARD_MISMATCH: 4409,
+});
+
+const FORBIDDEN_PREVIEW_KEYS = new Set(["preview", "previews", "srcdoc", "previewhtml"]);
+const FORBIDDEN_CREDENTIAL_KEYS = new Set([
+  "accesstoken",
+  "refreshtoken",
+  "verifier",
+  "token",
+  "cookie",
+  "authorization",
+]);
+const NON_SENDABLE_CLOSE_CODES = new Set([1004, 1005, 1006, 1015]);
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 function validCoord(v) {
   return typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= MAX_COORD;
+}
+
+function isValidVersion(v) {
+  return v === null || (typeof v === "number" && Number.isInteger(v) && v >= 0);
+}
+
+function isValidSinceSeq(v) {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0;
+}
+
+function isValidCardId(v) {
+  return typeof v === "string" && v.length > 0 && v.length <= 128;
+}
+
+function isValidOptionalClientOpId(v) {
+  return v === undefined || (typeof v === "string" && CLIENT_OP_ID_RE.test(v));
 }
 
 function constantTimeEqual(a, b) {
@@ -13,15 +74,239 @@ function constantTimeEqual(a, b) {
   return diff === 0;
 }
 
+function makeInstanceId() {
+  if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
 export function boardKeyFor(siteOrigin, pluginId, shareId) {
   return JSON.stringify([siteOrigin, pluginId, shareId]);
 }
 
-/** SQLite-backed Durable Object storing OAuth sessions, card placements, and presence. */
+export function utf8ByteLength(input) {
+  if (typeof input === "string") return textEncoder.encode(input).byteLength;
+  if (input instanceof ArrayBuffer) return input.byteLength;
+  if (ArrayBuffer.isView(input)) return input.byteLength;
+  throw new TypeError("Unsupported payload type");
+}
+
+export function checkPayloadByteLimit(rawMessage, maxBytes = MAX_WS_PAYLOAD_BYTES) {
+  let bytes;
+  try {
+    bytes = utf8ByteLength(rawMessage);
+  } catch {
+    return { ok: false, code: "INVALID_PAYLOAD_TYPE", bytes: 0, maxBytes };
+  }
+  if (bytes > maxBytes) {
+    return { ok: false, code: "PAYLOAD_TOO_LARGE", bytes, maxBytes };
+  }
+  return { ok: true, bytes, maxBytes };
+}
+
+function containsForbiddenKeys(value, forbiddenSet, maxDepth = 12) {
+  const stack = [{ node: value, depth: 0 }];
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    if (depth > maxDepth) return true;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) stack.push({ node: node[i], depth: depth + 1 });
+      continue;
+    }
+    for (const key of Object.keys(node)) {
+      if (forbiddenSet.has(key.toLowerCase())) return true;
+      stack.push({ node: node[key], depth: depth + 1 });
+    }
+  }
+  return false;
+}
+
+export function containsPersistedPreviewField(value) {
+  return containsForbiddenKeys(value, FORBIDDEN_PREVIEW_KEYS);
+}
+
+export function checkAttachment(attachment) {
+  if (!attachment || typeof attachment !== "object" || Array.isArray(attachment)) {
+    return { ok: false, code: "INVALID_ATTACHMENT" };
+  }
+  if (containsPersistedPreviewField(attachment)) {
+    return { ok: false, code: "PERSISTED_PREVIEW_FORBIDDEN" };
+  }
+  if (containsForbiddenKeys(attachment, FORBIDDEN_CREDENTIAL_KEYS)) {
+    return { ok: false, code: "ATTACHMENT_CREDENTIAL_FORBIDDEN" };
+  }
+  let serialized;
+  try {
+    serialized = JSON.stringify(attachment);
+  } catch {
+    return { ok: false, code: "INVALID_ATTACHMENT" };
+  }
+  const bytes = utf8ByteLength(serialized);
+  if (bytes > MAX_ATTACHMENT_BYTES) {
+    return { ok: false, code: "ATTACHMENT_TOO_LARGE", bytes };
+  }
+  return { ok: true, bytes };
+}
+
+export function validateHibernationTags(tags) {
+  if (!Array.isArray(tags) || tags.length > MAX_HIBERNATION_TAGS) {
+    return { ok: false, code: "INVALID_TAGS" };
+  }
+  for (const tag of tags) {
+    if (typeof tag !== "string" || !tag.length || tag.length > MAX_HIBERNATION_TAG_CHARS) {
+      return { ok: false, code: "INVALID_TAG_VALUE" };
+    }
+  }
+  return { ok: true, tags };
+}
+
+export function safeCloseArgs(code, reason = "") {
+  if (typeof code === "number" && Number.isInteger(code) &&
+      code >= 1000 && code < 5000 && !NON_SENDABLE_CLOSE_CODES.has(code)) {
+    return [code, typeof reason === "string" ? reason.slice(0, 120) : ""];
+  }
+  return [];
+}
+
+function safeSend(ws, data) {
+  try {
+    ws.send(typeof data === "string" ? data : JSON.stringify(data));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeClose(ws, code, reason) {
+  try {
+    ws.close(...safeCloseArgs(code, reason));
+  } catch {
+    // Ignore close errors on already-closed sockets.
+  }
+}
+
+function decodeRawMessage(rawMessage) {
+  if (typeof rawMessage === "string") return rawMessage;
+  if (rawMessage instanceof ArrayBuffer) return textDecoder.decode(rawMessage);
+  if (ArrayBuffer.isView(rawMessage)) return textDecoder.decode(rawMessage);
+  return null;
+}
+
+export function validateClientMessage(msg) {
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+    return { ok: false, code: "INVALID_MESSAGE" };
+  }
+  if (containsPersistedPreviewField(msg)) {
+    return { ok: false, code: "PERSISTED_PREVIEW_FORBIDDEN" };
+  }
+  const { type } = msg;
+  if (type === "ping") return { ok: true, message: { type: "ping" } };
+  if (type === "sync") {
+    if (!isValidSinceSeq(msg.sinceSeq)) return { ok: false, code: "INVALID_SINCE_SEQ" };
+    return { ok: true, message: { type: "sync", sinceSeq: msg.sinceSeq } };
+  }
+  if (type === "drag") {
+    if (!isValidCardId(msg.cardId) || !validCoord(msg.x) || !validCoord(msg.y)) {
+      return { ok: false, code: "INVALID_DRAG" };
+    }
+    return { ok: true, message: { type: "drag", cardId: msg.cardId, x: msg.x, y: msg.y } };
+  }
+  if (type === "drag_end") {
+    if (!isValidCardId(msg.cardId)) return { ok: false, code: "INVALID_DRAG" };
+    const hasCoords = msg.x !== undefined || msg.y !== undefined;
+    if (hasCoords && (!validCoord(msg.x) || !validCoord(msg.y))) {
+      return { ok: false, code: "INVALID_DRAG" };
+    }
+    return {
+      ok: true,
+      message: {
+        type: "drag_end",
+        cardId: msg.cardId,
+        ...(hasCoords && { x: msg.x, y: msg.y }),
+      },
+    };
+  }
+  if (type === "move") {
+    if (!isValidCardId(msg.cardId) || !validCoord(msg.x) || !validCoord(msg.y) ||
+        !isValidVersion(msg.version) || !isValidOptionalClientOpId(msg.clientOpId)) {
+      return { ok: false, code: "INVALID_MOVE" };
+    }
+    return {
+      ok: true,
+      message: {
+        type: "move",
+        cardId: msg.cardId,
+        x: msg.x,
+        y: msg.y,
+        version: msg.version,
+        ...(msg.clientOpId !== undefined && { clientOpId: msg.clientOpId }),
+      },
+    };
+  }
+  if (type === "remove") {
+    return { ok: false, code: "REMOVE_NOT_ALLOWED" };
+  }
+  return { ok: false, code: "UNKNOWN_ACTION" };
+}
+
+async function boardTagForKey(boardKey) {
+  return `board:${await sha256Hex(boardKey)}`;
+}
+
+async function sessionTagForId(sessionId) {
+  return `sess:${await sha256Hex(sessionId)}`;
+}
+
+function isValidAttachmentShape(att) {
+  return Boolean(
+    att &&
+    typeof att === "object" &&
+    att.v === 1 &&
+    typeof att.boardKey === "string" && att.boardKey &&
+    typeof att.siteOrigin === "string" && att.siteOrigin &&
+    typeof att.pluginId === "string" && att.pluginId &&
+    typeof att.shareId === "string" && att.shareId &&
+    typeof att.sessionId === "string" && att.sessionId &&
+    typeof att.actorId === "string" && att.actorId &&
+    typeof att.label === "string" && att.label &&
+    (att.role === BOARD_ROLES.EDITOR || att.role === BOARD_ROLES.VIEWER) &&
+    Number.isFinite(att.expiresAt) &&
+    att.boardKey === boardKeyFor(att.siteOrigin, att.pluginId, att.shareId),
+  );
+}
+
+function parseMaxReplayEvents(env) {
+  const raw = Number(env?.BOARD_WS_MAX_REPLAY_EVENTS);
+  if (Number.isInteger(raw) && raw >= 1 && raw <= 1024) return raw;
+  return DEFAULT_MAX_REPLAY_EVENTS;
+}
+
+/** SQLite-backed Durable Object storing OAuth sessions, card placements, presence, and Hibernation WebSockets. */
 export class CanvasBoardRoom {
-  constructor(ctx, env) {
+  constructor(ctx, env, { fetchImpl = fetch } = {}) {
+    this.ctx = ctx;
     this.sql = ctx.storage.sql;
-    this.env = env;
+    this.env = env ?? {};
+    this.fetchImpl = fetchImpl;
+    this.instanceId = makeInstanceId();
+    this.bootedAt = Date.now();
+    this.maxReplayEvents = parseMaxReplayEvents(this.env);
+    this.telemetry = {
+      doRequests: 0,
+      sqliteRowsRead: 0,
+      sqliteRowsWritten: 0,
+      hasSqliteCounters: false,
+    };
+
+    if (typeof ctx?.setWebSocketAutoResponse === "function" &&
+        typeof globalThis.WebSocketRequestResponsePair === "function") {
+      ctx.setWebSocketAutoResponse(
+        new globalThis.WebSocketRequestResponsePair(DEFAULT_PING_MESSAGE, DEFAULT_PONG_MESSAGE),
+      );
+    }
+
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS oauth_pending (
         state TEXT PRIMARY KEY,
@@ -72,22 +357,815 @@ export class CanvasBoardRoom {
         board_key TEXT PRIMARY KEY,
         migrated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS board_ws_meta (
+        board_key TEXT PRIMARY KEY,
+        latest_seq INTEGER NOT NULL,
+        pruned_through_seq INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS board_ws_events (
+        board_key TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (board_key, seq)
+      );
     `);
   }
 
+  execSql(query, ...params) {
+    const cursor = this.sql.exec(query, ...params);
+    if (Number.isInteger(cursor?.rowsRead) && Number.isInteger(cursor?.rowsWritten)) {
+      this.telemetry.hasSqliteCounters = true;
+      this.telemetry.sqliteRowsRead += cursor.rowsRead;
+      this.telemetry.sqliteRowsWritten += cursor.rowsWritten;
+    }
+    return cursor;
+  }
+
+  queryRows(query, ...params) {
+    const cursor = this.sql.exec(query, ...params);
+    const rows = cursor.toArray();
+    if (Number.isInteger(cursor?.rowsRead) && Number.isInteger(cursor?.rowsWritten)) {
+      this.telemetry.hasSqliteCounters = true;
+      this.telemetry.sqliteRowsRead += cursor.rowsRead;
+      this.telemetry.sqliteRowsWritten += cursor.rowsWritten;
+    }
+    return rows;
+  }
+
+  telemetrySnapshot() {
+    return {
+      doRequests: this.telemetry.doRequests,
+      ...(this.telemetry.hasSqliteCounters && {
+        sqliteRowsRead: this.telemetry.sqliteRowsRead,
+        sqliteRowsWritten: this.telemetry.sqliteRowsWritten,
+      }),
+    };
+  }
+
+  runtimeMeta() {
+    return { instanceId: this.instanceId, bootedAt: this.bootedAt };
+  }
+
+  getReplayMeta(boardKey) {
+    const rows = this.queryRows(
+      "SELECT latest_seq, pruned_through_seq FROM board_ws_meta WHERE board_key = ?",
+      boardKey,
+    );
+    if (!rows.length) return { latestSeq: 0, prunedThroughSeq: 0 };
+    return {
+      latestSeq: Number(rows[0].latest_seq),
+      prunedThroughSeq: Number(rows[0].pruned_through_seq),
+    };
+  }
+
+  appendReplayEvent(boardKey, kind, payload, now) {
+    if (containsPersistedPreviewField(payload)) {
+      throw new Error("PERSISTED_PREVIEW_FORBIDDEN");
+    }
+    const payloadJson = JSON.stringify(payload);
+    const sizeCheck = checkPayloadByteLimit(payloadJson, MAX_WS_PAYLOAD_BYTES);
+    if (!sizeCheck.ok) throw new Error(sizeCheck.code);
+
+    const meta = this.getReplayMeta(boardKey);
+    const nextSeq = meta.latestSeq + 1;
+    const minRetainedSeq = nextSeq > this.maxReplayEvents ? nextSeq - this.maxReplayEvents + 1 : 1;
+    const nextPrunedThrough = Math.max(meta.prunedThroughSeq, minRetainedSeq - 1);
+
+    this.execSql(
+      `INSERT INTO board_ws_events (board_key, seq, kind, payload_json, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      boardKey, nextSeq, kind, payloadJson, now,
+    );
+    if (nextPrunedThrough > meta.prunedThroughSeq) {
+      this.execSql(
+        "DELETE FROM board_ws_events WHERE board_key = ? AND seq <= ?",
+        boardKey, nextPrunedThrough,
+      );
+    }
+    this.execSql(
+      `INSERT OR REPLACE INTO board_ws_meta (board_key, latest_seq, pruned_through_seq)
+       VALUES (?, ?, ?)`,
+      boardKey, nextSeq, nextPrunedThrough,
+    );
+    return {
+      seq: nextSeq,
+      kind,
+      payload: JSON.parse(payloadJson),
+      createdAt: now,
+    };
+  }
+
+  readReplay(boardKey, sinceSeq) {
+    const { latestSeq, prunedThroughSeq } = this.getReplayMeta(boardKey);
+    if (sinceSeq > latestSeq) {
+      return { mode: "snapshot", reason: "SEQ_AHEAD", latestSeq };
+    }
+    if (sinceSeq < prunedThroughSeq) {
+      return { mode: "snapshot", reason: "TRUNCATED", latestSeq };
+    }
+    if (sinceSeq === latestSeq) {
+      return { mode: "replay", fromSeq: sinceSeq, latestSeq, events: [] };
+    }
+    const rows = this.queryRows(
+      `SELECT seq, kind, payload_json, created_at
+       FROM board_ws_events
+       WHERE board_key = ? AND seq > ?
+       ORDER BY seq ASC`,
+      boardKey, sinceSeq,
+    );
+    const expectedCount = latestSeq - sinceSeq;
+    if (rows.length !== expectedCount || Number(rows[0].seq) !== sinceSeq + 1) {
+      return { mode: "snapshot", reason: "GAP_DETECTED", latestSeq };
+    }
+    return {
+      mode: "replay",
+      fromSeq: sinceSeq,
+      latestSeq,
+      events: rows.map(row => ({
+        seq: Number(row.seq),
+        kind: row.kind,
+        payload: JSON.parse(row.payload_json),
+        createdAt: Number(row.created_at),
+      })),
+    };
+  }
+
+  listPersistedCards(boardKey) {
+    return this.queryRows(
+      "SELECT card_id, x, y, version FROM cards WHERE board_key = ? ORDER BY card_id",
+      boardKey,
+    ).map(r => ({ id: r.card_id, x: r.x, y: r.y, version: r.version }));
+  }
+
+  applyCardMove({ boardKey, move, validCardIds, actorId, clientOpId, now }) {
+    if (move.remove) return { error: "REMOVE_NOT_ALLOWED", status: 400 };
+    if (!isValidCardId(move.id) || !validCoord(move.x) || !validCoord(move.y) || !isValidVersion(move.version)) {
+      return { error: "INVALID_POSITION", status: 400 };
+    }
+    if (Array.isArray(validCardIds) && !validCardIds.includes(move.id)) {
+      return { error: "UNKNOWN_PLACEMENT", status: 400 };
+    }
+    const existing = this.queryRows(
+      "SELECT x, y, version FROM cards WHERE board_key = ? AND card_id = ?",
+      boardKey, move.id,
+    );
+    let nextCard;
+    if (!existing.length) {
+      if (move.version !== null) {
+        return { conflict: true, card: null };
+      }
+      this.execSql(
+        "INSERT INTO cards (board_key, card_id, x, y, version, updated_at) VALUES (?, ?, ?, ?, 1, ?)",
+        boardKey, move.id, move.x, move.y, now,
+      );
+      nextCard = { id: move.id, x: move.x, y: move.y, version: 1 };
+    } else if (existing[0].version !== move.version) {
+      return {
+        conflict: true,
+        card: { id: move.id, x: existing[0].x, y: existing[0].y, version: existing[0].version },
+      };
+    } else {
+      this.execSql(
+        "UPDATE cards SET x = ?, y = ?, version = version + 1, updated_at = ? WHERE board_key = ? AND card_id = ? AND version = ?",
+        move.x, move.y, now, boardKey, move.id, move.version,
+      );
+      nextCard = { id: move.id, x: move.x, y: move.y, version: move.version + 1 };
+    }
+
+    const eventPayload = {
+      type: "move",
+      cardId: nextCard.id,
+      x: nextCard.x,
+      y: nextCard.y,
+      version: nextCard.version,
+      ...(clientOpId !== undefined && { clientOpId }),
+      ...(actorId && { actorId }),
+      card: nextCard,
+    };
+    const entry = this.appendReplayEvent(boardKey, "move", eventPayload, now);
+    return { conflict: false, card: nextCard, entry };
+  }
+
+  getWebSocketsByTag(tag) {
+    if (typeof this.ctx?.getWebSockets !== "function") return [];
+    return this.ctx.getWebSockets(tag) ?? [];
+  }
+
+  async scopedSockets(boardKey) {
+    const tag = await boardTagForKey(boardKey);
+    const list = this.getWebSocketsByTag(tag);
+    const matched = [];
+    for (const ws of list) {
+      let attachment = null;
+      try {
+        attachment = ws.deserializeAttachment?.() ?? null;
+      } catch {
+        attachment = null;
+      }
+      if (isValidAttachmentShape(attachment) && attachment.boardKey === boardKey) {
+        matched.push({ ws, attachment });
+      }
+    }
+    return matched;
+  }
+
+  async collectPeople(boardKey, now, excludeWs = null) {
+    const httpRows = this.queryRows(
+      "SELECT session_id, label FROM presence WHERE board_key = ? AND seen_at > ? ORDER BY seen_at DESC",
+      boardKey, now - PRESENCE_TTL_MS,
+    );
+    const seenSessions = new Set();
+    const people = [];
+    const sockets = await this.scopedSockets(boardKey);
+    for (const { ws, attachment } of sockets) {
+      if (excludeWs && ws === excludeWs) continue;
+      if (ws.readyState !== undefined && ws.readyState !== 1) continue;
+      if (attachment.expiresAt <= now) continue;
+      if (seenSessions.has(attachment.sessionId)) continue;
+      seenSessions.add(attachment.sessionId);
+      people.push(attachment.label);
+    }
+    for (const row of httpRows) {
+      if (seenSessions.has(row.session_id)) continue;
+      seenSessions.add(row.session_id);
+      people.push(row.label);
+    }
+    return people;
+  }
+
+  async lookupSession(sessionId, now) {
+    if (SHARD_PREFIX_RE.test(sessionId) || !this.env?.BOARD_STATE) {
+      const rows = this.queryRows("SELECT * FROM sessions WHERE session_id = ?", sessionId);
+      if (!rows.length) return null;
+      const row = rows[0];
+      if (row.expires_at <= now) {
+        this.execSql("DELETE FROM sessions WHERE session_id = ?", sessionId);
+        this.execSql("DELETE FROM presence WHERE session_id = ?", sessionId);
+        return null;
+      }
+      return {
+        sessionId: row.session_id,
+        siteOrigin: row.site_origin,
+        pluginId: row.plugin_id,
+        shareId: row.share_id,
+        accessToken: row.access_token,
+        refreshToken: row.refresh_token,
+        tokenEndpoint: row.token_endpoint,
+        revokeEndpoint: row.revoke_endpoint,
+        clientId: row.client_id,
+        scope: row.scope,
+        expiresAt: row.expires_at,
+      };
+    }
+    const legacy = this.env.BOARD_STATE.get(this.env.BOARD_STATE.idFromName("board-v1"));
+    const res = await legacy.fetch(new Request("https://board.internal/session/get", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId }),
+    }));
+    const data = await res.json().catch(() => null);
+    return data?.session ?? null;
+  }
+
+  async deleteSessionRecord(sessionId) {
+    this.execSql("DELETE FROM sessions WHERE session_id = ?", sessionId);
+    this.execSql("DELETE FROM presence WHERE session_id = ?", sessionId);
+    if (!SHARD_PREFIX_RE.test(sessionId) && this.env?.BOARD_STATE) {
+      const legacy = this.env.BOARD_STATE.get(this.env.BOARD_STATE.idFromName("board-v1"));
+      await legacy.fetch(new Request("https://board.internal/session/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId }),
+      })).catch(() => null);
+    }
+  }
+
+  async revokeSocketsForSession(sessionId, reason = "Access revoked", broadcastPresence = true) {
+    const tag = await sessionTagForId(sessionId);
+    const sockets = this.getWebSocketsByTag(tag);
+    const affectedBoards = new Set();
+    let closed = 0;
+    for (const ws of sockets) {
+      let attachment = null;
+      try {
+        attachment = ws.deserializeAttachment?.() ?? null;
+      } catch {
+        attachment = null;
+      }
+      if (attachment?.boardKey) affectedBoards.add(attachment.boardKey);
+      safeSend(ws, { type: "error", code: "ACCESS_REVOKED" });
+      safeClose(ws, WS_CLOSE_CODES.ACCESS_REVOKED, reason);
+      closed++;
+    }
+    if (closed > 0 && broadcastPresence) {
+      const now = Date.now();
+      for (const boardKey of affectedBoards) {
+        const people = await this.collectPeople(boardKey, now);
+        await this.broadcastPresence(boardKey, people, now, sessionId);
+      }
+    }
+    return closed;
+  }
+
+  async reauthorizeAttachment(attachment, now = Date.now()) {
+    const checkNow = Math.max(now, Date.now());
+    if (attachment.expiresAt <= checkNow) {
+      await this.deleteSessionRecord(attachment.sessionId);
+      return { ok: false, retryable: false, code: "ACCESS_REVOKED" };
+    }
+    const session = await this.lookupSession(attachment.sessionId, checkNow);
+    if (!session) {
+      return { ok: false, retryable: false, code: "ACCESS_REVOKED" };
+    }
+    if (session.siteOrigin !== attachment.siteOrigin ||
+        session.pluginId !== attachment.pluginId ||
+        session.shareId !== attachment.shareId) {
+      return { ok: false, retryable: false, code: "BOARD_SCOPE_MISMATCH" };
+    }
+    const allowedOrigins = parseAllowedOrigins(this.env.ALLOWED_EMDASH_ORIGINS);
+    if (!allowedOrigins.has(session.siteOrigin)) {
+      await this.deleteSessionRecord(attachment.sessionId);
+      return { ok: false, retryable: false, code: "ACCESS_REVOKED" };
+    }
+    let shared;
+    try {
+      shared = await callMcpTool({
+        siteOrigin: session.siteOrigin,
+        accessToken: session.accessToken,
+        pluginId: session.pluginId,
+        toolName: "board_open",
+        args: { share: session.shareId },
+        fetchImpl: this.fetchImpl,
+      });
+    } catch {
+      return { ok: false, retryable: true, code: "UPSTREAM_UNAVAILABLE" };
+    }
+    if (attachment.expiresAt <= Date.now()) {
+      await this.deleteSessionRecord(attachment.sessionId);
+      return { ok: false, retryable: false, code: "ACCESS_REVOKED" };
+    }
+    if (!shared.ok || shared.data?.error) {
+      if (isAuthOrShareDenial(shared)) {
+        await this.deleteSessionRecord(attachment.sessionId);
+        return { ok: false, retryable: false, code: "ACCESS_REVOKED" };
+      }
+      return { ok: false, retryable: true, code: "UPSTREAM_UNAVAILABLE" };
+    }
+    const role = resolveSessionRole(session, shared.data, this.env);
+    const designs = normalizeDesigns(shared.data);
+    return {
+      ok: true,
+      role,
+      designs,
+      proposals: Array.isArray(shared.data.proposals) ? shared.data.proposals : [],
+      sharedData: shared.data,
+      session,
+    };
+  }
+
+  async broadcastPresence(boardKey, people, now, excludeSessionId = null, excludeWs = null) {
+    const sockets = await this.scopedSockets(boardKey);
+    const encoded = JSON.stringify({ type: "presence", people });
+    for (const { ws, attachment } of sockets) {
+      if (excludeWs && ws === excludeWs) continue;
+      if (excludeSessionId && attachment.sessionId === excludeSessionId) continue;
+      if (ws.readyState !== undefined && ws.readyState !== 1) continue;
+      if (attachment.expiresAt <= now) {
+        safeSend(ws, { type: "error", code: "ACCESS_REVOKED" });
+        safeClose(ws, WS_CLOSE_CODES.ACCESS_REVOKED, "Session expired");
+        continue;
+      }
+      const session = await this.lookupSession(attachment.sessionId, now);
+      if (!session) {
+        safeSend(ws, { type: "error", code: "ACCESS_REVOKED" });
+        safeClose(ws, WS_CLOSE_CODES.ACCESS_REVOKED, "Access revoked");
+        continue;
+      }
+      safeSend(ws, encoded);
+    }
+  }
+
+  async broadcastToBoard(boardKey, payload, now, { excludeWs = null, verifyRecipients = true } = {}) {
+    const sockets = await this.scopedSockets(boardKey);
+    if (!sockets.length) return 0;
+    const encoded = JSON.stringify(payload);
+    let sent = 0;
+    let revokedAny = false;
+    for (const { ws, attachment } of sockets) {
+      if (excludeWs && ws === excludeWs) continue;
+      if (ws.readyState !== undefined && ws.readyState !== 1) continue;
+      const checkNow = Math.max(now, Date.now());
+      if (verifyRecipients) {
+        const auth = await this.reauthorizeAttachment(attachment, checkNow);
+        if (!auth.ok) {
+          if (auth.retryable) {
+            safeSend(ws, { type: "error", code: "UPSTREAM_UNAVAILABLE", retryable: true });
+          } else {
+            revokedAny = true;
+            await this.revokeSocketsForSession(attachment.sessionId, "Access revoked", false);
+          }
+          continue;
+        }
+        if (auth.role !== attachment.role) {
+          const updated = { ...attachment, role: auth.role, lastAuthCheckAt: Date.now() };
+          if (checkAttachment(updated).ok) ws.serializeAttachment(updated);
+        }
+      }
+      if (safeSend(ws, encoded)) sent++;
+    }
+    if (revokedAny) {
+      const freshNow = Date.now();
+      const people = await this.collectPeople(boardKey, freshNow);
+      await this.broadcastPresence(boardKey, people, freshNow);
+    }
+    return sent;
+  }
+
+  async buildSnapshotFrame({ attachment, designs, proposals, reason, latestSeq, now }) {
+    const persisted = this.listPersistedCards(attachment.boardKey);
+    const cards = mergeBoardCards(designs, persisted, null);
+    if (containsPersistedPreviewField(cards)) {
+      throw new Error("PERSISTED_PREVIEW_FORBIDDEN");
+    }
+    const people = await this.collectPeople(attachment.boardKey, now);
+    return {
+      type: "snapshot",
+      reason,
+      seq: latestSeq,
+      boardId: attachment.shareId,
+      cards,
+      proposals: Array.isArray(proposals) ? proposals : [],
+      people,
+      role: attachment.role,
+      runtime: this.runtimeMeta(),
+    };
+  }
+
+  async sendReplayOrSnapshot({ ws, attachment, sinceSeq, designs, proposals, now }) {
+    const result = this.readReplay(attachment.boardKey, sinceSeq);
+    if (result.mode === "replay") {
+      const people = await this.collectPeople(attachment.boardKey, now);
+      safeSend(ws, {
+        type: "replay",
+        fromSeq: result.fromSeq,
+        latestSeq: result.latestSeq,
+        events: result.events,
+        people,
+        role: attachment.role,
+        runtime: this.runtimeMeta(),
+      });
+      return;
+    }
+    const frame = await this.buildSnapshotFrame({
+      attachment,
+      designs,
+      proposals,
+      reason: result.reason,
+      latestSeq: result.latestSeq,
+      now,
+    });
+    safeSend(ws, frame);
+  }
+
+  async handleWsConnect(request, now) {
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+      return Response.json({ error: "UPGRADE_REQUIRED" }, { status: 426 });
+    }
+    const rawMeta = request.headers.get("x-board-connect");
+    let meta = null;
+    try {
+      meta = rawMeta ? JSON.parse(rawMeta) : null;
+    } catch {
+      meta = null;
+    }
+    if (!meta || typeof meta !== "object" ||
+        typeof meta.siteOrigin !== "string" || typeof meta.pluginId !== "string" ||
+        typeof meta.shareId !== "string" || typeof meta.sessionId !== "string" ||
+        typeof meta.actorId !== "string" ||
+        (meta.role !== BOARD_ROLES.EDITOR && meta.role !== BOARD_ROLES.VIEWER) ||
+        !Number.isFinite(meta.expiresAt)) {
+      return Response.json({ error: "INVALID_CONNECT_META" }, { status: 400 });
+    }
+    if (meta.sinceSeq !== undefined && !isValidSinceSeq(meta.sinceSeq)) {
+      return Response.json({ error: "INVALID_SINCE_SEQ" }, { status: 400 });
+    }
+
+    const boardKey = boardKeyFor(meta.siteOrigin, meta.pluginId, meta.shareId);
+    const label = typeof meta.label === "string" && meta.label.trim()
+      ? meta.label.trim().slice(0, 48)
+      : "Collaborator";
+    const attachment = {
+      v: 1,
+      boardKey,
+      siteOrigin: meta.siteOrigin,
+      pluginId: meta.pluginId,
+      shareId: meta.shareId,
+      sessionId: meta.sessionId,
+      actorId: meta.actorId,
+      label,
+      role: meta.role,
+      expiresAt: meta.expiresAt,
+      connectedAt: now,
+      lastAuthCheckAt: now,
+    };
+    const attachCheck = checkAttachment(attachment);
+    if (!attachCheck.ok) {
+      return Response.json({ error: attachCheck.code }, { status: 400 });
+    }
+
+    const boardTag = await boardTagForKey(boardKey);
+    const sessionTag = await sessionTagForId(meta.sessionId);
+    const tagCheck = validateHibernationTags([boardTag, sessionTag]);
+    if (!tagCheck.ok) {
+      return Response.json({ error: tagCheck.code }, { status: 500 });
+    }
+
+    let designs = Array.isArray(meta.designs) ? meta.designs : null;
+    let proposals = Array.isArray(meta.proposals) ? meta.proposals : [];
+    if (!designs && (!meta.reconnect || meta.sinceSeq !== undefined)) {
+      const auth = await this.reauthorizeAttachment(attachment, now);
+      if (!auth.ok) {
+        return Response.json({ error: auth.code }, { status: auth.retryable ? 503 : 403 });
+      }
+      attachment.role = auth.role;
+      designs = auth.designs;
+      proposals = auth.proposals;
+    }
+
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.ctx.acceptWebSocket(server, tagCheck.tags);
+    server.serializeAttachment(attachment);
+
+    if (!meta.reconnect) {
+      const replayMeta = this.getReplayMeta(boardKey);
+      const frame = await this.buildSnapshotFrame({
+        attachment,
+        designs,
+        proposals,
+        reason: "INITIAL",
+        latestSeq: replayMeta.latestSeq,
+        now,
+      });
+      safeSend(server, frame);
+    } else if (meta.sinceSeq !== undefined) {
+      await this.sendReplayOrSnapshot({
+        ws: server,
+        attachment,
+        sinceSeq: meta.sinceSeq,
+        designs: designs ?? [],
+        proposals,
+        now,
+      });
+    }
+
+    const people = await this.collectPeople(boardKey, now);
+    await this.broadcastPresence(boardKey, people, now, null, server);
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws, rawMessage) {
+    this.telemetry.doRequests++;
+    const now = Date.now();
+
+    // 1. Exact UTF-8 byte guard BEFORE JSON.parse, auth, SQLite, or broadcast.
+    const sizeCheck = checkPayloadByteLimit(rawMessage, MAX_WS_PAYLOAD_BYTES);
+    if (!sizeCheck.ok) {
+      safeSend(ws, {
+        type: "error",
+        code: sizeCheck.code,
+        bytes: sizeCheck.bytes,
+        maxBytes: sizeCheck.maxBytes,
+      });
+      return;
+    }
+
+    // 2. Fallback static ping/pong if runtime auto-response did not intercept.
+    if (rawMessage === DEFAULT_PING_MESSAGE) {
+      safeSend(ws, DEFAULT_PONG_MESSAGE);
+      return;
+    }
+
+    const decoded = decodeRawMessage(rawMessage);
+    if (decoded === null) {
+      safeSend(ws, { type: "error", code: "INVALID_PAYLOAD_TYPE" });
+      return;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(decoded);
+    } catch {
+      safeSend(ws, { type: "error", code: "INVALID_JSON" });
+      return;
+    }
+
+    // 3. Recover and validate compact credential-free attachment.
+    let attachment = null;
+    try {
+      attachment = ws.deserializeAttachment?.() ?? null;
+    } catch {
+      attachment = null;
+    }
+    if (!isValidAttachmentShape(attachment)) {
+      safeSend(ws, { type: "error", code: "BOARD_SCOPE_MISMATCH" });
+      safeClose(ws, WS_CLOSE_CODES.BOARD_MISMATCH, "Board scope mismatch");
+      return;
+    }
+
+    // 4. Validate message schema and forbid preview markup.
+    const msgCheck = validateClientMessage(parsed);
+    if (!msgCheck.ok) {
+      safeSend(ws, { type: "error", code: msgCheck.code });
+      return;
+    }
+    const message = msgCheck.message;
+
+    // 5. JSON ping probe verifies session still exists & is unexpired without writing.
+    if (message.type === "ping") {
+      if (attachment.expiresAt <= now || !(await this.lookupSession(attachment.sessionId, now))) {
+        safeSend(ws, { type: "error", code: "ACCESS_REVOKED" });
+        safeClose(ws, WS_CLOSE_CODES.ACCESS_REVOKED, "Access revoked");
+        const people = await this.collectPeople(attachment.boardKey, now, ws);
+        await this.broadcastPresence(attachment.boardKey, people, now, attachment.sessionId, ws);
+        return;
+      }
+      safeSend(ws, { type: "pong", runtime: this.runtimeMeta() });
+      return;
+    }
+
+    // 6. Reauthorize via existing EmDash MCP / session logic BEFORE writes or broadcasts.
+    const auth = await this.reauthorizeAttachment(attachment, now);
+    if (!auth.ok) {
+      if (auth.retryable) {
+        safeSend(ws, { type: "error", code: auth.code, retryable: true });
+        return;
+      }
+      const closeCode = auth.code === "BOARD_SCOPE_MISMATCH"
+        ? WS_CLOSE_CODES.BOARD_MISMATCH
+        : WS_CLOSE_CODES.ACCESS_REVOKED;
+      safeSend(ws, { type: "error", code: auth.code });
+      safeClose(ws, closeCode, "Access revoked");
+      if (auth.code === "ACCESS_REVOKED") {
+        await this.revokeSocketsForSession(attachment.sessionId, "Access revoked", false);
+      }
+      const people = await this.collectPeople(attachment.boardKey, now, ws);
+      await this.broadcastPresence(attachment.boardKey, people, now, attachment.sessionId, ws);
+      return;
+    }
+
+    const effectiveAttachment = {
+      ...attachment,
+      role: auth.role,
+      lastAuthCheckAt: now,
+    };
+    if (checkAttachment(effectiveAttachment).ok) {
+      ws.serializeAttachment(effectiveAttachment);
+    }
+
+    // 7. Read-only sync is allowed for both editor and viewer.
+    if (message.type === "sync") {
+      await this.sendReplayOrSnapshot({
+        ws,
+        attachment: effectiveAttachment,
+        sinceSeq: message.sinceSeq,
+        designs: auth.designs,
+        proposals: auth.proposals,
+        now,
+      });
+      return;
+    }
+
+    // 8. Server-enforced viewer restriction BEFORE any write or broadcast.
+    if (effectiveAttachment.role !== BOARD_ROLES.EDITOR) {
+      safeSend(ws, {
+        type: "error",
+        code: "FORBIDDEN_READ_ONLY",
+        ...(message.clientOpId !== undefined && { clientOpId: message.clientOpId }),
+      });
+      return;
+    }
+
+    const validCardIds = auth.designs.map(d => d.placementId);
+
+    // 9. Ephemeral drag preview: 0 SQLite writes, 0 seq increments, authorized peers only.
+    if (message.type === "drag" || message.type === "drag_end") {
+      if (!validCardIds.includes(message.cardId)) {
+        safeSend(ws, { type: "error", code: "UNKNOWN_PLACEMENT" });
+        return;
+      }
+      const frame = {
+        type: message.type,
+        cardId: message.cardId,
+        ...(message.x !== undefined && { x: message.x, y: message.y }),
+        actorId: effectiveAttachment.actorId,
+        label: effectiveAttachment.label,
+      };
+      await this.broadcastToBoard(effectiveAttachment.boardKey, frame, now, {
+        excludeWs: ws,
+        verifyRecipients: true,
+      });
+      return;
+    }
+
+    // 10. Persistent versioned move shared with HTTP /board/state.
+    const result = this.applyCardMove({
+      boardKey: effectiveAttachment.boardKey,
+      move: { id: message.cardId, x: message.x, y: message.y, version: message.version },
+      validCardIds,
+      actorId: effectiveAttachment.actorId,
+      clientOpId: message.clientOpId,
+      now,
+    });
+    if (result.error) {
+      safeSend(ws, {
+        type: "error",
+        code: result.error,
+        ...(message.clientOpId !== undefined && { clientOpId: message.clientOpId }),
+      });
+      return;
+    }
+    if (result.conflict) {
+      const meta = this.getReplayMeta(effectiveAttachment.boardKey);
+      safeSend(ws, {
+        type: "ack",
+        ok: false,
+        conflict: true,
+        seq: meta.latestSeq,
+        ...(message.clientOpId !== undefined && { clientOpId: message.clientOpId }),
+        ...(result.card !== undefined && { card: result.card }),
+      });
+      return;
+    }
+
+    safeSend(ws, {
+      type: "ack",
+      ok: true,
+      conflict: false,
+      seq: result.entry.seq,
+      event: result.entry,
+      ...(message.clientOpId !== undefined && { clientOpId: message.clientOpId }),
+    });
+    await this.broadcastToBoard(
+      effectiveAttachment.boardKey,
+      { type: "event", seq: result.entry.seq, event: result.entry },
+      now,
+      { excludeWs: ws, verifyRecipients: true },
+    );
+  }
+
+  async webSocketClose(ws, code, reason) {
+    let attachment = null;
+    try {
+      attachment = ws.deserializeAttachment?.() ?? null;
+    } catch {
+      attachment = null;
+    }
+    safeClose(ws, code, reason);
+    if (isValidAttachmentShape(attachment)) {
+      const now = Date.now();
+      const people = await this.collectPeople(attachment.boardKey, now, ws);
+      await this.broadcastPresence(attachment.boardKey, people, now, null, ws);
+    }
+  }
+
+  async webSocketError(ws) {
+    let attachment = null;
+    try {
+      attachment = ws.deserializeAttachment?.() ?? null;
+    } catch {
+      attachment = null;
+    }
+    safeClose(ws);
+    if (isValidAttachmentShape(attachment)) {
+      const now = Date.now();
+      const people = await this.collectPeople(attachment.boardKey, now, ws);
+      await this.broadcastPresence(attachment.boardKey, people, now, null, ws);
+    }
+  }
+
   async fetch(request) {
+    this.telemetry.doRequests++;
     const url = new URL(request.url);
     const now = Date.now();
+
+    if (url.pathname === "/ws/connect" && request.method === "GET") {
+      return this.handleWsConnect(request, now);
+    }
+
     if (request.method !== "POST") return Response.json({ error: "METHOD_NOT_ALLOWED" }, { status: 405 });
     const body = await request.json().catch(() => null);
     if (!body || typeof body !== "object") return Response.json({ error: "INVALID_JSON" }, { status: 400 });
 
     if (url.pathname === "/pending/put") {
-      this.sql.exec("DELETE FROM oauth_pending WHERE expires_at <= ?", now);
+      this.execSql("DELETE FROM oauth_pending WHERE expires_at <= ?", now);
       if (typeof body.browserNonce !== "string" || !body.browserNonce) {
         return Response.json({ error: "INVALID_NONCE" }, { status: 400 });
       }
-      this.sql.exec(
+      this.execSql(
         `INSERT OR REPLACE INTO oauth_pending
          (state, browser_nonce, site_origin, plugin_id, share_id, verifier, client_id, redirect_uri, token_endpoint, revoke_endpoint, resource, scope, expires_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -99,18 +1177,17 @@ export class CanvasBoardRoom {
     }
 
     if (url.pathname === "/pending/consume") {
-      this.sql.exec("DELETE FROM oauth_pending WHERE expires_at <= ?", now);
+      this.execSql("DELETE FROM oauth_pending WHERE expires_at <= ?", now);
       if (typeof body.browserNonce !== "string" || !body.browserNonce) {
         return Response.json({ flow: null, error: "MISSING_NONCE" });
       }
-      const rows = this.sql.exec("SELECT * FROM oauth_pending WHERE state = ?", body.state).toArray();
+      const rows = this.queryRows("SELECT * FROM oauth_pending WHERE state = ?", body.state);
       if (!rows.length) return Response.json({ flow: null });
       const row = rows[0];
-      // Do not consume or replace the initiating browser's pending flow on mismatch.
       if (!constantTimeEqual(row.browser_nonce, body.browserNonce)) {
         return Response.json({ flow: null, error: "NONCE_MISMATCH" });
       }
-      this.sql.exec("DELETE FROM oauth_pending WHERE state = ?", body.state);
+      this.execSql("DELETE FROM oauth_pending WHERE state = ?", body.state);
       return Response.json({
         flow: {
           state: row.state,
@@ -129,8 +1206,8 @@ export class CanvasBoardRoom {
     }
 
     if (url.pathname === "/session/put") {
-      this.sql.exec("DELETE FROM sessions WHERE expires_at <= ?", now);
-      this.sql.exec(
+      this.execSql("DELETE FROM sessions WHERE expires_at <= ?", now);
+      this.execSql(
         `INSERT INTO sessions
          (session_id, site_origin, plugin_id, share_id, access_token, refresh_token, token_endpoint, revoke_endpoint, client_id, scope, created_at, expires_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -142,10 +1219,14 @@ export class CanvasBoardRoom {
     }
 
     if (url.pathname === "/session/get") {
-      this.sql.exec("DELETE FROM sessions WHERE expires_at <= ?", now);
-      const rows = this.sql.exec("SELECT * FROM sessions WHERE session_id = ?", body.sessionId).toArray();
+      const rows = this.queryRows("SELECT * FROM sessions WHERE session_id = ?", body.sessionId);
       if (!rows.length) return Response.json({ session: null });
       const row = rows[0];
+      if (row.expires_at <= now) {
+        this.execSql("DELETE FROM sessions WHERE session_id = ?", body.sessionId);
+        this.execSql("DELETE FROM presence WHERE session_id = ?", body.sessionId);
+        return Response.json({ session: null });
+      }
       return Response.json({
         session: {
           sessionId: row.session_id,
@@ -158,50 +1239,57 @@ export class CanvasBoardRoom {
           revokeEndpoint: row.revoke_endpoint,
           clientId: row.client_id,
           scope: row.scope,
+          expiresAt: row.expires_at,
         },
       });
     }
 
     if (url.pathname === "/session/delete") {
-      this.sql.exec("DELETE FROM sessions WHERE session_id = ?", body.sessionId);
-      this.sql.exec("DELETE FROM presence WHERE session_id = ?", body.sessionId);
+      this.execSql("DELETE FROM sessions WHERE session_id = ?", body.sessionId);
+      this.execSql("DELETE FROM presence WHERE session_id = ?", body.sessionId);
+      if (typeof body.sessionId === "string" && body.sessionId) {
+        await this.revokeSocketsForSession(body.sessionId, "Access revoked");
+      }
       return Response.json({ ok: true });
     }
 
+    if (url.pathname === "/ws/revoke") {
+      const closed = typeof body.sessionId === "string" && body.sessionId
+        ? await this.revokeSocketsForSession(body.sessionId, "Access revoked")
+        : 0;
+      return Response.json({ ok: true, closed });
+    }
+
     if (url.pathname === "/presence/delete") {
-      this.sql.exec("DELETE FROM presence WHERE session_id = ?", body.sessionId);
+      this.execSql("DELETE FROM presence WHERE session_id = ?", body.sessionId);
       return Response.json({ ok: true });
     }
 
     if (url.pathname === "/board/migration-status") {
       const boardKey = boardKeyFor(body.siteOrigin, body.pluginId, body.shareId);
-      const rows = this.sql.exec("SELECT 1 FROM board_migrations WHERE board_key = ?", boardKey).toArray();
+      const rows = this.queryRows("SELECT 1 FROM board_migrations WHERE board_key = ?", boardKey);
       return Response.json({ migrated: rows.length > 0 });
     }
 
     if (url.pathname === "/board/export") {
       const boardKey = boardKeyFor(body.siteOrigin, body.pluginId, body.shareId);
-      const cards = this.sql.exec(
-        "SELECT card_id, x, y, version FROM cards WHERE board_key = ? ORDER BY card_id",
-        boardKey,
-      ).toArray().map(r => ({ id: r.card_id, x: r.x, y: r.y, version: r.version }));
-      return Response.json({ cards });
+      return Response.json({ cards: this.listPersistedCards(boardKey) });
     }
 
     if (url.pathname === "/board/migrate") {
       const boardKey = boardKeyFor(body.siteOrigin, body.pluginId, body.shareId);
-      const done = this.sql.exec("SELECT 1 FROM board_migrations WHERE board_key = ?", boardKey).toArray();
+      const done = this.queryRows("SELECT 1 FROM board_migrations WHERE board_key = ?", boardKey);
       if (!done.length) {
         for (const card of Array.isArray(body.cards) ? body.cards : []) {
           if (typeof card?.id === "string" && card.id && validCoord(card.x) && validCoord(card.y) &&
               Number.isInteger(card.version) && card.version >= 1) {
-            this.sql.exec(
+            this.execSql(
               "INSERT OR IGNORE INTO cards (board_key, card_id, x, y, version, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
               boardKey, card.id, card.x, card.y, card.version, now,
             );
           }
         }
-        this.sql.exec(
+        this.execSql(
           "INSERT OR IGNORE INTO board_migrations (board_key, migrated_at) VALUES (?, ?)",
           boardKey, now,
         );
@@ -210,7 +1298,7 @@ export class CanvasBoardRoom {
     }
 
     if (url.pathname === "/board/state") {
-      const { siteOrigin, pluginId, shareId, sessionId, label, validCardIds } = body;
+      const { siteOrigin, pluginId, shareId, sessionId, label, validCardIds, actorId } = body;
       const move = body.change ?? body.move ?? null;
       if (typeof siteOrigin !== "string" || typeof pluginId !== "string" ||
           typeof shareId !== "string" || typeof sessionId !== "string") {
@@ -218,55 +1306,47 @@ export class CanvasBoardRoom {
       }
       const boardKey = boardKeyFor(siteOrigin, pluginId, shareId);
       let conflict = false;
+      let acceptedEntry = null;
       if (move) {
-        if (move.remove) {
-          return Response.json({ error: "REMOVE_NOT_ALLOWED" }, { status: 400 });
+        const result = this.applyCardMove({
+          boardKey,
+          move,
+          validCardIds,
+          actorId: typeof actorId === "string" ? actorId : undefined,
+          now,
+        });
+        if (result.error) {
+          return Response.json({ error: result.error }, { status: result.status });
         }
-        if (typeof move.id !== "string" || !move.id || !validCoord(move.x) || !validCoord(move.y) ||
-            (move.version !== null && (!Number.isInteger(move.version) || move.version < 0))) {
-          return Response.json({ error: "INVALID_POSITION" }, { status: 400 });
-        }
-        if (Array.isArray(validCardIds) && !validCardIds.includes(move.id)) {
-          return Response.json({ error: "UNKNOWN_PLACEMENT" }, { status: 400 });
-        }
-        const existing = this.sql.exec(
-          "SELECT version FROM cards WHERE board_key = ? AND card_id = ?",
-          boardKey, move.id,
-        ).toArray();
-        if (!existing.length) {
-          if (move.version !== null) {
-            conflict = true;
-          } else {
-            this.sql.exec(
-              "INSERT INTO cards (board_key, card_id, x, y, version, updated_at) VALUES (?, ?, ?, ?, 1, ?)",
-              boardKey, move.id, move.x, move.y, now,
-            );
-          }
-        } else if (existing[0].version !== move.version) {
-          conflict = true;
-        } else {
-          this.sql.exec(
-            "UPDATE cards SET x = ?, y = ?, version = version + 1, updated_at = ? WHERE board_key = ? AND card_id = ? AND version = ?",
-            move.x, move.y, now, boardKey, move.id, move.version,
-          );
-        }
+        conflict = result.conflict;
+        acceptedEntry = result.entry ?? null;
       }
       const peerLabel = typeof label === "string" && label.trim() ? label.trim().slice(0, 48) : "Collaborator";
-      this.sql.exec(
+      this.execSql(
         "INSERT OR REPLACE INTO presence (board_key, session_id, label, seen_at) VALUES (?, ?, ?, ?)",
         boardKey, sessionId, peerLabel, now,
       );
-      this.sql.exec("DELETE FROM presence WHERE seen_at <= ?", now - PRESENCE_TTL_MS);
+      this.execSql("DELETE FROM presence WHERE seen_at <= ?", now - PRESENCE_TTL_MS);
 
-      const cards = this.sql.exec(
-        "SELECT card_id, x, y, version FROM cards WHERE board_key = ? ORDER BY card_id",
-        boardKey,
-      ).toArray().map(r => ({ id: r.card_id, x: r.x, y: r.y, version: r.version }));
-      const people = this.sql.exec(
-        "SELECT label FROM presence WHERE board_key = ? ORDER BY seen_at DESC",
-        boardKey,
-      ).toArray().map(r => r.label);
-      return Response.json({ cards, conflict, people });
+      if (acceptedEntry) {
+        await this.broadcastToBoard(
+          boardKey,
+          { type: "event", seq: acceptedEntry.seq, event: acceptedEntry },
+          now,
+          { verifyRecipients: true },
+        );
+      }
+
+      const cards = this.listPersistedCards(boardKey);
+      const people = await this.collectPeople(boardKey, now);
+      const meta = this.getReplayMeta(boardKey);
+      return Response.json({
+        cards,
+        conflict,
+        people,
+        seq: meta.latestSeq,
+        telemetry: this.telemetrySnapshot(),
+      });
     }
 
     return Response.json({ error: "NOT_FOUND" }, { status: 404 });

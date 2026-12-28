@@ -1,7 +1,8 @@
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { measureBoard } from "./browser-driver.js";
-import { DEFAULT_POLL_INTERVAL_MS } from "../../src/transport/client.js";
+
+const DEFAULT_POLL_INTERVAL_MS = 650;
 
 const HEX_SHA_40_RE = /^[0-9a-f]{40}$/i;
 const SYNTHETIC_BOARD_PREFIX = "bench-synthetic-";
@@ -396,8 +397,14 @@ export async function runSyntheticStagingBenchmark({ env = process.env, local = 
   try {
     await checkRevision();
     phase = "browser_launch";
-    const { chromium } = createRequire(import.meta.url)("playwright");
-    browser = await chromium.launch({ headless: local && headless });
+    const req = createRequire(import.meta.url);
+    let playwright;
+    try {
+      playwright = req("playwright");
+    } catch {
+      playwright = req("@playwright/test");
+    }
+    browser = await playwright.chromium.launch({ headless: local && headless });
     phase = "manual_login";
     if (!local || !headless) console.error("Complete ordinary EmDash sign-in and consent in both fresh windows (5 min). Do not interact afterwards.");
     const pages = await Promise.all([0, 1].map(async () => {

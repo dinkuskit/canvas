@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
-// Runs in each authenticated /board document. Only the client module URL and
-// socket path are provisional; the HTTP contract follows the unified board.
+// Runs in each authenticated /board document against the unified Worker routes
+// (`/assets/board.js`, `/api/state`, and `/api/ws`).
 async function install({ targetOrigin, target, pollIntervalMs }) {
   function check(value) {
     if (!value) throw new Error("Board contract mismatch");
@@ -9,7 +9,7 @@ async function install({ targetOrigin, target, pollIntervalMs }) {
   check(location.href === `${targetOrigin}/board`);
   const bootstrap = JSON.parse(document.querySelector("#board-bootstrap").textContent);
   check(["site", "plugin", "share"].every(k => bootstrap.target[k] === target[k]));
-  const { createBoardTransportClient } = await import("/assets/transport/client.js");
+  const { createBoardTransportClient } = await import("/assets/board.js");
   const url = new URL("/api/ws", location.href);
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   url.search = new URLSearchParams(target);

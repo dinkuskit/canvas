@@ -5,7 +5,8 @@
   "compatibility_date": "2026-10-01",
   "workers_dev": true,
   "vars": {
-    "ALLOWED_EMDASH_ORIGINS": ""
+    "ALLOWED_EMDASH_ORIGINS": "",
+    "BOARD_WS_ENABLED": ""
   },
   "durable_objects": {
     "bindings": [
