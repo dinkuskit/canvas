@@ -326,6 +326,9 @@ test("full board flow: escaping, Referrer-Policy, CSRF, target binding across sh
   assert.equal(boardHtml.includes("tok_"), false);
   assert.match(boardHtml, /setInterval\(/);
   assert.match(boardHtml, /visibilitychange/);
+  assert.match(boardHtml, /touch-action:none/);
+  assert.match(boardHtml, /pointercancel/);
+  assert.match(boardHtml, /lostpointercapture/);
 
   // CSRF check blocks cross-origin POST /api/propose
   const crossPropose = await worker.fetch(
@@ -479,4 +482,93 @@ test("redirect responses are rejected instead of followed during OAuth discovery
   assert.equal(res.status, 502);
   assert.match(await res.text(), /REDIRECT_REJECTED/);
   assert.deepEqual(seenRedirects, ["manual"]);
+});
+
+test("temporary EmDash 503 preserves valid sessions while proposal errors render actionable guidance", async t => {
+  const siteOrigin = "https://events.example";
+  const workerOrigin = "https://board.example";
+  const fake = createFakeEmDash(siteOrigin);
+  let mode = "ok";
+  const worker = createWorkerHandler({
+    fetchImpl: async (url, init = {}) => {
+      if (new URL(url).pathname === "/_emdash/api/mcp") {
+        if (mode === "503") return new Response("Upstream busy", { status: 503 });
+        if (mode === "invalid_text") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { content: [{ type: "text", text: JSON.stringify({ error: "INVALID_TEXT" }) }] },
+          });
+        }
+        if (mode === "too_many") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { content: [{ type: "text", text: JSON.stringify({ error: "TOO_MANY_PROPOSALS" }) }] },
+          });
+        }
+      }
+      return fake.fetchImpl(url, init);
+    },
+  });
+  const mock = createMockEnv(siteOrigin);
+  t.after(mock.close);
+  const share = randomUUID();
+  const target = { site: siteOrigin, plugin: "dinkus-canvas", share };
+  const flow = await signIn(worker, mock.env, fake, { workerOrigin, siteOrigin, share });
+  const cb = await worker.fetch(
+    new Request(`${workerOrigin}/callback?code=${flow.code}&state=${flow.state}`, { headers: { Cookie: flow.nonceCookie } }),
+    mock.env,
+  );
+  const cookie = cookiePair(cb, "canvas_board_session").pair;
+
+  // Temporary 503 returns retryable 503 without destroying the session
+  mode = "503";
+  const tempRes = await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target }),
+    }),
+    mock.env,
+  );
+  assert.equal(tempRes.status, 503);
+  assert.equal((await tempRes.json()).retryable, true);
+
+  // Recovery succeeds on the same session without signing in again
+  mode = "ok";
+  const recoveredRes = await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target }),
+    }),
+    mock.env,
+  );
+  assert.equal(recoveredRes.status, 200);
+
+  // Actionable proposal error guidance
+  mode = "invalid_text";
+  const invalidRes = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...target, text: "Autumn Screening" }).toString(),
+    }),
+    mock.env,
+  );
+  assert.equal(invalidRes.status, 400);
+  assert.match(await invalidRes.text(), /differs from the current shared headline/i);
+
+  mode = "too_many";
+  const limitRes = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...target, text: "One more idea" }).toString(),
+    }),
+    mock.env,
+  );
+  assert.equal(limitRes.status, 400);
+  assert.match(await limitRes.text(), /maximum number of open proposals/i);
 });

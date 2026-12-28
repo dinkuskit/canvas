@@ -54,7 +54,7 @@ function html(status, body, extraHeaders) {
       header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}
       .card{background:#fff;border:1px solid #d5d7d0;border-radius:14px;padding:18px;margin-bottom:16px}
       .board-surface{position:relative;min-height:360px;background:radial-gradient(#c7cbc4 1px,transparent 1px) #fafaf6 0 0/20px 20px;border:1px solid #d5d7d0;border-radius:14px;overflow:hidden;margin-bottom:16px}
-      .tile{position:absolute;width:280px;padding:14px;background:#fff;border:1px solid #9eaaa5;border-radius:12px;box-shadow:0 4px 14px #19322e14;cursor:grab;user-select:none}
+      .tile{position:absolute;width:280px;padding:14px;background:#fff;border:1px solid #9eaaa5;border-radius:12px;box-shadow:0 4px 14px #19322e14;cursor:grab;user-select:none;touch-action:none}
       .tile:active{cursor:grabbing}
       .meta{font-size:12px;color:#526168;margin-bottom:4px}
       h1{font-size:20px;margin:0}
@@ -104,18 +104,50 @@ function targetInputs(session) {
     `<input type="hidden" name="share" value="${escapeHtml(session.shareId)}">`;
 }
 
+function isAuthOrShareDenial(result) {
+  if (result.status === 401 || result.status === 403) return true;
+  if (result.data?.error === "SHARE_UNAVAILABLE" || result.data?.error === "INVALID_INPUT") return true;
+  // EmDash MCP tool denial returns HTTP 200 with isError=true (string message from EmDash).
+  if (result.status === 200 && result.ok === false && result.error !== "INVALID_MCP_RESPONSE") return true;
+  return false;
+}
+
+function proposalErrorMessage(code, fallback) {
+  if (code === "INVALID_TEXT") {
+    return "Enter new wording that differs from the current shared headline and stays within the character limit.";
+  }
+  if (code === "TOO_MANY_PROPOSALS") {
+    return "This page already has the maximum number of open proposals. Review, approve, or decline existing proposals in EmDash before sending another.";
+  }
+  if (code === "SHARE_UNAVAILABLE") {
+    return "This share has expired or was stopped in EmDash. Ask an editor to share the headline again.";
+  }
+  if (code === "INVALID_INPUT") {
+    return "This proposal could not be read. Return to the board and try again.";
+  }
+  return fallback ? `Could not send proposal (${fallback}). Please try again.` : "Could not send proposal. Please try again.";
+}
+
 async function verifySessionAccess(session, sessionId, room, fetchImpl) {
-  const shared = await callMcpTool({
-    siteOrigin: session.siteOrigin,
-    accessToken: session.accessToken,
-    pluginId: session.pluginId,
-    toolName: "board_open",
-    args: { share: session.shareId },
-    fetchImpl,
-  });
+  let shared;
+  try {
+    shared = await callMcpTool({
+      siteOrigin: session.siteOrigin,
+      accessToken: session.accessToken,
+      pluginId: session.pluginId,
+      toolName: "board_open",
+      args: { share: session.shareId },
+      fetchImpl,
+    });
+  } catch {
+    return { ok: false, status: 503, retryable: true, error: "UPSTREAM_UNAVAILABLE" };
+  }
   if (!shared.ok || shared.data?.error) {
-    await roomCall(room, "/session/delete", { sessionId });
-    return shared;
+    if (isAuthOrShareDenial(shared)) {
+      await roomCall(room, "/session/delete", { sessionId });
+      return { ...shared, denied: true };
+    }
+    return { ...shared, retryable: true, status: 503 };
   }
   return shared;
 }
@@ -210,6 +242,13 @@ function renderBoardPage(session, shared, boardState, message) {
           if (Math.hypot(dx, dy) > 3) drag.moved = true;
           paint({ x: drag.startX + dx, y: drag.startY + dy });
         });
+        const cancelDrag = () => {
+          if (!drag) return;
+          drag = null;
+          paint(cur);
+        };
+        tile.addEventListener("pointercancel", cancelDrag);
+        tile.addEventListener("lostpointercapture", cancelDrag);
         tile.addEventListener("pointerup", e => {
           if (!drag) return;
           const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
@@ -345,6 +384,9 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
           return html(403, `<div class="card"><h1>Site not allowed</h1><p>Origin is no longer allowlisted.</p></div>`);
         }
         const shared = await verifySessionAccess(session, sessionId, room, fetchImpl);
+        if (shared.retryable) {
+          return html(503, `<div class="card"><h1>Temporarily unavailable</h1><p>Could not reach EmDash to verify access. Please reload in a moment.</p></div>`);
+        }
         if (!shared.ok) {
           return html(403, `<div class="card"><h1>Access unavailable</h1><p>${escapeHtml(shared.error)}</p></div>`);
         }
@@ -373,6 +415,12 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
           return Response.json({ error: "BOARD_TARGET_MISMATCH" }, { status: 409, headers: securityHeaders(false) });
         }
         const authCheck = await verifySessionAccess(session, sessionId, room, fetchImpl);
+        if (authCheck.retryable) {
+          return Response.json(
+            { error: "UPSTREAM_UNAVAILABLE", retryable: true },
+            { status: 503, headers: securityHeaders(false) },
+          );
+        }
         if (!authCheck.ok || authCheck.data?.error) {
           return Response.json(
             { error: authCheck.data?.error ?? authCheck.error ?? "ACCESS_REVOKED" },
@@ -407,16 +455,24 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         }
         const text = String(form.get("text") ?? "").trim();
         if (!text) return html(400, `<div class="card"><h1>Invalid text</h1><a href="/board">Back</a></div>`);
-        const result = await callMcpTool({
-          siteOrigin: session.siteOrigin,
-          accessToken: session.accessToken,
-          pluginId: session.pluginId,
-          toolName: "board_propose",
-          args: { share: session.shareId, text },
-          fetchImpl,
-        });
+        let result;
+        try {
+          result = await callMcpTool({
+            siteOrigin: session.siteOrigin,
+            accessToken: session.accessToken,
+            pluginId: session.pluginId,
+            toolName: "board_propose",
+            args: { share: session.shareId, text },
+            fetchImpl,
+          });
+        } catch {
+          return html(503, `<div class="card"><h1>Temporarily unavailable</h1><p>Could not reach EmDash to send this proposal. Please try again.</p><a href="/board">Back</a></div>`);
+        }
         if (!result.ok || result.data?.error) {
-          return html(400, `<div class="card"><h1>Proposal not sent</h1><p>${escapeHtml(result.data?.error ?? result.error)}</p><a href="/board">Back</a></div>`);
+          const code = result.data?.error;
+          const message = proposalErrorMessage(code, code ?? result.error);
+          const status = result.ok ? 400 : (result.status >= 500 || result.status === 429 ? 503 : 400);
+          return html(status, `<div class="card"><h1>Proposal not sent</h1><p>${escapeHtml(message)}</p><a href="/board">Back</a></div>`);
         }
         return new Response(null, { status: 302, headers: { ...securityHeaders(false), Location: "/board?sent=1" } });
       }
