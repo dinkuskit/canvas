@@ -317,5 +317,14 @@ test("large 30-card board fits entirely inside overview without clamping above t
   });
   assert.ok(bounds.firstTop >= bounds.mainTop - 1 && bounds.lastBottom <= bounds.mainBottom + 1,
     `expected all 30 rows to fit inside <main>, got ${JSON.stringify(bounds)}`);
+  // Sub-64px overview thumbnails defer live iframe documents until zoom/focus.
+  assert.equal(await tab.locator("iframe").count(), 0);
+  await tab.locator('article[data-id="card-15"] [data-action="focus"]').click();
+  await tab.locator('article[data-id="card-15"].focused-card').waitFor();
+  assert.equal(await tab.locator('article[data-id="card-15"] iframe').count(), 1);
+  assert.ok((await tab.locator("iframe").count()) <= 6, "expected off-screen iframes to remain unmounted in Focus mode");
+  await tab.keyboard.press("Escape");
+  await tab.waitForFunction(() => !document.querySelector(".board").classList.contains("focused"));
+  assert.equal(await tab.locator("iframe").count(), 0);
   await tab.close();
 });
