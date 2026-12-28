@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { parseAllowedOrigins, validateSiteOrigin } from "../src/auth.js";
+import { BOARD_VIEW_CSS, BOARD_VIEW_JS } from "../src/board-assets.js";
 import { CanvasBoardRoom, createWorkerHandler } from "../src/index.js";
 
 function createMockEnv(allowedOrigins) {
@@ -317,20 +319,32 @@ test("full board flow: escaping, Referrer-Policy, CSRF, target binding across sh
   );
   const cookieA = cookiePair(cbA, "canvas_board_session").pair;
 
-  // GET /board renders escaped headline, uses Referrer-Policy: same-origin, includes idle heartbeat, hides tokens
+  // GET /board renders shared mountBoard shell with strict CSP, escaped fallback headline, Referrer-Policy: same-origin, and hides tokens
   const boardRes = await worker.fetch(new Request(`${workerOrigin}/board`, { headers: { Cookie: cookieA } }), mock.env);
   assert.equal(boardRes.status, 200);
   assert.equal(boardRes.headers.get("referrer-policy"), "same-origin");
+  assert.equal(
+    boardRes.headers.get("content-security-policy"),
+    "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-src 'self'; child-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  );
   const boardHtml = await boardRes.text();
   assert.ok(boardHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
   assert.equal(boardHtml.includes("tok_"), false);
-  assert.match(boardHtml, /setInterval\(/);
-  assert.match(boardHtml, /visibilitychange/);
-  assert.match(boardHtml, /touch-action:none/);
-  assert.match(boardHtml, /pointercancel/);
-  assert.match(boardHtml, /lostpointercapture/);
-  assert.match(boardHtml, /overflow:auto/);
-  assert.match(boardHtml, /id="center-btn"/);
+  assert.match(boardHtml, /href="\/assets\/board\.css"/);
+  assert.match(boardHtml, /src="\/assets\/app\.js"/);
+  assert.match(boardHtml, /id="board-bootstrap"/);
+
+  // Static board assets are served with matching security headers
+  for (const [path, ct] of [
+    ["/assets/board.css", "text/css; charset=utf-8"],
+    ["/assets/board.js", "text/javascript; charset=utf-8"],
+    ["/assets/app.js", "text/javascript; charset=utf-8"],
+  ]) {
+    const asset = await worker.fetch(new Request(`${workerOrigin}${path}`), mock.env);
+    assert.equal(asset.status, 200, path);
+    assert.equal(asset.headers.get("content-type"), ct, path);
+    assert.equal(asset.headers.get("x-content-type-options"), "nosniff", path);
+  }
 
   // CSRF check blocks cross-origin POST /api/propose
   const crossPropose = await worker.fetch(
@@ -356,7 +370,7 @@ test("full board flow: escaping, Referrer-Policy, CSRF, target binding across sh
   assert.equal(proposeA.status, 302);
   assert.deepEqual(fakeA.proposals.map(p => p.text), ["Harbor Film Night"]);
 
-  // Move card on site A
+  // Move card on site A (legacy { move } and new { change } both supported)
   const moveA = await (await worker.fetch(
     new Request(`${workerOrigin}/api/state`, {
       method: "POST",
@@ -366,19 +380,26 @@ test("full board flow: escaping, Referrer-Policy, CSRF, target binding across sh
     mock.env,
   )).json();
   assert.equal(moveA.conflict, false);
-  assert.deepEqual(moveA.cards, [{ id: "shared-headline", x: 140, y: 92, version: 1 }]);
+  assert.equal(moveA.cards.length, 1);
+  assert.deepEqual(
+    { id: moveA.cards[0].id, x: moveA.cards[0].x, y: moveA.cards[0].y, version: moveA.cards[0].version },
+    { id: "shared-headline", x: 140, y: 92, version: 1 },
+  );
 
   // Stale move on site A conflicts
   const staleA = await (await worker.fetch(
     new Request(`${workerOrigin}/api/state`, {
       method: "POST",
       headers: { Cookie: cookieA, Origin: workerOrigin, "Content-Type": "application/json" },
-      body: JSON.stringify({ target: targetA, move: { id: "shared-headline", version: null, x: 300, y: 300 } }),
+      body: JSON.stringify({ target: targetA, change: { id: "shared-headline", version: null, x: 300, y: 300 } }),
     }),
     mock.env,
   )).json();
   assert.equal(staleA.conflict, true);
-  assert.deepEqual(staleA.cards, [{ id: "shared-headline", x: 140, y: 92, version: 1 }]);
+  assert.deepEqual(
+    { id: staleA.cards[0].id, x: staleA.cards[0].x, y: staleA.cards[0].y, version: staleA.cards[0].version },
+    { id: "shared-headline", x: 140, y: 92, version: 1 },
+  );
 
   // Now sign into site B (same UUID!) in another tab -> session cookie rotates to site B
   const flowB = await signIn(worker, mock.env, fakeB, { workerOrigin, siteOrigin: siteB, share: sharedUuid });
@@ -419,7 +440,11 @@ test("full board flow: escaping, Referrer-Policy, CSRF, target binding across sh
     }),
     mock.env,
   )).json();
-  assert.deepEqual(stateB.cards, []);
+  assert.equal(stateB.cards.length, 1);
+  assert.deepEqual(
+    { id: stateB.cards[0].id, x: stateB.cards[0].x, y: stateB.cards[0].y, version: stateB.cards[0].version },
+    { id: "shared-headline", x: 0, y: 0, version: null },
+  );
 
   // Upstream share stop immediately blocks POST /api/state and destroys local session
   fakeB.stopShare();
@@ -574,29 +599,239 @@ test("temporary EmDash 503 preserves valid sessions while proposal errors render
   assert.equal(limitRes.status, 400);
   assert.match(await limitRes.text(), /maximum number of open proposals/i);
 
-  // Far-right and negative saved positions remain reachable inside scrollable surface while preserving shared coordinates
+  // Far-right and negative saved positions preserve shared coordinates in rendered HTML and state API
   mode = "ok";
   await worker.fetch(
     new Request(`${workerOrigin}/api/state`, {
       method: "POST",
       headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
-      body: JSON.stringify({ target, move: { id: "shared-headline", version: null, x: 500, y: 24 } }),
+      body: JSON.stringify({ target, change: { id: "shared-headline", version: null, x: 500, y: 24 } }),
     }),
     mock.env,
   );
   const farHtml = await (await worker.fetch(new Request(`${workerOrigin}/board`, { headers: { Cookie: cookie } }), mock.env)).text();
   assert.match(farHtml, /data-x="500" data-y="24"/);
-  assert.match(farHtml, /min-width:812px/);
 
   await worker.fetch(
     new Request(`${workerOrigin}/api/state`, {
       method: "POST",
       headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
-      body: JSON.stringify({ target, move: { id: "shared-headline", version: 1, x: -200, y: -80 } }),
+      body: JSON.stringify({ target, change: { id: "shared-headline", version: 1, x: -200, y: -80 } }),
     }),
     mock.env,
   );
   const negHtml = await (await worker.fetch(new Request(`${workerOrigin}/board`, { headers: { Cookie: cookie } }), mock.env)).text();
   assert.match(negHtml, /data-x="-200" data-y="-80"/);
-  assert.match(negHtml, /translate\(16px,16px\)/);
+});
+
+test("worker/src/board-assets.js matches src/board/view.{js,css} byte-for-byte", async () => {
+  const [viewJs, viewCss] = await Promise.all([
+    readFile(new URL("../../src/board/view.js", import.meta.url), "utf8"),
+    readFile(new URL("../../src/board/view.css", import.meta.url), "utf8"),
+  ]);
+  assert.equal(BOARD_VIEW_JS, viewJs);
+  assert.equal(BOARD_VIEW_CSS, viewCss);
+});
+
+test("per-board DO sharding, multi-page designs, unknown placement rejection, JSON propose, and legacy board-v1 cookie fallback", async t => {
+  const siteOrigin = "https://events.example";
+  const workerOrigin = "https://board.example";
+  const rooms = new Map();
+  const dbs = [];
+  const createRoom = () => {
+    const db = new DatabaseSync(":memory:");
+    dbs.push(db);
+    const sql = {
+      exec(query, ...params) {
+        if (params.length === 0) {
+          db.exec(query);
+          return { toArray: () => [] };
+        }
+        const stmt = db.prepare(query);
+        if (/^\s*SELECT/i.test(query)) return { toArray: () => stmt.all(...params) };
+        stmt.run(...params);
+        return { toArray: () => [] };
+      },
+    };
+    return new CanvasBoardRoom({ storage: { sql } }, {});
+  };
+  const shardedEnv = {
+    ALLOWED_EMDASH_ORIGINS: siteOrigin,
+    BOARD_STATE: {
+      idFromName: name => name,
+      get(name) {
+        if (!rooms.has(name)) rooms.set(name, createRoom());
+        return rooms.get(name);
+      },
+    },
+  };
+  t.after(() => { for (const db of dbs) db.close(); });
+
+  const designs = [
+    { placementId: "plc_1", designId: "dsn_1", pageId: "home", pageTitle: "Home", route: "/", revisionId: "rev_home_1", label: "Store hero headline", before: "Everyday essentials", text: "Everyday essentials", limit: 160, by: "Editor", createdAt: "2026-12-28T00:00:00.000Z" },
+    { placementId: "plc_2", designId: "dsn_2", pageId: "events", pageTitle: "Events", route: "/events", revisionId: "rev_events_1", label: "Page title", before: "Events", text: "Autumn <script>Events", limit: 160, by: "Editor", createdAt: "2026-12-28T00:00:01.000Z" },
+  ];
+  const fake = createFakeEmDash(siteOrigin);
+  const proposals = [];
+  const worker = createWorkerHandler({
+    fetchImpl: async (urlStr, init = {}) => {
+      if (new URL(urlStr).pathname === "/_emdash/api/mcp") {
+        const rpc = JSON.parse(init.body);
+        if (rpc.params.name === "dinkus-canvas__board_open") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              content: [{
+                type: "text",
+                text: JSON.stringify({
+                  boardId: rpc.params.arguments.share,
+                  title: "Canvas Board",
+                  label: designs[0].label,
+                  text: designs[0].text,
+                  limit: 160,
+                  expiresAt: "2027-01-04T00:00:00.000Z",
+                  designs,
+                  proposals,
+                }),
+              }],
+            },
+          });
+        }
+        if (rpc.params.name === "dinkus-canvas__board_propose") {
+          const args = rpc.params.arguments;
+          const design = designs.find(d => d.designId === args.designId);
+          if (!design) {
+            return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ error: "DESIGN_UNAVAILABLE" }) }] } });
+          }
+          if (args.revisionId && args.revisionId !== design.revisionId) {
+            return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ error: "STALE_REVISION", currentRevisionId: design.revisionId }) }] } });
+          }
+          const entry = { id: randomUUID(), designId: design.designId, pageId: design.pageId, text: args.text, by: "Collaborator", status: "open" };
+          proposals.push(entry);
+          return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ id: entry.id, status: "open", designId: design.designId, pageId: design.pageId }) }] } });
+        }
+      }
+      return fake.fetchImpl(urlStr, init);
+    },
+  });
+
+  const share = randomUUID();
+  const target = { site: siteOrigin, plugin: "dinkus-canvas", share };
+  const flow = await signIn(worker, shardedEnv, fake, { workerOrigin, siteOrigin, share });
+  assert.ok(rooms.has(`oauth:${flow.state}`), "OAuth pending state must shard to oauth:<state>");
+
+  const cb = await worker.fetch(
+    new Request(`${workerOrigin}/callback?code=${flow.code}&state=${flow.state}`, { headers: { Cookie: flow.nonceCookie } }),
+    shardedEnv,
+  );
+  assert.equal(cb.status, 302);
+  const cookie = cookiePair(cb, "canvas_board_session").pair;
+  const sessionId = cookie.split("=")[1];
+  const shardMatch = /^([0-9a-f]{32})\./.exec(sessionId);
+  assert.ok(shardMatch, "sessionId must carry 32-hex shard prefix");
+  assert.ok(rooms.has(`board:${shardMatch[1]}`), "board session must live in board:<shard> DO");
+
+  // Unknown placement ID is rejected with 400 UNKNOWN_PLACEMENT
+  const unknownMove = await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, change: { id: "plc_unshared", version: null, x: 10, y: 10 } }),
+    }),
+    shardedEnv,
+  );
+  assert.equal(unknownMove.status, 400);
+  assert.equal((await unknownMove.json()).error, "UNKNOWN_PLACEMENT");
+
+  // includePreviews: true returns escaped HTML preview documents; includePreviews: false omits preview
+  const withPreviews = await (await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, includePreviews: true }),
+    }),
+    shardedEnv,
+  )).json();
+  assert.equal(withPreviews.cards.length, 2);
+  assert.equal(withPreviews.cards[0].pageId, "home");
+  assert.equal(withPreviews.cards[1].pageId, "events");
+  assert.equal(withPreviews.cards[1].revisionId, "rev_events_1");
+  assert.ok(withPreviews.cards[1].preview.includes("Autumn &lt;script&gt;Events"));
+  assert.equal(withPreviews.cards[1].preview.includes("<script>"), false);
+
+  const withoutPreviews = await (await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, includePreviews: false }),
+    }),
+    shardedEnv,
+  )).json();
+  assert.equal("preview" in withoutPreviews.cards[0], false);
+
+  // JSON POST /api/propose enforces exact revisionId (409 STALE_REVISION), valid designId (400 DESIGN_UNAVAILABLE), and succeeds cleanly
+  const staleProp = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, designId: "dsn_2", revisionId: "rev_old", text: "Winter Events" }),
+    }),
+    shardedEnv,
+  );
+  assert.equal(staleProp.status, 409);
+  const staleData = await staleProp.json();
+  assert.equal(staleData.error, "STALE_REVISION");
+  assert.equal(staleData.currentRevisionId, "rev_events_1");
+
+  const missingDesign = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, designId: "dsn_missing", text: "Winter Events" }),
+    }),
+    shardedEnv,
+  );
+  assert.equal(missingDesign.status, 400);
+  assert.equal((await missingDesign.json()).error, "DESIGN_UNAVAILABLE");
+
+  const okProp = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, designId: "dsn_2", revisionId: "rev_events_1", text: "Winter Events" }),
+    }),
+    shardedEnv,
+  );
+  assert.equal(okProp.status, 200);
+  assert.equal((await okProp.json()).ok, true);
+
+  // Legacy unprefixed session cookie routes to board-v1 fallback room cleanly
+  const legacyRoom = shardedEnv.BOARD_STATE.get(shardedEnv.BOARD_STATE.idFromName("board-v1"));
+  await legacyRoom.fetch(new Request("https://board.internal/session/put", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sessionId: "legacy_unprefixed_session",
+      siteOrigin,
+      pluginId: "dinkus-canvas",
+      shareId: share,
+      accessToken: "tok_legacy",
+      refreshToken: null,
+      tokenEndpoint: `${siteOrigin}/_emdash/api/oauth/token`,
+      revokeEndpoint: `${siteOrigin}/_emdash/api/oauth/token/revoke`,
+      clientId: "client-123",
+      scope: "mcp:tools:dinkus-canvas",
+      expiresIn: 3600,
+    }),
+  }));
+  const legacyState = await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: "canvas_board_session=legacy_unprefixed_session", Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target }),
+    }),
+    shardedEnv,
+  );
+  assert.equal(legacyState.status, 200);
 });

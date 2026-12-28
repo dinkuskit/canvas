@@ -2,6 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "dinkus-canvas-board",
   "main": "src/index.js",
+  "no_bundle": true,
   "compatibility_date": "2026-10-01",
   "workers_dev": true,
   "vars": {

@@ -627,6 +627,8 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     node.dataset.id = card.id;
     if (card.placementId) node.dataset.placementId = card.placementId;
     if (card.designId) node.dataset.designId = card.designId;
+    if (card.pageId) node.dataset.pageId = card.pageId;
+    if (card.revisionId) node.dataset.revisionId = card.revisionId;
     if (card.page) node.dataset.page = card.page;
     if (card.route) node.dataset.route = card.route;
     node.innerHTML = `<div class="card-head">
@@ -663,11 +665,15 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     focusBtn.setAttribute("aria-label", "Focus " + card.label);
     focusBtn.onclick = () => focusCard(card.id, true);
     const remove = node.querySelector('[data-action="remove"]');
-    remove.onclick = () => {
-      remove.disabled = true;
-      const latest = cards.find(item => item.id === card.id);
-      if (latest) submit({ id: card.id, version: latest.version, remove: true });
-    };
+    if (options.allowRemove === false) {
+      remove.hidden = true;
+    } else {
+      remove.onclick = () => {
+        remove.disabled = true;
+        const latest = cards.find(item => item.id === card.id);
+        if (latest) submit({ id: card.id, version: latest.version, remove: true });
+      };
+    }
     node.ondblclick = event => {
       if (event.target.closest("button")) return;
       focusCard(card.id, true);
@@ -721,7 +727,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       if (state.title && !options.title) titleEl.textContent = state.title;
       for (const [id, view] of nodes) {
         if (cards.some(card => card.id === id)) {
-          view.removeBtn.disabled = false;
+          if (options.allowRemove !== false) view.removeBtn.disabled = false;
         } else {
           view.node.remove();
           nodes.delete(id);
@@ -758,6 +764,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     } catch (error) {
       if (stopped) return;
       const denied = error?.status === 401 || error?.status === 403;
+      const mismatched = error?.status === 409;
       cancelGesture();
       conflict = false;
       waiting.length = 0;
@@ -768,10 +775,14 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       summaryEl.textContent = "";
       emptyState.hidden = true;
       closeJump(false);
-      if (denied) {
+      if (denied || mismatched) {
         stopped = true;
+        clearTimeout(settle);
         clearInterval(timer);
-        status.textContent = "Access removed · check project permissions";
+        status.textContent = mismatched
+          ? "Board changed in another tab · reopen from EmDash"
+          : "Access removed · check project permissions";
+        options.onAccessEnded?.(error.status);
       } else {
         status.textContent = "Disconnected · retrying";
       }
@@ -911,7 +922,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     if (initialized && !drag && viewport.mode === "compare") layout();
   });
   resize.observe(main);
-  const timer = setInterval(() => refresh(), 650);
+  const timer = setInterval(() => refresh(), options.pollIntervalMs ?? 650);
   refresh();
   return () => {
     stopped = true;
@@ -929,13 +940,16 @@ export function mountBoard(root, sync, onPreview, options = {}) {
 }
 
 // Fetch board state and hydrate preview documents for initial and newly added cards.
-export function connectBoard(endpoint) {
+export function connectBoard(endpoint, options = {}) {
   const documents = new Map();
+  const docKey = card => (card.revisionId ? `${card.id}@${card.revisionId}` : card.id);
   async function requestState(change, includePreviews) {
+    const payload = { change, includePreviews };
+    if (options.target !== undefined) payload.target = options.target;
     const response = await fetch(endpoint, {
       method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ change, includePreviews }),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(10000),
     });
     if (!response.ok) throw Object.assign(new Error("Board unavailable"), { status: response.status });
@@ -945,15 +959,22 @@ export function connectBoard(endpoint) {
     try {
       const initialInclude = documents.size === 0;
       let state = await requestState(change, initialInclude);
-      const missing = state.cards.some(card => !card.preview && !documents.has(card.id));
+      const missing = state.cards.some(card => !card.preview && !documents.has(docKey(card)));
       if (missing && !initialInclude) {
         state = await requestState(undefined, true);
       }
+      const liveKeys = new Set();
       for (const card of state.cards) {
-        if (card.preview) documents.set(card.id, card.preview);
-        card.preview = documents.get(card.id);
+        const key = docKey(card);
+        liveKeys.add(key);
+        if (card.preview) documents.set(key, card.preview);
+        card.preview = documents.get(key);
         if (!card.preview) throw new Error("Missing preview");
       }
+      for (const key of documents.keys()) {
+        if (!liveKeys.has(key)) documents.delete(key);
+      }
+      options.onState?.(state);
       return state;
     } catch (error) {
       documents.clear();

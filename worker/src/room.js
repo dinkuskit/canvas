@@ -165,7 +165,8 @@ export class CanvasBoardRoom {
     }
 
     if (url.pathname === "/board/state") {
-      const { siteOrigin, pluginId, shareId, sessionId, label, move } = body;
+      const { siteOrigin, pluginId, shareId, sessionId, label, validCardIds } = body;
+      const move = body.change ?? body.move ?? null;
       if (typeof siteOrigin !== "string" || typeof pluginId !== "string" ||
           typeof shareId !== "string" || typeof sessionId !== "string") {
         return Response.json({ error: "INVALID_BOARD_REQUEST" }, { status: 400 });
@@ -173,9 +174,15 @@ export class CanvasBoardRoom {
       const boardKey = boardKeyFor(siteOrigin, pluginId, shareId);
       let conflict = false;
       if (move) {
-        if (typeof move.id !== "string" || !validCoord(move.x) || !validCoord(move.y) ||
+        if (move.remove) {
+          return Response.json({ error: "REMOVE_NOT_ALLOWED" }, { status: 400 });
+        }
+        if (typeof move.id !== "string" || !move.id || !validCoord(move.x) || !validCoord(move.y) ||
             (move.version !== null && (!Number.isInteger(move.version) || move.version < 0))) {
           return Response.json({ error: "INVALID_POSITION" }, { status: 400 });
+        }
+        if (Array.isArray(validCardIds) && !validCardIds.includes(move.id)) {
+          return Response.json({ error: "UNKNOWN_PLACEMENT" }, { status: 400 });
         }
         const existing = this.sql.exec(
           "SELECT version FROM cards WHERE board_key = ? AND card_id = ?",

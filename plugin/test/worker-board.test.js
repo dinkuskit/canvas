@@ -1,0 +1,490 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { chromium } from "@playwright/test";
+import workerdPkg from "workerd";
+import { contentRows, freePort, startSite } from "./site.js";
+
+const workerdBin = typeof workerdPkg === "string" ? workerdPkg : workerdPkg.default;
+const runs = fileURLToPath(new URL("../.site/", import.meta.url));
+const wranglerConfig = fileURLToPath(new URL("../../worker/wrangler.jsonc", import.meta.url));
+const workerSrcDir = fileURLToPath(new URL("../../worker/src", import.meta.url));
+const captureDir = process.env.CANVAS_CAPTURE_DIR || "";
+
+async function until(check, label, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise(done => setTimeout(done, 100));
+  }
+  throw new Error(`Timed out: ${label}`);
+}
+
+async function startWorker({ port, rootDir, allowedOrigins }) {
+  const wrangler = JSON.parse(await readFile(wranglerConfig, "utf8"));
+  const doBinding = wrangler.durable_objects.bindings[0];
+  const doDiskDir = join(rootDir, "do-disk");
+  await mkdir(doDiskDir, { recursive: true });
+  const rel = name => relative(rootDir, join(workerSrcDir, name)).replaceAll("\\", "/");
+  const capnpPath = join(rootDir, "workerd.capnp");
+  const capnp = `using Workerd = import "/workerd/workerd.capnp";
+
+const config :Workerd.Config = (
+  services = [
+    (name = "main", worker = .mainWorker),
+    (name = "internet", network = (allow = ["public", "private"], tlsOptions = (trustBrowserCas = true))),
+    (name = "do-disk", disk = (path = ${JSON.stringify(doDiskDir)}, writable = true)),
+  ],
+  sockets = [
+    (name = "http", address = "127.0.0.1:0", http = (), service = "main"),
+  ],
+);
+
+const mainWorker :Workerd.Worker = (
+  modules = [
+    (name = "index.js", esModule = embed ${JSON.stringify(rel("index.js"))}),
+    (name = "auth.js", esModule = embed ${JSON.stringify(rel("auth.js"))}),
+    (name = "room.js", esModule = embed ${JSON.stringify(rel("room.js"))}),
+    (name = "board-assets.js", esModule = embed ${JSON.stringify(rel("board-assets.js"))}),
+  ],
+  compatibilityDate = ${JSON.stringify(wrangler.compatibility_date)},
+  globalOutbound = "internet",
+  durableObjectStorage = (localDisk = "do-disk"),
+  durableObjectNamespaces = [
+    (className = ${JSON.stringify(doBinding.class_name)}, uniqueKey = "canvas-board-room", enableSql = true),
+  ],
+  bindings = [
+    (name = ${JSON.stringify(doBinding.name)}, durableObjectNamespace = ${JSON.stringify(doBinding.class_name)}),
+    (name = "ALLOWED_EMDASH_ORIGINS", text = ${JSON.stringify(allowedOrigins)}),
+  ],
+);
+`;
+  await writeFile(capnpPath, capnp);
+  const child = spawn(workerdBin, [
+    "serve",
+    capnpPath,
+    "-s", `http=127.0.0.1:${port}`,
+  ], { env: process.env, cwd: dirname(capnpPath) });
+  let log = "";
+  child.stdout.on("data", chunk => { log += chunk; });
+  child.stderr.on("data", chunk => { log += chunk; });
+  const closed = new Promise(done => child.on("close", done));
+  const origin = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    if (child.exitCode !== null || Date.now() > deadline) {
+      child.kill("SIGKILL");
+      throw new Error(`workerd did not start\n${log}`);
+    }
+    const ok = await fetch(`${origin}/health`).then(r => r.ok, () => false);
+    if (ok) break;
+    await new Promise(done => setTimeout(done, 150));
+  }
+  return {
+    origin,
+    log: () => log,
+    stop: async () => {
+      child.kill("SIGTERM");
+      await closed;
+    },
+  };
+}
+
+function draftOfPage(data, pageId) {
+  const { pages, revisions } = contentRows(data);
+  const page = pages.find(p => p.id === pageId);
+  if (!page) return null;
+  const revId = page.draft_revision_id ?? page.published_revision_id;
+  const row = revisions.find(r => r.id === revId);
+  return row ? JSON.parse(row.data) : null;
+}
+
+async function capture(page, name) {
+  if (!captureDir) return;
+  await mkdir(captureDir, { recursive: true });
+  await page.screenshot({ path: join(captureDir, name) });
+}
+
+test("built Cloudflare Worker multi-page infinite board integrates end-to-end with EmDash", { timeout: 300_000 }, async t => {
+  await mkdir(runs, { recursive: true });
+  const siteData = await mkdtemp(`${runs}worker-site-`);
+  const workerRoot = await mkdtemp(`${runs}worker-do-`);
+  const sitePort = await freePort();
+  const workerPort = await freePort();
+  const allowedOrigins = `http://127.0.0.1:${sitePort},http://localhost:${sitePort}`;
+
+  let site = await startSite({ data: siteData, port: sitePort, canvas: true });
+  let worker = await startWorker({ port: workerPort, rootDir: workerRoot, allowedOrigins });
+  const browser = await chromium.launch();
+  const contextA = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const contextB = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const adminPage = await contextA.newPage();
+  const consoleErrors = [];
+  const attachErrorWatch = page => {
+    page.on("pageerror", err => consoleErrors.push(`pageerror: ${err.message}`));
+    page.on("console", msg => {
+      if (msg.type() === "error" && /Content Security Policy|Refused to/i.test(msg.text())) {
+        consoleErrors.push(`csp: ${msg.text()}`);
+      }
+    });
+  };
+  attachErrorWatch(adminPage);
+
+  t.after(async () => {
+    await browser.close();
+    await worker?.stop();
+    await site?.stop();
+    await rm(siteData, { recursive: true, force: true });
+    await rm(workerRoot, { recursive: true, force: true });
+  });
+
+  const settings = adminPage.getByRole("complementary", { name: "Settings" });
+  const panelBtn = name => settings.getByRole("button", { name, exact: true });
+
+  const openEditor = async pageId => {
+    await adminPage.goto(`${site.url}/_emdash/admin/content/pages/${pageId}`);
+    const welcome = adminPage.getByRole("button", { name: "Get Started" });
+    await settings.or(welcome).first().waitFor({ timeout: 60_000 });
+    await adminPage.waitForLoadState("networkidle");
+    if (await welcome.isVisible()) await welcome.click();
+    await settings.waitFor();
+  };
+
+  const openCanvasPanel = async pageId => {
+    await openEditor(pageId);
+    await panelBtn("Canvas").click();
+    await panelBtn("Suggest wording").waitFor();
+  };
+
+  const chooseTarget = async (form, option) => {
+    await form.getByRole("combobox", { name: "Text" }).click();
+    await adminPage.getByRole("option", { name: option }).click();
+  };
+
+  const approveOAuthAndOpenBoard = async (context, shareHref) => {
+    const boardPage = await context.newPage();
+    attachErrorWatch(boardPage);
+    await boardPage.goto(shareHref);
+    const approveBtn = boardPage.getByRole("button", { name: /Approve|Allow/ });
+    try {
+      await approveBtn.waitFor({ timeout: 15_000 });
+    } catch (err) {
+      const bodyText = await boardPage.textContent("body").catch(() => "");
+      throw new Error(`OAuth consent not shown at ${boardPage.url()} (from ${shareHref}): ${bodyText?.slice(0, 400)}\nworkerLog:\n${worker.log().slice(-400)}`, { cause: err });
+    }
+    assert.equal(new URL(boardPage.url()).origin, site.url);
+    assert.deepEqual(
+      await boardPage.getByRole("checkbox").evaluateAll(boxes => boxes.map(b => b.value)),
+      ["mcp:tools:dinkus-canvas"],
+    );
+    await boardPage.waitForTimeout(1_500);
+    await approveBtn.click();
+    await boardPage.waitForURL(`${worker.origin}/board`, { timeout: 30_000 });
+    await boardPage.locator("article[data-id]").first().waitFor({ timeout: 20_000 });
+    return boardPage;
+  };
+
+  // 1. Setup EmDash, create published `events` page + unpublished `secret` draft, configure Worker boardUrl + MCP.
+  const setupRes = await fetch(`${site.url}/_emdash/api/setup/dev-bypass`, {
+    method: "POST",
+    headers: { "X-EmDash-Request": "1" },
+  });
+  assert.equal(setupRes.status, 200);
+  await adminPage.goto(`${site.url}/_emdash/api/auth/dev-bypass?redirect=/_emdash/admin/`);
+  await adminPage.waitForLoadState("networkidle");
+
+  const apiHeaders = { "Content-Type": "application/json", "X-EmDash-Request": "1" };
+  const eventsRes = await contextA.request.post(`${site.url}/_emdash/api/content/pages`, {
+    headers: apiHeaders,
+    data: {
+      id: "events",
+      slug: "events",
+      data: {
+        title: "Events",
+        layout: [
+          { _type: "store_hero", _version: 1, _key: "hero", headline: "Autumn Screening", deck: "Community night." },
+          { _type: "store_hero", _version: 1, _key: "backstage", headline: "Private backstage notes", deck: "Internal only." },
+        ],
+      },
+    },
+  });
+  const eventsBody = await eventsRes.json();
+  assert.ok(eventsRes.ok(), JSON.stringify({ status: eventsRes.status(), eventsBody }));
+  const eventsId = eventsBody?.data?.item?.id ?? eventsBody?.data?.id ?? "events";
+  const pubRes = await contextA.request.post(`${site.url}/_emdash/api/content/pages/${eventsId}/publish`, {
+    headers: apiHeaders,
+    data: {},
+  });
+  assert.ok(pubRes.ok(), JSON.stringify({ status: pubRes.status(), body: await pubRes.text() }));
+
+  const secretRes = await contextA.request.post(`${site.url}/_emdash/api/content/pages`, {
+    headers: apiHeaders,
+    data: {
+      id: "secret",
+      slug: "secret",
+      data: {
+        title: "Secret internal draft",
+        layout: [
+          { _type: "store_hero", _version: 1, _key: "secret_hero", headline: "Secret internal draft", deck: "Unshared draft." },
+        ],
+      },
+    },
+  });
+  assert.ok(secretRes.ok(), JSON.stringify({ status: secretRes.status(), body: await secretRes.text() }));
+
+  assert.match(await (await fetch(`${site.url}/events`)).text(), /Autumn Screening/);
+
+  await adminPage.goto(`${site.url}/_emdash/admin/plugins-manager/dinkus-canvas/settings`);
+  const welcomeSettings = adminPage.getByRole("button", { name: "Get Started" });
+  const boardInput = adminPage.getByLabel("Board address (optional)");
+  await boardInput.or(welcomeSettings).first().waitFor({ timeout: 60_000 });
+  await adminPage.waitForLoadState("networkidle");
+  if (await welcomeSettings.isVisible()) await welcomeSettings.click();
+  await boardInput.fill(`${worker.origin}/open`);
+  await adminPage.getByRole("button", { name: "Save Settings" }).first().click();
+  await adminPage.getByText(/saved/i).first().waitFor();
+  await adminPage.goto(`${site.url}/_emdash/admin/plugins-manager`);
+  await adminPage.getByRole("button", { name: "Expand details" }).click();
+  await adminPage.getByRole("switch", { name: "Enable plugin MCP tools" }).click();
+  await adminPage.getByRole("switch", { name: "Disable plugin MCP tools" }).waitFor();
+
+  // 2. Share 1 design on `home`, sign into Worker board via OAuth consent on Client A.
+  await openCanvasPanel("home");
+  await panelBtn("Suggest wording").click();
+  const homeShareForm = settings.getByRole("group", { name: "Share with board" });
+  await chooseTarget(homeShareForm, /Everyday essentials/);
+  await panelBtn("Share with board").click();
+  const shareLink = settings.getByRole("link", { name: /Open board/ }).first();
+  await shareLink.waitFor();
+  const shareHref = await shareLink.getAttribute("href");
+  const shareUrl = new URL(shareHref);
+  assert.deepEqual([...shareUrl.searchParams.keys()], ["site", "plugin", "share"]);
+  const shareId = shareUrl.searchParams.get("share");
+
+  const boardA = await approveOAuthAndOpenBoard(contextA, shareHref);
+  assert.equal(await boardA.locator("article[data-id]").count(), 1);
+  assert.equal(await boardA.locator('[data-action="remove"]:visible').count(), 0, "Worker board hides remove button");
+
+  // 3. Share 2 designs on `events` (current headline + alternative variant) -> 2 pages, 3 designs total.
+  await openCanvasPanel(eventsId);
+  await panelBtn("Suggest wording").click();
+  const eventsShareForm1 = settings.getByRole("group", { name: "Share with board" });
+  await chooseTarget(eventsShareForm1, /Autumn Screening/);
+  await panelBtn("Share with board").click();
+  await settings.getByText(/Autumn Screening/).first().waitFor();
+
+  await panelBtn("Suggest wording").click();
+  const eventsShareForm2 = settings.getByRole("group", { name: "Share with board" });
+  await chooseTarget(eventsShareForm2, /Autumn Screening/);
+  await eventsShareForm2.getByLabel("Alternative wording (optional)").fill("Autumn Film Night");
+  await panelBtn("Share with board").click();
+  await settings.getByText(/Autumn Film Night/).first().waitFor();
+
+  await until(async () => (await boardA.locator("article[data-id]").count()) === 3, "3 cards appear on board A");
+
+  // Verify 4 distinct identity dimensions and zero leakage of unshared blocks/draft.
+  const target = { site: site.url, plugin: "dinkus-canvas", share: shareId };
+  const stateSnap = await boardA.evaluate(async t => {
+    const res = await fetch("/api/state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: t, includePreviews: true }),
+    });
+    return res.json();
+  }, target);
+  assert.equal(stateSnap.cards.length, 3);
+  assert.equal(new Set(stateSnap.cards.map(c => c.pageId)).size, 2);
+  assert.equal(new Set(stateSnap.cards.map(c => c.designId)).size, 3);
+  assert.equal(new Set(stateSnap.cards.map(c => c.placementId)).size, 3);
+  for (const c of stateSnap.cards) {
+    assert.ok(c.revisionId, "revisionId present");
+    assert.notEqual(c.revisionId, c.pageId);
+    assert.notEqual(c.revisionId, c.designId);
+    assert.notEqual(c.revisionId, c.placementId);
+  }
+  const serializedState = JSON.stringify(stateSnap);
+  for (const forbidden of ["Made to last", "Private backstage notes", "Secret internal draft"]) {
+    assert.equal(serializedState.includes(forbidden), false, `leaked unshared text: ${forbidden}`);
+  }
+  const domIds = await boardA.locator("article[data-id]").evaluateAll(els => els.map(el => ({
+    id: el.dataset.id,
+    placementId: el.dataset.placementId,
+    designId: el.dataset.designId,
+    pageId: el.dataset.pageId,
+    revisionId: el.dataset.revisionId,
+  })));
+  assert.equal(new Set(domIds.map(d => d.pageId)).size, 2);
+  assert.equal(new Set(domIds.map(d => d.designId)).size, 3);
+  assert.equal(new Set(domIds.map(d => d.placementId)).size, 3);
+  await capture(boardA, "worker-board-overview-desktop.png");
+
+  // 4. Focus, Jump to search/select, and Compare the 2 `events` designs.
+  const eventsCards = stateSnap.cards.filter(c => c.pageId === eventsId);
+  assert.equal(eventsCards.length, 2);
+  await boardA.locator(`article[data-id="${eventsCards[0].id}"] [data-action="focus"]`).click();
+  await until(() => boardA.locator("#root.focused").count().then(n => n === 1), "focus mode active");
+  await capture(boardA, "worker-board-focus-desktop.png");
+
+  await boardA.keyboard.press("Escape");
+  await until(() => boardA.locator("#root.focused").count().then(n => n === 0), "escape back to overview");
+
+  await boardA.locator('[data-action="jump"]').click();
+  await boardA.locator(".jump-search").fill("Events");
+  await boardA.keyboard.press("Enter");
+  await until(() => boardA.locator("#root.focused").count().then(n => n === 1), "Jump to focused events card");
+  await boardA.keyboard.press("Escape");
+
+  await boardA.locator(`article[data-id="${eventsCards[0].id}"] [data-action="select"]`).click();
+  await boardA.locator(`article[data-id="${eventsCards[1].id}"] [data-action="select"]`).click();
+  await boardA.locator('[data-action="compare"]').click();
+  await until(() => boardA.locator("#root.comparing").count().then(n => n === 1), "compare mode active");
+  assert.equal(await boardA.locator("article[data-id]:not([hidden])").count(), 2);
+  await capture(boardA, "worker-board-compare-desktop.png");
+  await boardA.locator('[data-action="compare"]').click();
+  await until(() => boardA.locator("#root.comparing").count().then(n => n === 0), "exit compare");
+
+  // 5. Client B joins (separate Chromium context -> distinct OAuth session) -> move sync + 2-person presence + stale conflicts.
+  const authPageB = await contextB.newPage();
+  await authPageB.goto(`${site.url}/_emdash/api/auth/dev-bypass?redirect=/`);
+  await authPageB.close();
+  const boardB = await approveOAuthAndOpenBoard(contextB, shareHref);
+  await until(async () => (await boardB.locator("article[data-id]").count()) === 3, "board B sees 3 cards");
+  await until(async () => (await boardB.locator("header aside").textContent() || "").includes("·"), "2-person presence");
+
+  // Drag card 0 on Client A -> Client B converges on moved coordinates.
+  const movedId = stateSnap.cards[0].id;
+  const beforePos = await boardA.locator(`article[data-id="${movedId}"]`).evaluate(el => ({
+    x: Number(el.dataset.x),
+    y: Number(el.dataset.y),
+  }));
+  const cardBox = await boardA.locator(`article[data-id="${movedId}"] .card-head`).boundingBox();
+  await boardA.mouse.move(cardBox.x + 24, cardBox.y + 12);
+  await boardA.mouse.down();
+  await boardA.mouse.move(cardBox.x + 144, cardBox.y + 82, { steps: 6 });
+  await boardA.mouse.up();
+
+  await until(async () => {
+    const pos = await boardB.locator(`article[data-id="${movedId}"]`).evaluate(el => ({
+      x: Number(el.dataset.x),
+      y: Number(el.dataset.y),
+    }));
+    return Math.abs(pos.x - beforePos.x) > 40 && Math.abs(pos.y - beforePos.y) > 20;
+  }, "Client B receives moved card position");
+
+  const canonicalAfterMove = await boardA.evaluate(async t => {
+    const res = await fetch("/api/state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: t }),
+    });
+    return res.json();
+  }, target);
+  const movedCard = canonicalAfterMove.cards.find(c => c.id === movedId);
+  assert.equal(movedCard.version, 1);
+
+  // Stale placement move returns conflict: true without overwriting.
+  const staleMoveRes = await boardA.evaluate(async ({ t, id }) => {
+    const res = await fetch("/api/state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: t, change: { id, version: null, x: 999, y: 999 } }),
+    });
+    return res.json();
+  }, { t: target, id: movedId });
+  assert.equal(staleMoveRes.conflict, true);
+  assert.equal(staleMoveRes.cards.find(c => c.id === movedId).x, movedCard.x);
+
+  // Stale revisionId proposal returns 409 STALE_REVISION.
+  const stalePropRes = await boardA.evaluate(async ({ t, designId }) => {
+    const res = await fetch("/api/propose", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: t, designId, revisionId: "rev_stale_mismatch", text: "Stale attempt" }),
+    });
+    return { status: res.status, body: await res.json() };
+  }, { t: target, designId: eventsCards[0].designId });
+  assert.equal(stalePropRes.status, 409);
+  assert.equal(stalePropRes.body.error, "STALE_REVISION");
+  assert.equal(stalePropRes.body.currentRevisionId, eventsCards[0].revisionId);
+
+  // 6. Mobile 390x844 tabs (Overview | Focus | Chat) + reconnect.
+  await boardB.setViewportSize({ width: 390, height: 844 });
+  await boardB.locator('.mobile-tabs [data-tab="overview"]').waitFor({ state: "visible" });
+  await boardB.locator('.mobile-tabs [data-tab="focus"]').click();
+  await until(() => boardB.locator("#root.focused").count().then(n => n === 1), "mobile focus tab");
+  await boardB.locator('.mobile-tabs [data-tab="chat"]').click();
+  await boardB.locator(".chat-drawer .propose-form").waitFor({ state: "visible" });
+  await capture(boardB, "worker-board-mobile-chat.png");
+  await boardB.locator('.mobile-tabs [data-tab="overview"]').click();
+  await capture(boardB, "worker-board-mobile-overview.png");
+
+  // 7. Restart BOTH workerd AND EmDash on persisted dirs -> all 3 designs + moved (x, y, version: 1) survive.
+  await worker.stop();
+  await site.stop();
+  site = await startSite({ data: siteData, port: sitePort, canvas: true });
+  worker = await startWorker({ port: workerPort, rootDir: workerRoot, allowedOrigins });
+
+  await boardA.reload();
+  await until(async () => (await boardA.locator("article[data-id]").count()) === 3, "3 cards after dual restart");
+  const afterRestart = await boardA.evaluate(async t => {
+    const res = await fetch("/api/state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: t }),
+    });
+    return res.json();
+  }, target);
+  const persistedMoved = afterRestart.cards.find(c => c.id === movedId);
+  assert.equal(persistedMoved.version, 1);
+  assert.equal(persistedMoved.x, movedCard.x);
+  assert.equal(persistedMoved.y, movedCard.y);
+
+  // 8. Proposal from Worker board drawer leaves contentRows & live pages untouched; Approve + Review + Apply drafts only.
+  const rowsBeforePropose = contentRows(siteData);
+  const liveHomeBefore = await (await fetch(`${site.url}/`)).text();
+  const liveEventsBefore = await (await fetch(`${site.url}/events`)).text();
+
+  await boardA.locator('[data-action="chat"]').click();
+  await boardA.locator(".chat-drawer .propose-form").waitFor({ state: "visible" });
+  await boardA.locator('.chat-drawer select[name="designId"]').selectOption(eventsCards[0].designId);
+  await boardA.locator('.chat-drawer input[name="text"]').fill("Winter Film Festival");
+  await boardA.locator('.chat-drawer button[type="submit"].drawer-primary').click();
+  await boardA.locator(".chat-drawer .drawer-status").getByText(/Proposal sent/).waitFor();
+  await boardA.locator(".chat-drawer .proposal-list").getByText("Winter Film Festival").waitFor();
+  await capture(boardA, "worker-board-proposals-drawer.png");
+
+  assert.deepEqual(contentRows(siteData), rowsBeforePropose);
+  assert.equal(await (await fetch(`${site.url}/`)).text(), liveHomeBefore);
+  assert.equal(await (await fetch(`${site.url}/events`)).text(), liveEventsBefore);
+
+  await openCanvasPanel(eventsId);
+  await settings.getByText("Winter Film Festival").waitFor();
+  await panelBtn("Approve").first().click();
+  await panelBtn("Review in editor").first().waitFor();
+  await panelBtn("Review in editor").first().click();
+  await adminPage.getByRole("button", { name: "Apply changes" }).click();
+  await until(() => draftOfPage(siteData, eventsId)?.layout?.[0]?.headline === "Winter Film Festival", "events draft updated");
+  // Published /events page must still serve original published headline until EmDash Publish.
+  assert.match(await (await fetch(`${site.url}/events`)).text(), /Autumn Screening/);
+  assert.equal((await (await fetch(`${site.url}/events`)).text()).includes("Winter Film Festival"), false);
+
+  // 9. Unsharing 1 design drops 3 -> 2; disabling MCP wipes cards & iframes with 403 terminal status.
+  await panelBtn("Stop sharing").first().click();
+  await until(async () => (await boardA.locator("article[data-id]").count()) === 2, "unsharing 1 design drops 3 -> 2");
+
+  await adminPage.goto(`${site.url}/_emdash/admin/plugins-manager`);
+  await adminPage.getByRole("button", { name: "Expand details" }).click();
+  await adminPage.getByRole("switch", { name: "Disable plugin MCP tools" }).click();
+  await adminPage.getByRole("switch", { name: "Enable plugin MCP tools" }).waitFor();
+
+  await until(async () => {
+    const text = await boardA.locator("footer [role=status]").textContent();
+    return text?.includes("Access removed · check project permissions");
+  }, "board A wipes on MCP revocation");
+  assert.equal(await boardA.locator("article[data-id]").count(), 0);
+  assert.equal(await boardA.locator("iframe").count(), 0);
+  assert.deepEqual(consoleErrors, [], `unexpected browser/CSP errors: ${consoleErrors.join("; ")}`);
+});

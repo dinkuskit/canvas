@@ -14,11 +14,30 @@ interface Proposal {
   source: "editor" | "board";
   status: "open" | "approved";
   approvedBy?: string;
+  designId?: string;
   createdAt: string;
 }
 
-/** A copy of one line that an editor chose to show a connected board. */
+/** One authorized page headline or variant shared on a connected board. */
+interface SharedDesign {
+  placementId: string;
+  designId: string;
+  pageId: string;
+  pageTitle: string;
+  route: string;
+  revisionId: string;
+  target: Target;
+  label: string;
+  before: string;
+  text: string;
+  limit: number;
+  by: string;
+  createdAt: string;
+}
+
+/** A copy of shared headlines or variants that editors chose to show a connected board. */
 interface Share {
+  v?: 2;
   entryId: string;
   target: Target;
   label: string;
@@ -27,10 +46,12 @@ interface Share {
   sharedBy: string;
   createdAt: string;
   expiresAt: string;
+  designs?: SharedDesign[];
 }
 
 const SHARE_TTL = 7 * 24 * 60 * 60 * 1000;
 const MAX_PROPOSALS = 20;
+const MAX_DESIGNS = 60;
 const BOARD_DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/dinkuskit/canvas/tree/main/worker";
 
 // Storage values are typed by the collection's declared shape.
@@ -38,20 +59,184 @@ const proposals = (ctx: PluginContext) => ctx.storage.proposals!;
 const shares = (ctx: PluginContext) => ctx.storage.shares!;
 const byName = (route: SandboxedRouteContext) => route.user?.name?.trim() || "An editor";
 
+function targetEquals(a: Target, b: Target): boolean {
+  return a.field === b.field && a.blockKey === b.blockKey &&
+    a.blockType === b.blockType && a.blockField === b.blockField;
+}
+
+function pageTitleOf(fields: Record<string, unknown>, entryId: string): string {
+  const title = typeof fields.title === "string" ? fields.title.trim() : "";
+  return title ? title.slice(0, 160) : entryId;
+}
+
+function routeOf(fields: Record<string, unknown> | undefined, entryId: string): string {
+  const rawSlug = typeof fields?.slug === "string" ? fields.slug.trim().replace(/^\/+/, "") : "";
+  const slug = rawSlug || entryId;
+  return slug === "home" ? "/" : `/${slug}`;
+}
+
+function revisionIdOf(baseRevision: unknown, createdAt: string, used: readonly string[]): string {
+  const raw = typeof baseRevision === "string" && baseRevision.trim() ? baseRevision.trim() : `rev_${createdAt}`;
+  return used.includes(raw) ? `rev_${raw}` : raw;
+}
+
+/** Normalizes both v2 multi-design shares and legacy v1 single-headline shares. */
+function designsOf(shareId: string, share: Share): SharedDesign[] {
+  if (Array.isArray(share.designs) && share.designs.length) return share.designs;
+  const pageId = share.entryId;
+  const designId = `dsn_${shareId}`;
+  const placementId = `plc_${shareId}`;
+  const revisionId = revisionIdOf(`rev_${share.createdAt}`, share.createdAt, [pageId, designId, placementId]);
+  return [{
+    placementId,
+    designId,
+    pageId,
+    pageTitle: pageId,
+    route: routeOf(undefined, pageId),
+    revisionId,
+    target: share.target,
+    label: share.label,
+    before: share.text,
+    text: share.text,
+    limit: share.limit,
+    by: share.sharedBy,
+    createdAt: share.createdAt,
+  }];
+}
+
+function shareRecord(designs: SharedDesign[], sharedBy: string, createdAt: string, expiresAt: string): Share {
+  const first = designs[0]!;
+  return {
+    v: 2,
+    entryId: first.pageId,
+    target: first.target,
+    label: first.label,
+    text: first.text,
+    limit: first.limit,
+    sharedBy,
+    createdAt,
+    expiresAt,
+    designs,
+  };
+}
+
 async function proposalsFor(ctx: PluginContext, entryId: string) {
   const { items } = await proposals(ctx).query({ where: { entryId }, limit: 100 });
   return (items as Array<{ id: string; data: Proposal }>)
     .sort((a, b) => a.data.createdAt.localeCompare(b.data.createdAt));
 }
 
-async function activeShares(ctx: PluginContext, entryId?: string) {
-  const { items } = await shares(ctx).query({ ...(entryId && { where: { entryId } }), limit: 100 });
+async function activeShares(ctx: PluginContext) {
+  const { items } = await shares(ctx).query({ limit: 100 });
   const live: Array<{ id: string; data: Share }> = [];
   for (const item of items as typeof live) {
     if (Date.parse(item.data.expiresAt) > Date.now()) live.push(item);
     else await shares(ctx).delete(item.id);
   }
-  return live;
+  return live.sort((a, b) => a.data.createdAt.localeCompare(b.data.createdAt));
+}
+
+async function upsertSharedDesign(
+  ctx: PluginContext,
+  input: Omit<SharedDesign, "placementId" | "designId" | "revisionId" | "createdAt"> & { baseRevision?: string },
+): Promise<{ shareId: string; design: SharedDesign } | { error: "TOO_MANY_DESIGNS" }> {
+  const now = Date.now();
+  const createdAt = new Date(now).toISOString();
+  const expiresAt = new Date(now + SHARE_TTL).toISOString();
+  const live = await activeShares(ctx);
+
+  if (live.length) {
+    const primary = live[0]!;
+    const current = designsOf(primary.id, primary.data).slice();
+    const matchIndex = current.findIndex(d =>
+      d.pageId === input.pageId && targetEquals(d.target, input.target) && d.text === input.text);
+    if (matchIndex !== -1) {
+      const existing = current[matchIndex]!;
+      const updated: SharedDesign = {
+        ...existing,
+        pageTitle: input.pageTitle,
+        route: input.route,
+        revisionId: revisionIdOf(input.baseRevision, createdAt, [existing.placementId, existing.designId, input.pageId]),
+        label: input.label,
+        before: input.before,
+        text: input.text,
+        limit: input.limit,
+        by: input.by,
+        createdAt,
+      };
+      current[matchIndex] = updated;
+      await shares(ctx).put(primary.id, shareRecord(current, primary.data.sharedBy, primary.data.createdAt, expiresAt));
+      return { shareId: primary.id, design: updated };
+    }
+    if (current.length >= MAX_DESIGNS) return { error: "TOO_MANY_DESIGNS" };
+    const placementId = `plc_${crypto.randomUUID()}`;
+    const designId = `dsn_${crypto.randomUUID()}`;
+    const added: SharedDesign = {
+      placementId,
+      designId,
+      pageId: input.pageId,
+      pageTitle: input.pageTitle,
+      route: input.route,
+      revisionId: revisionIdOf(input.baseRevision, createdAt, [placementId, designId, input.pageId]),
+      target: input.target,
+      label: input.label,
+      before: input.before,
+      text: input.text,
+      limit: input.limit,
+      by: input.by,
+      createdAt,
+    };
+    current.push(added);
+    await shares(ctx).put(primary.id, shareRecord(current, primary.data.sharedBy, primary.data.createdAt, expiresAt));
+    return { shareId: primary.id, design: added };
+  }
+
+  const shareId = crypto.randomUUID();
+  const placementId = `plc_${crypto.randomUUID()}`;
+  const designId = `dsn_${crypto.randomUUID()}`;
+  const first: SharedDesign = {
+    placementId,
+    designId,
+    pageId: input.pageId,
+    pageTitle: input.pageTitle,
+    route: input.route,
+    revisionId: revisionIdOf(input.baseRevision, createdAt, [placementId, designId, input.pageId]),
+    target: input.target,
+    label: input.label,
+    before: input.before,
+    text: input.text,
+    limit: input.limit,
+    by: input.by,
+    createdAt,
+  };
+  await shares(ctx).put(shareId, shareRecord([first], input.by, createdAt, expiresAt));
+  return { shareId, design: first };
+}
+
+function parseUnshareValue(value: string): { shareId: string; designId?: string } {
+  const sep = value.indexOf(":");
+  if (sep === -1) return { shareId: value };
+  return { shareId: value.slice(0, sep), designId: value.slice(sep + 1) || undefined };
+}
+
+async function removeSharedDesign(ctx: PluginContext, value: string, restrictPageId?: string): Promise<boolean> {
+  const { shareId, designId } = parseUnshareValue(value);
+  const share = await shares(ctx).get(shareId) as Share | null;
+  if (!share) return false;
+  const current = designsOf(shareId, share);
+  if (!designId) {
+    if (!restrictPageId) return shares(ctx).delete(shareId);
+    const remaining = current.filter(d => d.pageId !== restrictPageId);
+    if (remaining.length === current.length) return false;
+    if (!remaining.length) return shares(ctx).delete(shareId);
+    await shares(ctx).put(shareId, shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt));
+    return true;
+  }
+  const remaining = current.filter(d => !(d.designId === designId && (!restrictPageId || d.pageId === restrictPageId)));
+  if (remaining.length === current.length) return false;
+  if (!remaining.length) return shares(ctx).delete(shareId);
+  await shares(ctx).put(shareId, shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt));
+  return true;
 }
 
 async function propose(ctx: PluginContext, proposal: Omit<Proposal, "status" | "createdAt">) {
@@ -75,9 +260,17 @@ async function boardUrl(ctx: PluginContext): Promise<URL | null> {
 }
 
 /** Identifiers only. The board signs the person in through EmDash's own OAuth consent page. */
-function boardLink(ctx: PluginContext, board: URL, shareId: string): string {
+function siteOriginOf(ctx: PluginContext, route?: SandboxedRouteContext): string {
+  if (typeof ctx.site?.url === "string" && ctx.site.url.trim()) return ctx.site.url.trim();
+  if (typeof route?.request?.url === "string" && route.request.url) {
+    try { return new URL(route.request.url).origin; } catch {}
+  }
+  return "";
+}
+
+function boardLink(ctx: PluginContext, board: URL, shareId: string, route?: SandboxedRouteContext): string {
   const url = new URL(board);
-  url.searchParams.set("site", ctx.site.url);
+  url.searchParams.set("site", siteOriginOf(ctx, route));
   url.searchParams.set("plugin", ctx.plugin.id);
   url.searchParams.set("share", shareId);
   return url.href;
@@ -85,7 +278,7 @@ function boardLink(ctx: PluginContext, board: URL, shareId: string): string {
 
 const context = (text: string): Block => ({ type: "context", text });
 
-function proposalBlocks(id: string, proposal: Proposal): Block[] {
+function proposalBlocks(id: string, proposal: Proposal, canShare: boolean): Block[] {
   const approved = proposal.status === "approved";
   return [
     { type: "section", text: proposal.text },
@@ -97,6 +290,7 @@ function proposalBlocks(id: string, proposal: Proposal): Block[] {
         approved
           ? { type: "button", action_id: "place", label: "Review in editor", value: id, style: "primary" }
           : { type: "button", action_id: "approve", label: "Approve", value: id, style: "primary" },
+        ...(canShare ? [{ type: "button" as const, action_id: "share_proposal", label: "Send to board", value: id }] : []),
         { type: "button", action_id: "remove", label: approved ? "Remove" : "Decline", value: id },
       ],
     },
@@ -105,34 +299,37 @@ function proposalBlocks(id: string, proposal: Proposal): Block[] {
 
 type Toast = NonNullable<BlockResponse["toast"]>;
 
-async function panel(ctx: PluginContext, entryId: string, message?: string, type: Toast["type"] = "success"): Promise<BlockResponse> {
+async function panel(ctx: PluginContext, entryId: string, route?: SandboxedRouteContext, message?: string, type: Toast["type"] = "success"): Promise<BlockResponse> {
+  const board = await boardUrl(ctx);
   const blocks: Block[] = [];
-  for (const { id, data } of await proposalsFor(ctx, entryId)) blocks.push(...proposalBlocks(id, data), { type: "divider" });
+  for (const { id, data } of await proposalsFor(ctx, entryId)) blocks.push(...proposalBlocks(id, data, Boolean(board)), { type: "divider" });
   if (!blocks.length) blocks.push(context("Suggest new wording for this page. Nothing changes until you review it in the editor."));
   blocks.push({
     type: "actions",
     elements: [{ type: "button", action_id: "compose", label: "Suggest wording" }],
   });
-  const board = await boardUrl(ctx);
-  // A share outlives a cleared board address, so it must stay visible to be stopped.
-  for (const { id, data } of await activeShares(ctx, entryId)) {
-    blocks.push({ type: "divider" }, context(`Shared with your board until ${data.expiresAt.slice(0, 10)}: ${data.text}`), {
-      type: "actions",
-      elements: [
-        ...(board ? [{
-          type: "link" as const, label: "Open board", appearance: "primary" as const,
-          target: { kind: "external" as const, url: boardLink(ctx, board, id) },
-        }] : []),
-        { type: "button", action_id: "unshare", label: "Stop sharing", value: id },
-      ],
-    });
+  // Shares outlive a cleared board address, so per-page shared designs must stay visible to be stopped.
+  for (const { id, data } of await activeShares(ctx)) {
+    for (const design of designsOf(id, data)) {
+      if (design.pageId !== entryId) continue;
+      blocks.push({ type: "divider" }, context(`Shared with your board until ${data.expiresAt.slice(0, 10)}: ${design.text}`), {
+        type: "actions",
+        elements: [
+          ...(board ? [{
+            type: "link" as const, label: "Open board", appearance: "primary" as const,
+            target: { kind: "external" as const, url: boardLink(ctx, board, id, route) },
+          }] : []),
+          { type: "button", action_id: "unshare", label: "Stop sharing", value: `${id}:${design.designId}` },
+        ],
+      });
+    }
   }
   return { blocks, ...(message && { toast: { message, type } }) };
 }
 
-async function composer(ctx: PluginContext, draft: EditorDraftSnapshot): Promise<BlockResponse> {
+async function composer(ctx: PluginContext, draft: EditorDraftSnapshot, route?: SandboxedRouteContext): Promise<BlockResponse> {
   const lines = pageText(draft.fields);
-  if (!lines.length) return panel(ctx, draft.entryId, "This page has no headline Canvas can suggest changes for.", "info");
+  if (!lines.length) return panel(ctx, draft.entryId, route, "This page has no headline Canvas can suggest changes for.", "info");
   const options = lines.map(line => ({ value: line.id, label: `${line.label}: ${line.text}`.slice(0, 120) }));
   const target = { type: "select" as const, action_id: "target", label: "Text", options, initial_value: options[0]!.value };
   const blocks: Block[] = [{
@@ -141,8 +338,12 @@ async function composer(ctx: PluginContext, draft: EditorDraftSnapshot): Promise
     submit: { action_id: "propose", label: "Add proposal" },
   }];
   if (await boardUrl(ctx)) {
-    blocks.push({ type: "divider" }, context("Or show the current text to people on your connected board. They see this line only and can send proposals back."), {
-      type: "form", block_id: "share", fields: [target],
+    blocks.push({ type: "divider" }, context("Or show this line or an alternative variant on your connected board. Collaborators see only shared designs and can send proposals back."), {
+      type: "form", block_id: "share",
+      fields: [
+        target,
+        { type: "text_input", action_id: "variant", label: "Alternative wording (optional)" },
+      ],
       submit: { action_id: "share", label: "Share with board" },
     });
   }
@@ -162,7 +363,7 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
   const parsed = interactionInput.safeParse(route.input);
   if (!entry || !parsed.success) return { blocks: [context("Open Canvas from a saved page.")] };
   const input = parsed.data;
-  const again = (message?: string, type?: Toast["type"]) => panel(ctx, entry.id, message, type);
+  const again = (message?: string, type?: Toast["type"]) => panel(ctx, entry.id, route, message, type);
   if (input.type === "page_load" || input.type === "panel_load" || input.action_id === "back") return again();
 
   // Present only on a button press, after EmDash matched it to the saved revision.
@@ -176,34 +377,68 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
     if (input.action_id === "propose") {
       const text = cleanText(input.values.text, line.limit);
       if (!text || text === line.text) {
-        return { ...await composer(ctx, draft), toast: { message: `Enter new wording of up to ${line.limit} characters.`, type: "error" } };
+        return { ...await composer(ctx, draft, route), toast: { message: `Enter new wording of up to ${line.limit} characters.`, type: "error" } };
       }
       const id = await propose(ctx, { ...shared, before: line.text, text, by: byName(route), source: "editor" });
       return id ? again("Proposal added. The page has not changed.") : again("Decline a proposal before adding another.", "error");
     }
     if (input.action_id === "share" && await boardUrl(ctx)) {
-      // One line per page at a time, so the panel always shows everything exposed.
-      for (const { id } of await activeShares(ctx, entry.id)) await shares(ctx).delete(id);
-      const now = Date.now();
-      await shares(ctx).put(crypto.randomUUID(), {
-        ...shared, text: line.text, limit: line.limit, sharedBy: byName(route),
-        createdAt: new Date(now).toISOString(), expiresAt: new Date(now + SHARE_TTL).toISOString(),
+      const rawVariant = typeof input.values.variant === "string" ? input.values.variant.trim() : "";
+      let text = line.text;
+      if (rawVariant) {
+        const cleaned = cleanText(rawVariant, line.limit);
+        if (!cleaned) {
+          return { ...await composer(ctx, draft, route), toast: { message: `Enter alternative wording of up to ${line.limit} characters.`, type: "error" } };
+        }
+        text = cleaned;
+      }
+      const result = await upsertSharedDesign(ctx, {
+        pageId: entry.id,
+        pageTitle: pageTitleOf(draft.fields, entry.id),
+        route: routeOf(draft.fields, entry.id),
+        baseRevision: draft.baseRevision,
+        target: line.target,
+        label: line.label,
+        before: line.text,
+        text,
+        limit: line.limit,
+        by: byName(route),
       });
+      if ("error" in result) return again(`Board limit (${MAX_DESIGNS} shared designs) reached. Stop sharing a design first.`, "error");
       return again("Shared. Open the board to continue.");
     }
     return again();
   }
 
-  if (input.action_id === "compose") return composer(ctx, draft);
+  if (input.action_id === "compose") return composer(ctx, draft, route);
   if (typeof input.value !== "string") return again();
   if (input.action_id === "unshare") {
-    const share = await shares(ctx).get(input.value) as Share | null;
-    if (share?.entryId === entry.id) await shares(ctx).delete(input.value);
+    await removeSharedDesign(ctx, input.value, entry.id);
     return again("Sharing stopped. The page has not changed.");
   }
 
   const proposal = await proposals(ctx).get(input.value) as Proposal | null;
   if (proposal?.entryId !== entry.id) return again("That proposal is gone.", "info");
+  if (input.action_id === "share_proposal" && await boardUrl(ctx)) {
+    const line = findText(draft.fields, proposal.target);
+    const limit = line?.limit ?? 160;
+    const text = cleanText(proposal.text, limit);
+    if (!text) return again("Proposal text cannot be shared.", "error");
+    const result = await upsertSharedDesign(ctx, {
+      pageId: entry.id,
+      pageTitle: pageTitleOf(draft.fields, entry.id),
+      route: routeOf(draft.fields, entry.id),
+      baseRevision: draft.baseRevision,
+      target: proposal.target,
+      label: proposal.label,
+      before: line?.text ?? proposal.before,
+      text,
+      limit,
+      by: byName(route),
+    });
+    if ("error" in result) return again(`Board limit (${MAX_DESIGNS} shared designs) reached. Stop sharing a design first.`, "error");
+    return again("Sent to board. Open the board to continue.");
+  }
   if (input.action_id === "remove") {
     await proposals(ctx).delete(input.value);
     return again("Proposal removed. The page has not changed.");
@@ -238,7 +473,7 @@ async function overview(route: SandboxedRouteContext, ctx: PluginContext): Promi
   const input = parsed.success ? parsed.data : undefined;
   let stopped = false;
   if (input?.type === "block_action" && input.action_id === "unshare" && typeof input.value === "string") {
-    stopped = await shares(ctx).delete(input.value);
+    stopped = await removeSharedDesign(ctx, input.value);
   }
   const blocks: Block[] = [{ type: "header", text: "Canvas" }];
   const { items } = await proposals(ctx).query({ orderBy: { createdAt: "desc" }, limit: 50 });
@@ -250,19 +485,34 @@ async function overview(route: SandboxedRouteContext, ctx: PluginContext): Promi
   }
   if (!items.length) blocks.push(context("No proposals. Open a page and choose Canvas in the editor sidebar."));
   const live = await activeShares(ctx);
+  const board = await boardUrl(ctx);
   blocks.push({ type: "header", text: "Shared with your board" });
+  let sharedCount = 0;
   for (const { id, data } of live) {
-    blocks.push({
-      type: "section", text: `${data.text} (shared by ${data.sharedBy} until ${data.expiresAt.slice(0, 10)})`,
-      accessory: { type: "button", action_id: "unshare", label: "Stop sharing", value: id },
-    });
+    for (const design of designsOf(id, data)) {
+      sharedCount++;
+      blocks.push({
+        type: "section",
+        text: `${design.pageTitle} (${design.route}) · ${design.text} (shared by ${design.by} until ${data.expiresAt.slice(0, 10)})`,
+        accessory: { type: "button", action_id: "unshare", label: "Stop sharing", value: `${id}:${design.designId}` },
+      });
+    }
+    if (board) {
+      blocks.push({
+        type: "actions",
+        elements: [{
+          type: "link", label: "Open board", appearance: "primary",
+          target: { kind: "external", url: boardLink(ctx, board, id, route) },
+        }],
+      });
+    }
   }
-  if (!live.length) {
-    if (await boardUrl(ctx)) {
+  if (!sharedCount) {
+    if (board) {
       blocks.push(context("Nothing is shared."));
     } else {
       blocks.push(
-        context("Canvas works in EmDash without a board. To review shared headlines on a board, deploy the optional Board Worker in 1 click, paste its /open URL in Canvas settings, and turn on Canvas MCP tools."),
+        context("Canvas works in EmDash without a board. To review shared designs across pages on a board, deploy the optional Board Worker in 1 click, paste its /open URL in Canvas settings, and turn on Canvas MCP tools."),
         {
           type: "actions",
           elements: [{
@@ -280,7 +530,12 @@ async function overview(route: SandboxedRouteContext, ctx: PluginContext): Promi
 
 const shareId = z.string().uuid();
 const openInput = z.strictObject({ share: shareId });
-const proposeInput = z.strictObject({ share: shareId, text: z.string().min(1).max(320) });
+const proposeInput = z.strictObject({
+  share: shareId,
+  text: z.string().min(1).max(320),
+  designId: z.string().min(1).max(128).optional(),
+  revisionId: z.string().min(1).max(256).optional(),
+});
 const unavailable = { error: "SHARE_UNAVAILABLE" };
 
 async function findShare(ctx: PluginContext, id: string): Promise<Share | null> {
@@ -293,11 +548,55 @@ async function boardOpen(route: SandboxedRouteContext, ctx: PluginContext) {
   if (!input.success) return { error: "INVALID_INPUT" };
   const share = await findShare(ctx, input.data.share);
   if (!share) return unavailable;
-  const replies = (await proposalsFor(ctx, share.entryId))
-    .filter(({ data }) => data.source === "board" && data.target.blockKey === share.target.blockKey && data.before === share.text);
+  const designs = designsOf(input.data.share, share);
+  const first = designs[0]!;
+  const designIds = new Set(designs.map(d => d.designId));
+  const pageIds = [...new Set(designs.map(d => d.pageId))];
+  const allProposals: Array<{ id: string; data: Proposal }> = [];
+  for (const pageId of pageIds) {
+    allProposals.push(...await proposalsFor(ctx, pageId));
+  }
+  const replies = allProposals
+    .filter(({ data }) => {
+      if (data.source !== "board") return false;
+      if (data.designId) return designIds.has(data.designId);
+      return designs.some(d =>
+        d.pageId === data.entryId && targetEquals(d.target, data.target) &&
+        (data.before === d.before || data.before === d.text));
+    })
+    .sort((a, b) => a.data.createdAt.localeCompare(b.data.createdAt));
+
   return {
-    label: share.label, text: share.text, limit: share.limit, expiresAt: share.expiresAt,
-    proposals: replies.map(({ id, data }) => ({ id, text: data.text, by: data.by, status: data.status })),
+    boardId: input.data.share,
+    title: "Canvas Board",
+    label: first.label,
+    text: first.text,
+    limit: first.limit,
+    expiresAt: share.expiresAt,
+    designs: designs.map(d => ({
+      placementId: d.placementId,
+      designId: d.designId,
+      pageId: d.pageId,
+      pageTitle: d.pageTitle,
+      route: d.route,
+      revisionId: d.revisionId,
+      label: d.label,
+      before: d.before,
+      text: d.text,
+      limit: d.limit,
+      by: d.by,
+      createdAt: d.createdAt,
+    })),
+    proposals: replies.map(({ id, data }) => ({
+      id,
+      ...(data.designId && { designId: data.designId }),
+      pageId: data.entryId,
+      label: data.label,
+      text: data.text,
+      by: data.by,
+      status: data.status,
+      createdAt: data.createdAt,
+    })),
   };
 }
 
@@ -306,13 +605,27 @@ async function boardPropose(route: SandboxedRouteContext, ctx: PluginContext) {
   if (!input.success) return { error: "INVALID_INPUT" };
   const share = await findShare(ctx, input.data.share);
   if (!share) return unavailable;
-  const text = cleanText(input.data.text, share.limit);
-  if (!text || text === share.text) return { error: "INVALID_TEXT" };
+  const designs = designsOf(input.data.share, share);
+  const design = input.data.designId
+    ? designs.find(d => d.designId === input.data.designId)
+    : designs[0];
+  if (!design) return { error: "DESIGN_UNAVAILABLE" };
+  if (input.data.revisionId !== undefined && input.data.revisionId !== design.revisionId) {
+    return { error: "STALE_REVISION", currentRevisionId: design.revisionId };
+  }
+  const text = cleanText(input.data.text, design.limit);
+  if (!text || text === design.before || text === design.text) return { error: "INVALID_TEXT" };
   const id = await propose(ctx, {
-    entryId: share.entryId, target: share.target, label: share.label, before: share.text,
-    text, by: byName(route), source: "board",
+    entryId: design.pageId,
+    target: design.target,
+    label: design.label,
+    before: design.before,
+    text,
+    by: byName(route),
+    source: "board",
+    designId: design.designId,
   });
-  return id ? { id, status: "open" } : { error: "TOO_MANY_PROPOSALS" };
+  return id ? { id, status: "open", designId: design.designId, pageId: design.pageId } : { error: "TOO_MANY_PROPOSALS" };
 }
 
 const editorOnly = { public: false, permission: "content:edit_any" } as const;
@@ -329,12 +642,12 @@ const plugin: SandboxedPlugin = {
   mcp: {
     tools: {
       board_open: {
-        description: "Read one headline an editor shared with the board, and the proposals sent for it.",
+        description: "Read designs an editor shared with the board, and the proposals sent for them.",
         route: "board/open",
         input: openInput,
       },
       board_propose: {
-        description: "Send alternative wording for a shared headline. An editor must approve and save it in EmDash.",
+        description: "Send alternative wording for a shared design. An editor must approve and save it in EmDash.",
         route: "board/propose",
         input: proposeInput,
       },
