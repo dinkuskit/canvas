@@ -609,7 +609,11 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
           return html(403, `<div class="card"><h1>Sign-in blocked</h1><p>This sign-in link must be completed in the browser that started it.</p></div>`);
         }
         const oauthRoom = getOAuthRoom(env, state);
-        const consumed = await roomCall(oauthRoom, "/pending/consume", { state, browserNonce });
+        let consumed = await roomCall(oauthRoom, "/pending/consume", { state, browserNonce });
+        if (!consumed.data?.flow && !consumed.data?.error) {
+          // Preserve in-flight pre-upgrade OAuth flows stored in legacy board-v1.
+          consumed = await roomCall(getLegacyRoom(env), "/pending/consume", { state, browserNonce });
+        }
         const flow = consumed.data?.flow;
         if (!flow) {
           const msg = consumed.data?.error === "NONCE_MISMATCH"

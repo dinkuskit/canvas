@@ -998,4 +998,60 @@ test("pre-upgrade board-v1 shared-headline coordinates migrate once and stay syn
   assert.equal(newUserAfter.cards[0].x, 315);
   assert.equal(newUserAfter.cards[0].y, 210);
   assert.equal(newUserAfter.people.length, 2);
+
+  // In-flight pre-upgrade oauth_pending flow in board-v1 completes /callback after upgrade,
+  // rejects wrong browser nonce without consuming, and cannot be replayed.
+  const legacyState = "legacy_inflight_state";
+  const legacyNonce = "legacy_browser_nonce_1234";
+  const legacyVerifier = "legacy_pkce_verifier_value_1234567890";
+  const legacyChallenge = createHash("sha256").update(legacyVerifier).digest("base64url");
+  const legacyAuthUrl = `${siteOrigin}/_emdash/oauth/authorize?code_challenge=${legacyChallenge}&scope=mcp%3Atools%3Adinkus-canvas&state=${legacyState}`;
+  const { code: legacyCode } = fake.issueCode(legacyAuthUrl, share);
+  await legacyRoom.fetch(new Request("https://board.internal/pending/put", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      state: legacyState,
+      browserNonce: legacyNonce,
+      siteOrigin,
+      pluginId: "dinkus-canvas",
+      shareId: share,
+      verifier: legacyVerifier,
+      clientId: "client-123",
+      redirectUri: `${workerOrigin}/callback`,
+      tokenEndpoint: `${siteOrigin}/_emdash/api/oauth/token`,
+      revokeEndpoint: `${siteOrigin}/_emdash/api/oauth/token/revoke`,
+      resource: `${siteOrigin}/_emdash/api/mcp`,
+      scope: "mcp:tools:dinkus-canvas",
+    }),
+  }));
+
+  const wrongNonceCb = await worker.fetch(
+    new Request(`${workerOrigin}/callback?code=${legacyCode}&state=${legacyState}`, {
+      headers: { Cookie: "canvas_oauth_nonce=wrong_nonce" },
+    }),
+    shardedEnv,
+  );
+  assert.equal(wrongNonceCb.status, 403);
+  assert.match(await wrongNonceCb.text(), /does not belong to this browser/i);
+
+  const okLegacyCb = await worker.fetch(
+    new Request(`${workerOrigin}/callback?code=${legacyCode}&state=${legacyState}`, {
+      headers: { Cookie: `canvas_oauth_nonce=${legacyNonce}` },
+    }),
+    shardedEnv,
+  );
+  assert.equal(okLegacyCb.status, 302);
+  const migratedOAuthCookie = cookiePair(okLegacyCb, "canvas_board_session").pair;
+  assert.match(migratedOAuthCookie, /^canvas_board_session=[0-9a-f]{32}\./);
+
+  // Replay with the same state fails closed after single-use consumption
+  const replayCb = await worker.fetch(
+    new Request(`${workerOrigin}/callback?code=${legacyCode}&state=${legacyState}`, {
+      headers: { Cookie: `canvas_oauth_nonce=${legacyNonce}` },
+    }),
+    shardedEnv,
+  );
+  assert.equal(replayCb.status, 403);
+  assert.match(await replayCb.text(), /Sign-in expired/i);
 });

@@ -729,12 +729,53 @@ const seedWorker :Workerd.Worker = (
     sessionId: legacyCookieValue, label: "Legacy",
     move: { id: "shared-headline", version: 1, x: 245, y: 190 },
   });
+  // Also seed an unexpired pre-upgrade oauth_pending flow in board-v1
+  const inflightState = "legacy_workerd_inflight_state";
+  const inflightNonce = "legacy_workerd_browser_nonce";
+  await seedPost("/pending/put", {
+    state: inflightState,
+    browserNonce: inflightNonce,
+    siteOrigin,
+    pluginId: "dinkus-canvas",
+    shareId,
+    verifier: "legacy_workerd_pkce_verifier",
+    clientId: "upgrade-client",
+    redirectUri: `http://127.0.0.1:${workerPort}/callback`,
+    tokenEndpoint: `${siteOrigin}/oauth/token`,
+    revokeEndpoint: `${siteOrigin}/oauth/revoke`,
+    resource: `${siteOrigin}/_emdash/api/mcp`,
+    scope: "mcp:tools:dinkus-canvas",
+  });
   seedChild.kill("SIGTERM");
   await seedClosed;
 
   // Step 2: Boot REAL upgraded Worker on the exact same persisted `do-disk` directory
   worker = await startWorker({ port: workerPort, rootDir: workerRoot, allowedOrigins: siteOrigin });
   const target = { site: siteOrigin, plugin: "dinkus-canvas", share: shareId };
+
+  // In-flight pre-upgrade OAuth flow from board-v1 rejects wrong nonce without consuming,
+  // completes on matching nonce, and rejects replay after single-use deletion.
+  const badInflightCb = await fetch(`${worker.origin}/callback?code=code_inflight&state=${inflightState}`, {
+    headers: { Cookie: "canvas_oauth_nonce=wrong_workerd_nonce" },
+    redirect: "manual",
+  });
+  assert.equal(badInflightCb.status, 403);
+  assert.match(await badInflightCb.text(), /does not belong to this browser/i);
+
+  const okInflightCb = await fetch(`${worker.origin}/callback?code=code_inflight&state=${inflightState}`, {
+    headers: { Cookie: `canvas_oauth_nonce=${inflightNonce}` },
+    redirect: "manual",
+  });
+  assert.equal(okInflightCb.status, 302);
+  const inflightSessionCookie = okInflightCb.headers.getSetCookie().find(c => c.startsWith("canvas_board_session=")).split(";")[0];
+  assert.match(inflightSessionCookie, /^canvas_board_session=[0-9a-f]{32}\./);
+
+  const replayInflightCb = await fetch(`${worker.origin}/callback?code=code_inflight&state=${inflightState}`, {
+    headers: { Cookie: `canvas_oauth_nonce=${inflightNonce}` },
+    redirect: "manual",
+  });
+  assert.equal(replayInflightCb.status, 403);
+  assert.match(await replayInflightCb.text(), /Sign-in expired/i);
 
   // Sign in a fresh participant via OAuth -> creates a prefixed board:<shard> session cookie
   const openRes = await fetch(
