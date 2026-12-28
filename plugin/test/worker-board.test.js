@@ -529,9 +529,22 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
   assert.match(await (await fetch(`${site.url}/events`)).text(), /Autumn Screening/);
   assert.equal((await (await fetch(`${site.url}/events`)).text()).includes("Winter Film Festival"), false);
 
-  // 9. Unsharing 1 design drops 3 -> 2; disabling MCP wipes cards & iframes with 403 terminal status.
+  // 9. Unsharing original Home design drops 3 -> 2 and rejects legacy designId-less proposals
+  // instead of redirecting them to Events; disabling MCP wipes cards & iframes with 403 terminal status.
+  await openCanvasPanel("home");
   await panelBtn("Stop sharing").first().click();
-  await until(async () => (await boardA.locator("article[data-id]").count()) === 2, "unsharing 1 design drops 3 -> 2");
+  await until(async () => (await boardA.locator("article[data-id]").count()) === 2, "unsharing Home design drops 3 -> 2");
+
+  const staleLegacyPropose = await boardA.evaluate(async t => {
+    const res = await fetch("/api/propose", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: t, text: "Stale Home Tab Wording" }),
+    });
+    return { status: res.status, body: await res.json() };
+  }, target);
+  assert.equal(staleLegacyPropose.status, 400);
+  assert.equal(staleLegacyPropose.body.error, "DESIGN_UNAVAILABLE");
 
   await adminPage.goto(`${site.url}/_emdash/admin/plugins-manager`);
   await adminPage.getByRole("button", { name: "Expand details" }).click();

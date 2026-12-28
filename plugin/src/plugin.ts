@@ -46,6 +46,7 @@ interface Share {
   sharedBy: string;
   createdAt: string;
   expiresAt: string;
+  primaryDesignId?: string;
   designs?: SharedDesign[];
 }
 
@@ -105,7 +106,13 @@ function designsOf(shareId: string, share: Share): SharedDesign[] {
   }];
 }
 
-function shareRecord(designs: SharedDesign[], sharedBy: string, createdAt: string, expiresAt: string): Share {
+function shareRecord(
+  designs: SharedDesign[],
+  sharedBy: string,
+  createdAt: string,
+  expiresAt: string,
+  primaryDesignId?: string,
+): Share {
   const first = designs[0]!;
   return {
     v: 2,
@@ -117,6 +124,7 @@ function shareRecord(designs: SharedDesign[], sharedBy: string, createdAt: strin
     sharedBy,
     createdAt,
     expiresAt,
+    primaryDesignId: primaryDesignId ?? first.designId,
     designs,
   };
 }
@@ -149,6 +157,7 @@ async function upsertSharedDesign(
   if (live.length) {
     const primary = live[0]!;
     const current = designsOf(primary.id, primary.data).slice();
+    const primaryDesignId = primary.data.primaryDesignId ?? current[0]!.designId;
     const matchIndex = current.findIndex(d =>
       d.pageId === input.pageId && targetEquals(d.target, input.target) && d.text === input.text);
     if (matchIndex !== -1) {
@@ -166,7 +175,7 @@ async function upsertSharedDesign(
         createdAt,
       };
       current[matchIndex] = updated;
-      await shares(ctx).put(primary.id, shareRecord(current, primary.data.sharedBy, primary.data.createdAt, primary.data.expiresAt));
+      await shares(ctx).put(primary.id, shareRecord(current, primary.data.sharedBy, primary.data.createdAt, primary.data.expiresAt, primaryDesignId));
       return { shareId: primary.id, design: updated };
     }
     if (current.length >= MAX_DESIGNS) return { error: "TOO_MANY_DESIGNS" };
@@ -188,7 +197,7 @@ async function upsertSharedDesign(
       createdAt,
     };
     current.push(added);
-    await shares(ctx).put(primary.id, shareRecord(current, primary.data.sharedBy, primary.data.createdAt, primary.data.expiresAt));
+    await shares(ctx).put(primary.id, shareRecord(current, primary.data.sharedBy, primary.data.createdAt, primary.data.expiresAt, primaryDesignId));
     return { shareId: primary.id, design: added };
   }
 
@@ -225,18 +234,19 @@ async function removeSharedDesign(ctx: PluginContext, value: string, restrictPag
   const share = await shares(ctx).get(shareId) as Share | null;
   if (!share) return false;
   const current = designsOf(shareId, share);
+  const primaryDesignId = share.primaryDesignId ?? current[0]!.designId;
   if (!designId) {
     if (!restrictPageId) return shares(ctx).delete(shareId);
     const remaining = current.filter(d => d.pageId !== restrictPageId);
     if (remaining.length === current.length) return false;
     if (!remaining.length) return shares(ctx).delete(shareId);
-    await shares(ctx).put(shareId, shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt));
+    await shares(ctx).put(shareId, shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt, primaryDesignId));
     return true;
   }
   const remaining = current.filter(d => !(d.designId === designId && (!restrictPageId || d.pageId === restrictPageId)));
   if (remaining.length === current.length) return false;
   if (!remaining.length) return shares(ctx).delete(shareId);
-  await shares(ctx).put(shareId, shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt));
+  await shares(ctx).put(shareId, shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt, primaryDesignId));
   return true;
 }
 
@@ -607,9 +617,10 @@ async function boardPropose(route: SandboxedRouteContext, ctx: PluginContext) {
   const share = await findShare(ctx, input.data.share);
   if (!share) return unavailable;
   const designs = designsOf(input.data.share, share);
+  const primaryDesignId = share.primaryDesignId ?? designs[0]?.designId;
   const design = input.data.designId
     ? designs.find(d => d.designId === input.data.designId)
-    : designs[0];
+    : designs.find(d => d.designId === primaryDesignId);
   if (!design) return { error: "DESIGN_UNAVAILABLE" };
   if (input.data.revisionId !== undefined && input.data.revisionId !== design.revisionId) {
     return { error: "STALE_REVISION", currentRevisionId: design.revisionId };
