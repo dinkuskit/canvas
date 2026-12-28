@@ -453,6 +453,7 @@ export function board({
               ...copyBase,
               id: newId,
               placementId: newId,
+              previewKey: source.previewKey ?? source.placementId,
               label: change.label ?? source.label,
             }, storeId, nextSlot);
           } else {

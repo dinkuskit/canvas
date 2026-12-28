@@ -757,5 +757,21 @@ test("review regressions: isolated coexisting legacy pairs, unsupported/unrender
   });
   const fallbackMultiRes = await fallbackMultiHost(req());
   assert.equal(fallbackMultiRes.status, 200);
-  assert.ok((await fallbackMultiRes.json()).cards[0].preview.includes("<h1>Placement Keyed Preview</h1>"));
+  const fallbackMultiInit = await fallbackMultiRes.json();
+  assert.ok(fallbackMultiInit.cards[0].preview.includes("<h1>Placement Keyed Preview</h1>"));
+  // Duplicating a placement-keyed card preserves the source preview identity
+  const fallbackDupRes = await fallbackMultiHost(req({
+    op: "duplicate",
+    boardVersion: fallbackMultiInit.boardVersion,
+    sourceId: "home-slot-a",
+    placementId: "home-slot-b",
+    label: "Home Copy",
+  }));
+  assert.equal(fallbackDupRes.status, 200);
+  const fallbackDupState = await fallbackDupRes.json();
+  assert.equal(fallbackDupState.conflict, false);
+  assert.equal(fallbackDupState.cards.length, 2);
+  const dupSlotB = fallbackDupState.cards.find(c => c.id === "home-slot-b");
+  assert.equal(dupSlotB.designId, "design-home-v9");
+  assert.ok(dupSlotB.preview.includes("<h1>Placement Keyed Preview</h1>"));
 });
