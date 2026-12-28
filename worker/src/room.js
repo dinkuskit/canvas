@@ -6,6 +6,17 @@ function validCoord(v) {
   return typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= MAX_COORD;
 }
 
+function constantTimeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+export function boardKeyFor(siteOrigin, pluginId, shareId) {
+  return JSON.stringify([siteOrigin, pluginId, shareId]);
+}
+
 /** SQLite-backed Durable Object storing OAuth sessions, card placements, and presence. */
 export class CanvasBoardRoom {
   constructor(ctx, env) {
@@ -14,6 +25,7 @@ export class CanvasBoardRoom {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS oauth_pending (
         state TEXT PRIMARY KEY,
+        browser_nonce TEXT NOT NULL,
         site_origin TEXT NOT NULL,
         plugin_id TEXT NOT NULL,
         share_id TEXT NOT NULL,
@@ -41,20 +53,20 @@ export class CanvasBoardRoom {
         expires_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS cards (
-        share_id TEXT NOT NULL,
+        board_key TEXT NOT NULL,
         card_id TEXT NOT NULL,
         x REAL NOT NULL,
         y REAL NOT NULL,
         version INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
-        PRIMARY KEY (share_id, card_id)
+        PRIMARY KEY (board_key, card_id)
       );
       CREATE TABLE IF NOT EXISTS presence (
-        share_id TEXT NOT NULL,
+        board_key TEXT NOT NULL,
         session_id TEXT NOT NULL,
         label TEXT NOT NULL,
         seen_at INTEGER NOT NULL,
-        PRIMARY KEY (share_id, session_id)
+        PRIMARY KEY (board_key, session_id)
       );
     `);
   }
@@ -68,11 +80,14 @@ export class CanvasBoardRoom {
 
     if (url.pathname === "/pending/put") {
       this.sql.exec("DELETE FROM oauth_pending WHERE expires_at <= ?", now);
+      if (typeof body.browserNonce !== "string" || !body.browserNonce) {
+        return Response.json({ error: "INVALID_NONCE" }, { status: 400 });
+      }
       this.sql.exec(
         `INSERT OR REPLACE INTO oauth_pending
-         (state, site_origin, plugin_id, share_id, verifier, client_id, redirect_uri, token_endpoint, revoke_endpoint, resource, scope, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        body.state, body.siteOrigin, body.pluginId, body.shareId, body.verifier,
+         (state, browser_nonce, site_origin, plugin_id, share_id, verifier, client_id, redirect_uri, token_endpoint, revoke_endpoint, resource, scope, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        body.state, body.browserNonce, body.siteOrigin, body.pluginId, body.shareId, body.verifier,
         body.clientId, body.redirectUri, body.tokenEndpoint, body.revokeEndpoint,
         body.resource, body.scope, now + PENDING_TTL_MS,
       );
@@ -81,9 +96,16 @@ export class CanvasBoardRoom {
 
     if (url.pathname === "/pending/consume") {
       this.sql.exec("DELETE FROM oauth_pending WHERE expires_at <= ?", now);
+      if (typeof body.browserNonce !== "string" || !body.browserNonce) {
+        return Response.json({ flow: null, error: "MISSING_NONCE" });
+      }
       const rows = this.sql.exec("SELECT * FROM oauth_pending WHERE state = ?", body.state).toArray();
       if (!rows.length) return Response.json({ flow: null });
       const row = rows[0];
+      // Do not consume or replace the initiating browser's pending flow on mismatch.
+      if (!constantTimeEqual(row.browser_nonce, body.browserNonce)) {
+        return Response.json({ flow: null, error: "NONCE_MISMATCH" });
+      }
       this.sql.exec("DELETE FROM oauth_pending WHERE state = ?", body.state);
       return Response.json({
         flow: {
@@ -143,10 +165,12 @@ export class CanvasBoardRoom {
     }
 
     if (url.pathname === "/board/state") {
-      const { shareId, sessionId, label, move } = body;
-      if (typeof shareId !== "string" || typeof sessionId !== "string") {
+      const { siteOrigin, pluginId, shareId, sessionId, label, move } = body;
+      if (typeof siteOrigin !== "string" || typeof pluginId !== "string" ||
+          typeof shareId !== "string" || typeof sessionId !== "string") {
         return Response.json({ error: "INVALID_BOARD_REQUEST" }, { status: 400 });
       }
+      const boardKey = boardKeyFor(siteOrigin, pluginId, shareId);
       let conflict = false;
       if (move) {
         if (typeof move.id !== "string" || !validCoord(move.x) || !validCoord(move.y) ||
@@ -154,41 +178,41 @@ export class CanvasBoardRoom {
           return Response.json({ error: "INVALID_POSITION" }, { status: 400 });
         }
         const existing = this.sql.exec(
-          "SELECT version FROM cards WHERE share_id = ? AND card_id = ?",
-          shareId, move.id,
+          "SELECT version FROM cards WHERE board_key = ? AND card_id = ?",
+          boardKey, move.id,
         ).toArray();
         if (!existing.length) {
           if (move.version !== null) {
             conflict = true;
           } else {
             this.sql.exec(
-              "INSERT INTO cards (share_id, card_id, x, y, version, updated_at) VALUES (?, ?, ?, ?, 1, ?)",
-              shareId, move.id, move.x, move.y, now,
+              "INSERT INTO cards (board_key, card_id, x, y, version, updated_at) VALUES (?, ?, ?, ?, 1, ?)",
+              boardKey, move.id, move.x, move.y, now,
             );
           }
         } else if (existing[0].version !== move.version) {
           conflict = true;
         } else {
           this.sql.exec(
-            "UPDATE cards SET x = ?, y = ?, version = version + 1, updated_at = ? WHERE share_id = ? AND card_id = ? AND version = ?",
-            move.x, move.y, now, shareId, move.id, move.version,
+            "UPDATE cards SET x = ?, y = ?, version = version + 1, updated_at = ? WHERE board_key = ? AND card_id = ? AND version = ?",
+            move.x, move.y, now, boardKey, move.id, move.version,
           );
         }
       }
       const peerLabel = typeof label === "string" && label.trim() ? label.trim().slice(0, 48) : "Collaborator";
       this.sql.exec(
-        "INSERT OR REPLACE INTO presence (share_id, session_id, label, seen_at) VALUES (?, ?, ?, ?)",
-        shareId, sessionId, peerLabel, now,
+        "INSERT OR REPLACE INTO presence (board_key, session_id, label, seen_at) VALUES (?, ?, ?, ?)",
+        boardKey, sessionId, peerLabel, now,
       );
       this.sql.exec("DELETE FROM presence WHERE seen_at <= ?", now - PRESENCE_TTL_MS);
 
       const cards = this.sql.exec(
-        "SELECT card_id, x, y, version FROM cards WHERE share_id = ? ORDER BY card_id",
-        shareId,
+        "SELECT card_id, x, y, version FROM cards WHERE board_key = ? ORDER BY card_id",
+        boardKey,
       ).toArray().map(r => ({ id: r.card_id, x: r.x, y: r.y, version: r.version }));
       const people = this.sql.exec(
-        "SELECT label FROM presence WHERE share_id = ? ORDER BY seen_at DESC",
-        shareId,
+        "SELECT label FROM presence WHERE board_key = ? ORDER BY seen_at DESC",
+        boardKey,
       ).toArray().map(r => r.label);
       return Response.json({ cards, conflict, people });
     }

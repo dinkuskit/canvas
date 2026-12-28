@@ -10,9 +10,10 @@ import {
   validateSiteOrigin,
 } from "./auth.js";
 
-export { CanvasBoardRoom } from "./room.js";
+export { CanvasBoardRoom, boardKeyFor } from "./room.js";
 
 const COOKIE_NAME = "canvas_board_session";
+const OAUTH_NONCE_COOKIE = "canvas_oauth_nonce";
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -88,11 +89,47 @@ function requireSameOriginJson(request, url) {
   return ct.startsWith("application/json");
 }
 
-function renderBoardPage(shared, boardState, message) {
+function matchesSessionTarget(session, target) {
+  return Boolean(
+    target &&
+    target.site === session.siteOrigin &&
+    target.plugin === session.pluginId &&
+    target.share === session.shareId,
+  );
+}
+
+function targetInputs(session) {
+  return `<input type="hidden" name="site" value="${escapeHtml(session.siteOrigin)}">` +
+    `<input type="hidden" name="plugin" value="${escapeHtml(session.pluginId)}">` +
+    `<input type="hidden" name="share" value="${escapeHtml(session.shareId)}">`;
+}
+
+async function verifySessionAccess(session, sessionId, room, fetchImpl) {
+  const shared = await callMcpTool({
+    siteOrigin: session.siteOrigin,
+    accessToken: session.accessToken,
+    pluginId: session.pluginId,
+    toolName: "board_open",
+    args: { share: session.shareId },
+    fetchImpl,
+  });
+  if (!shared.ok || shared.data?.error) {
+    await roomCall(room, "/session/delete", { sessionId });
+    return shared;
+  }
+  return shared;
+}
+
+function renderBoardPage(session, shared, boardState, message) {
   const proposalsHtml = Array.isArray(shared.proposals) && shared.proposals.length
     ? `<ul>${shared.proposals.map(p => `<li><strong>${escapeHtml(p.text)}</strong> <span class="meta">(${escapeHtml(p.by)} · ${escapeHtml(p.status)})</span></li>`).join("")}</ul>`
     : `<p class="meta">No proposals sent from this board yet.</p>`;
   const initialCards = JSON.stringify(boardState.cards).replaceAll("<", "\\u003c");
+  const targetJson = JSON.stringify({
+    site: session.siteOrigin,
+    plugin: session.pluginId,
+    share: session.shareId,
+  }).replaceAll("<", "\\u003c");
   const initialPeople = escapeHtml((boardState.people ?? []).join(" · "));
   const currentCard = {
     id: "shared-headline",
@@ -107,6 +144,7 @@ function renderBoardPage(shared, boardState, message) {
         <div class="status">Presence: <span id="people">${initialPeople || "You"}</span> · <span id="sync-status">Connected</span></div>
       </div>
       <form method="post" action="/api/signout">
+        ${targetInputs(session)}
         <button type="submit" class="secondary">Sign out</button>
       </form>
     </header>
@@ -121,6 +159,7 @@ function renderBoardPage(shared, boardState, message) {
       <h2>Send wording proposal</h2>
       <p class="meta">An editor must approve and apply it inside EmDash. This board cannot save drafts or publish.</p>
       <form method="post" action="/api/propose">
+        ${targetInputs(session)}
         <label>New wording <input type="text" name="text" maxlength="${escapeHtml(shared.limit ?? 160)}" required></label>
         <button type="submit">Send proposal</button>
       </form>
@@ -132,20 +171,27 @@ function renderBoardPage(shared, boardState, message) {
     <script>
       (() => {
         const cards = ${initialCards};
+        const target = ${targetJson};
         const tile = document.getElementById("tile-shared");
         const statusEl = document.getElementById("sync-status");
         const peopleEl = document.getElementById("people");
         let cur = cards.find(c => c.id === "shared-headline") || { id: "shared-headline", x: 24, y: 24, version: null };
         let drag = null;
+        let stopped = false;
+        let timer = null;
         const paint = c => { tile.style.transform = "translate(" + Math.round(c.x) + "px," + Math.round(c.y) + "px)"; };
+        const stopSync = msg => { stopped = true; if (timer) clearInterval(timer); statusEl.textContent = msg; };
         async function sync(move) {
+          if (stopped) return;
           try {
             const res = await fetch("/api/state", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(move ? { move } : {}),
+              body: JSON.stringify(move ? { target, move } : { target }),
             });
-            if (!res.ok) { statusEl.textContent = res.status === 401 ? "Session ended" : "Offline"; return; }
+            if (res.status === 401 || res.status === 403) { stopSync("Access ended"); return; }
+            if (res.status === 409) { stopSync("Board changed in another tab · reopen from EmDash"); return; }
+            if (!res.ok) { statusEl.textContent = "Offline"; return; }
             const data = await res.json();
             const next = data.cards.find(c => c.id === "shared-headline");
             if (next && !drag) { cur = next; paint(cur); }
@@ -154,6 +200,7 @@ function renderBoardPage(shared, boardState, message) {
           } catch { statusEl.textContent = "Offline"; }
         }
         tile.addEventListener("pointerdown", e => {
+          if (stopped) return;
           drag = { x: e.clientX, y: e.clientY, startX: cur.x, startY: cur.y, moved: false };
           tile.setPointerCapture(e.pointerId);
         });
@@ -171,6 +218,8 @@ function renderBoardPage(shared, boardState, message) {
           drag = null;
           if (wasMoved) sync(move);
         });
+        timer = setInterval(() => { if (!drag && !document.hidden) sync(); }, 5000);
+        document.addEventListener("visibilitychange", () => { if (!document.hidden && !drag) sync(); });
       })();
     </script>`;
 }
@@ -218,10 +267,15 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
             shareId,
             fetchImpl,
           });
-          await roomCall(room, "/pending/put", pendingFlow);
+          const browserNonce = randomToken(32);
+          await roomCall(room, "/pending/put", { ...pendingFlow, browserNonce });
           return new Response(null, {
             status: 302,
-            headers: { ...securityHeaders(false), Location: authorizeUrl },
+            headers: {
+              ...securityHeaders(false),
+              Location: authorizeUrl,
+              "Set-Cookie": `${OAUTH_NONCE_COOKIE}=${browserNonce}; HttpOnly; SameSite=Lax; Max-Age=600; Path=/callback${secureAttr}`,
+            },
           });
         } catch (err) {
           return html(502, `<div class="card"><h1>Could not start sign-in</h1><p>${escapeHtml(err?.message ?? "OAuth error")}</p></div>`);
@@ -234,14 +288,22 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         if (!code || !state) {
           return html(400, `<div class="card"><h1>Sign-in cancelled</h1><p>Missing authorization code or state.</p></div>`);
         }
-        const consumed = await roomCall(room, "/pending/consume", { state });
+        const browserNonce = parseCookie(request.headers.get("cookie"), OAUTH_NONCE_COOKIE);
+        if (!browserNonce) {
+          return html(403, `<div class="card"><h1>Sign-in blocked</h1><p>This sign-in link must be completed in the browser that started it.</p></div>`);
+        }
+        const consumed = await roomCall(room, "/pending/consume", { state, browserNonce });
         const flow = consumed.data?.flow;
         if (!flow) {
-          return html(403, `<div class="card"><h1>Sign-in expired</h1><p>Reopen the share link from EmDash to try again.</p></div>`);
+          const msg = consumed.data?.error === "NONCE_MISMATCH"
+            ? "This sign-in link does not belong to this browser."
+            : "Reopen the share link from EmDash to try again.";
+          return html(403, `<div class="card"><h1>Sign-in expired</h1><p>${escapeHtml(msg)}</p></div>`);
         }
         if (!allowedOrigins.has(flow.siteOrigin)) {
           return html(403, `<div class="card"><h1>Site not allowed</h1><p>Origin is no longer allowlisted.</p></div>`);
         }
+        const clearNonce = `${OAUTH_NONCE_COOKIE}=; HttpOnly; SameSite=Lax; Max-Age=0; Path=/callback${secureAttr}`;
         try {
           const token = await finishOAuth({ flow, code, fetchImpl });
           const sessionId = randomToken(32);
@@ -258,16 +320,17 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
             scope: token.scope,
             expiresIn: token.expiresIn,
           });
-          return new Response(null, {
-            status: 302,
-            headers: {
-              ...securityHeaders(false),
-              Location: "/board",
-              "Set-Cookie": `${COOKIE_NAME}=${sessionId}; HttpOnly; SameSite=Lax; Path=/${secureAttr}`,
-            },
-          });
+          const headers = new Headers(securityHeaders(false));
+          headers.set("Location", "/board");
+          headers.append("Set-Cookie", `${COOKIE_NAME}=${sessionId}; HttpOnly; SameSite=Lax; Path=/${secureAttr}`);
+          headers.append("Set-Cookie", clearNonce);
+          return new Response(null, { status: 302, headers });
         } catch (err) {
-          return html(502, `<div class="card"><h1>Could not complete sign-in</h1><p>${escapeHtml(err?.message ?? "Token exchange failed")}</p></div>`);
+          return html(
+            502,
+            `<div class="card"><h1>Could not complete sign-in</h1><p>${escapeHtml(err?.message ?? "Token exchange failed")}</p></div>`,
+            { "Set-Cookie": clearNonce },
+          );
         }
       }
 
@@ -281,23 +344,21 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         if (!allowedOrigins.has(session.siteOrigin)) {
           return html(403, `<div class="card"><h1>Site not allowed</h1><p>Origin is no longer allowlisted.</p></div>`);
         }
-        const shared = await callMcpTool({
-          siteOrigin: session.siteOrigin,
-          accessToken: session.accessToken,
-          pluginId: session.pluginId,
-          toolName: "board_open",
-          args: { share: session.shareId },
-          fetchImpl,
-        });
+        const shared = await verifySessionAccess(session, sessionId, room, fetchImpl);
         if (!shared.ok) {
           return html(403, `<div class="card"><h1>Access unavailable</h1><p>${escapeHtml(shared.error)}</p></div>`);
         }
         if (shared.data?.error) {
           return html(404, `<div class="card"><h1>Share unavailable</h1><p>This share may have expired or been stopped in EmDash.</p></div>`);
         }
-        const boardRes = await roomCall(room, "/board/state", { shareId: session.shareId, sessionId });
+        const boardRes = await roomCall(room, "/board/state", {
+          siteOrigin: session.siteOrigin,
+          pluginId: session.pluginId,
+          shareId: session.shareId,
+          sessionId,
+        });
         const notice = url.searchParams.get("sent") === "1" ? "Proposal sent for approval in EmDash." : null;
-        return html(200, renderBoardPage(shared.data, boardRes.data, notice));
+        return html(200, renderBoardPage(session, shared.data, boardRes.data, notice));
       }
 
       if (url.pathname === "/api/state" && request.method === "POST") {
@@ -307,8 +368,20 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         if (!session || !allowedOrigins.has(session.siteOrigin)) {
           return Response.json({ error: "UNAUTHORIZED" }, { status: 401, headers: securityHeaders(false) });
         }
-        const body = await request.json().catch(() => ({}));
+        const body = await request.json().catch(() => null);
+        if (!matchesSessionTarget(session, body?.target)) {
+          return Response.json({ error: "BOARD_TARGET_MISMATCH" }, { status: 409, headers: securityHeaders(false) });
+        }
+        const authCheck = await verifySessionAccess(session, sessionId, room, fetchImpl);
+        if (!authCheck.ok || authCheck.data?.error) {
+          return Response.json(
+            { error: authCheck.data?.error ?? authCheck.error ?? "ACCESS_REVOKED" },
+            { status: 403, headers: securityHeaders(false) },
+          );
+        }
         const res = await roomCall(room, "/board/state", {
+          siteOrigin: session.siteOrigin,
+          pluginId: session.pluginId,
           shareId: session.shareId,
           sessionId,
           ...(body?.move && { move: body.move }),
@@ -324,6 +397,14 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
           return html(401, `<div class="card"><h1>Not signed in</h1></div>`);
         }
         const form = await request.formData();
+        const target = {
+          site: String(form.get("site") ?? ""),
+          plugin: String(form.get("plugin") ?? ""),
+          share: String(form.get("share") ?? ""),
+        };
+        if (!matchesSessionTarget(session, target)) {
+          return html(409, `<div class="card"><h1>Board changed</h1><p>This tab is showing a different board than your current session. Reopen the board from EmDash before sending a proposal.</p></div>`);
+        }
         const text = String(form.get("text") ?? "").trim();
         if (!text) return html(400, `<div class="card"><h1>Invalid text</h1><a href="/board">Back</a></div>`);
         const result = await callMcpTool({
@@ -343,6 +424,17 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
       if (url.pathname === "/api/signout" && request.method === "POST") {
         if (request.headers.get("origin") !== url.origin) {
           return html(403, `<div class="card"><h1>Forbidden</h1></div>`);
+        }
+        const form = await request.formData().catch(() => null);
+        if (session && form) {
+          const target = {
+            site: String(form.get("site") ?? ""),
+            plugin: String(form.get("plugin") ?? ""),
+            share: String(form.get("share") ?? ""),
+          };
+          if (!matchesSessionTarget(session, target)) {
+            return html(409, `<div class="card"><h1>Board changed</h1><p>This tab is showing a different board than your current session.</p></div>`);
+          }
         }
         if (session) {
           await revokeToken({

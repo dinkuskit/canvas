@@ -35,12 +35,22 @@ function createMockEnv(allowedOrigins) {
   };
 }
 
+function cookiePair(response, name) {
+  const all = response.headers.getSetCookie?.() ?? [response.headers.get("set-cookie")].filter(Boolean);
+  for (const raw of all) {
+    const pair = raw.split(";")[0];
+    if (pair.startsWith(`${name}=`)) return { pair, raw };
+  }
+  return null;
+}
+
 function createFakeEmDash(siteOrigin, { crossOriginMeta = false, scopeOverride = null, initialText = "Autumn Screening" } = {}) {
   const codes = new Map();
   const tokens = new Map();
   const revoked = [];
   const proposals = [];
   const calls = [];
+  let shareStopped = false;
 
   const fetchImpl = async (urlStr, init = {}) => {
     const url = new URL(urlStr);
@@ -94,6 +104,13 @@ function createFakeEmDash(siteOrigin, { crossOriginMeta = false, scopeOverride =
       if (!grant) return Response.json({ jsonrpc: "2.0", id: 1, error: { message: "INVALID_TOKEN" } }, { status: 401 });
       const rpc = JSON.parse(init.body);
       if (rpc.params.name === "dinkus-canvas__board_open") {
+        if (shareStopped) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { content: [{ type: "text", text: JSON.stringify({ error: "SHARE_UNAVAILABLE" }) }] },
+          });
+        }
         return Response.json({
           jsonrpc: "2.0",
           id: 1,
@@ -112,6 +129,13 @@ function createFakeEmDash(siteOrigin, { crossOriginMeta = false, scopeOverride =
         });
       }
       if (rpc.params.name === "dinkus-canvas__board_propose") {
+        if (shareStopped) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { content: [{ type: "text", text: JSON.stringify({ error: "SHARE_UNAVAILABLE" }) }] },
+          });
+        }
         const entry = { id: randomUUID(), text: rpc.params.arguments.text, by: "Collaborator", status: "open" };
         proposals.push(entry);
         return Response.json({
@@ -133,10 +157,28 @@ function createFakeEmDash(siteOrigin, { crossOriginMeta = false, scopeOverride =
       codes.set(code, { challenge: u.searchParams.get("code_challenge"), scope: u.searchParams.get("scope"), share });
       return { code, state: u.searchParams.get("state") };
     },
+    stopShare() { shareStopped = true; },
+    revokeAll() { tokens.clear(); },
     revoked,
     proposals,
     calls,
   };
+}
+
+async function signIn(worker, mockEnv, fake, { workerOrigin, siteOrigin, pluginId = "dinkus-canvas", share }) {
+  const openRes = await worker.fetch(
+    new Request(`${workerOrigin}/open?site=${encodeURIComponent(siteOrigin)}&plugin=${pluginId}&share=${share}`),
+    mockEnv,
+  );
+  assert.equal(openRes.status, 302);
+  const nonceCookie = cookiePair(openRes, "canvas_oauth_nonce");
+  assert.ok(nonceCookie, "expected canvas_oauth_nonce cookie on /open");
+  assert.match(nonceCookie.raw, /HttpOnly/);
+  assert.match(nonceCookie.raw, /SameSite=Lax/);
+  assert.match(nonceCookie.raw, /Path=\/callback/);
+  const authUrl = new URL(openRes.headers.get("location"));
+  const { code, state } = fake.issueCode(authUrl.href, share);
+  return { openRes, authUrl, code, state, nonceCookie: nonceCookie.pair };
 }
 
 test("parseAllowedOrigins and validateSiteOrigin fail closed on empty, wildcard, credentialed, path, or HTTP non-loopback URLs", () => {
@@ -197,115 +239,209 @@ test("cross-origin OAuth discovery endpoint is rejected before registration or t
   assert.equal(fake.calls.length, 1);
 });
 
-test("full OAuth PKCE flow, scoped MCP board_open/board_propose, CSRF guard, CAS card moves, and sign-out revocation", async t => {
+test("OAuth browser binding rejects callback from a different browser without consuming the flow, then completes in the initiating browser", async t => {
   const siteOrigin = "https://events.example";
   const workerOrigin = "https://board.example";
-  const fake = createFakeEmDash(siteOrigin, { initialText: "Autumn <script>alert(1)</script> Night" });
+  const fake = createFakeEmDash(siteOrigin);
   const worker = createWorkerHandler({ fetchImpl: fake.fetchImpl });
   const mock = createMockEnv(siteOrigin);
   t.after(mock.close);
   const share = randomUUID();
 
-  // 1. Start OAuth PKCE from /open -> requests strictly mcp:tools:dinkus-canvas
-  const openRes = await worker.fetch(
-    new Request(`${workerOrigin}/open?site=${encodeURIComponent(siteOrigin)}&plugin=dinkus-canvas&share=${share}`),
-    mock.env,
-  );
-  assert.equal(openRes.status, 302);
-  const authUrl = new URL(openRes.headers.get("location"));
-  assert.equal(authUrl.origin, siteOrigin);
+  const { authUrl, code, state, nonceCookie } = await signIn(worker, mock.env, fake, { workerOrigin, siteOrigin, share });
   assert.equal(authUrl.searchParams.get("scope"), "mcp:tools:dinkus-canvas");
   assert.equal(authUrl.searchParams.get("code_challenge_method"), "S256");
 
-  // 2. Callback exchanges PKCE code, sets HttpOnly cookie, and prevents state replay
-  const { code, state } = fake.issueCode(authUrl.href, share);
-  const cbRes = await worker.fetch(
+  // Missing nonce cookie -> 403
+  const missingNonceRes = await worker.fetch(
     new Request(`${workerOrigin}/callback?code=${code}&state=${state}`),
+    mock.env,
+  );
+  assert.equal(missingNonceRes.status, 403);
+
+  // Wrong nonce cookie -> 403 and does NOT consume the initiating browser's pending flow
+  const wrongNonceRes = await worker.fetch(
+    new Request(`${workerOrigin}/callback?code=${code}&state=${state}`, {
+      headers: { Cookie: "canvas_oauth_nonce=attacker-nonce" },
+    }),
+    mock.env,
+  );
+  assert.equal(wrongNonceRes.status, 403);
+
+  // Initiating browser succeeds cleanly
+  const cbRes = await worker.fetch(
+    new Request(`${workerOrigin}/callback?code=${code}&state=${state}`, {
+      headers: { Cookie: nonceCookie },
+    }),
     mock.env,
   );
   assert.equal(cbRes.status, 302);
   assert.equal(cbRes.headers.get("location"), "/board");
-  const setCookie = cbRes.headers.get("set-cookie");
-  assert.match(setCookie, /HttpOnly/);
-  assert.match(setCookie, /SameSite=Lax/);
-  assert.match(setCookie, /Secure/);
-  const cookie = setCookie.split(";")[0];
+  const sessionCookie = cookiePair(cbRes, "canvas_board_session");
+  assert.ok(sessionCookie);
+  assert.match(sessionCookie.raw, /HttpOnly/);
+  assert.match(sessionCookie.raw, /SameSite=Lax/);
+  assert.match(sessionCookie.raw, /Secure/);
 
+  // Replaying consumed callback fails closed
   const replayRes = await worker.fetch(
-    new Request(`${workerOrigin}/callback?code=${code}&state=${state}`),
+    new Request(`${workerOrigin}/callback?code=${code}&state=${state}`, {
+      headers: { Cookie: nonceCookie },
+    }),
     mock.env,
   );
   assert.equal(replayRes.status, 403);
+});
 
-  // 3. GET /board renders escaped shared headline via board_open without leaking tokens,
-  //    and uses Referrer-Policy: same-origin so native POST forms still send a real Origin header.
-  const boardRes = await worker.fetch(new Request(`${workerOrigin}/board`, { headers: { Cookie: cookie } }), mock.env);
+test("full board flow: escaping, Referrer-Policy, CSRF, target binding across shares/sites, idle sync heartbeat, CAS moves, upstream revocation, and sign-out", async t => {
+  const siteA = "https://events-a.example";
+  const siteB = "https://events-b.example";
+  const workerOrigin = "https://board.example";
+  const fakeA = createFakeEmDash(siteA, { initialText: "Autumn <script>alert(1)</script> Night" });
+  const fakeB = createFakeEmDash(siteB, { initialText: "Other Site Event" });
+  const worker = createWorkerHandler({
+    fetchImpl: (url, init) => (new URL(url).origin === siteB ? fakeB.fetchImpl(url, init) : fakeA.fetchImpl(url, init)),
+  });
+  const mock = createMockEnv(`${siteA},${siteB}`);
+  t.after(mock.close);
+
+  // Use the SAME share UUID across both sites to verify composite board_key isolation.
+  const sharedUuid = randomUUID();
+  const targetA = { site: siteA, plugin: "dinkus-canvas", share: sharedUuid };
+  const targetB = { site: siteB, plugin: "dinkus-canvas", share: sharedUuid };
+
+  const flowA = await signIn(worker, mock.env, fakeA, { workerOrigin, siteOrigin: siteA, share: sharedUuid });
+  const cbA = await worker.fetch(
+    new Request(`${workerOrigin}/callback?code=${flowA.code}&state=${flowA.state}`, { headers: { Cookie: flowA.nonceCookie } }),
+    mock.env,
+  );
+  const cookieA = cookiePair(cbA, "canvas_board_session").pair;
+
+  // GET /board renders escaped headline, uses Referrer-Policy: same-origin, includes idle heartbeat, hides tokens
+  const boardRes = await worker.fetch(new Request(`${workerOrigin}/board`, { headers: { Cookie: cookieA } }), mock.env);
   assert.equal(boardRes.status, 200);
   assert.equal(boardRes.headers.get("referrer-policy"), "same-origin");
   const boardHtml = await boardRes.text();
   assert.ok(boardHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
   assert.equal(boardHtml.includes("tok_"), false);
+  assert.match(boardHtml, /setInterval\(/);
+  assert.match(boardHtml, /visibilitychange/);
 
-  // 4. CSRF check blocks cross-origin POST /api/propose and POST /api/state
+  // CSRF check blocks cross-origin POST /api/propose
   const crossPropose = await worker.fetch(
     new Request(`${workerOrigin}/api/propose`, {
       method: "POST",
-      headers: { Cookie: cookie, Origin: "https://evil.example", "Content-Type": "application/x-www-form-urlencoded" },
-      body: "text=Bad+idea",
+      headers: { Cookie: cookieA, Origin: "https://evil.example", "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...targetA, text: "Bad idea" }).toString(),
     }),
     mock.env,
   );
   assert.equal(crossPropose.status, 403);
-  assert.equal(fake.proposals.length, 0);
+  assert.equal(fakeA.proposals.length, 0);
 
-  // 5. Same-origin POST /api/propose sends proposal via board_propose MCP tool
-  const proposeRes = await worker.fetch(
+  // Same-origin bound POST /api/propose succeeds on site A
+  const proposeA = await worker.fetch(
     new Request(`${workerOrigin}/api/propose`, {
       method: "POST",
-      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/x-www-form-urlencoded" },
-      body: "text=Harbor+Film+Night",
+      headers: { Cookie: cookieA, Origin: workerOrigin, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...targetA, text: "Harbor Film Night" }).toString(),
     }),
     mock.env,
   );
-  assert.equal(proposeRes.status, 302);
-  assert.deepEqual(fake.proposals.map(p => p.text), ["Harbor Film Night"]);
+  assert.equal(proposeA.status, 302);
+  assert.deepEqual(fakeA.proposals.map(p => p.text), ["Harbor Film Night"]);
 
-  // 6. Durable Object SQLite card placement CAS move persists & rejects stale version
-  const move1 = await (await worker.fetch(
+  // Move card on site A
+  const moveA = await (await worker.fetch(
     new Request(`${workerOrigin}/api/state`, {
       method: "POST",
-      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
-      body: JSON.stringify({ move: { id: "shared-headline", version: null, x: 140, y: 92 } }),
+      headers: { Cookie: cookieA, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target: targetA, move: { id: "shared-headline", version: null, x: 140, y: 92 } }),
     }),
     mock.env,
   )).json();
-  assert.equal(move1.conflict, false);
-  assert.deepEqual(move1.cards, [{ id: "shared-headline", x: 140, y: 92, version: 1 }]);
+  assert.equal(moveA.conflict, false);
+  assert.deepEqual(moveA.cards, [{ id: "shared-headline", x: 140, y: 92, version: 1 }]);
 
-  const staleMove = await (await worker.fetch(
+  // Stale move on site A conflicts
+  const staleA = await (await worker.fetch(
     new Request(`${workerOrigin}/api/state`, {
       method: "POST",
-      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
-      body: JSON.stringify({ move: { id: "shared-headline", version: null, x: 300, y: 300 } }),
+      headers: { Cookie: cookieA, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target: targetA, move: { id: "shared-headline", version: null, x: 300, y: 300 } }),
     }),
     mock.env,
   )).json();
-  assert.equal(staleMove.conflict, true);
-  assert.deepEqual(staleMove.cards, [{ id: "shared-headline", x: 140, y: 92, version: 1 }]);
+  assert.equal(staleA.conflict, true);
+  assert.deepEqual(staleA.cards, [{ id: "shared-headline", x: 140, y: 92, version: 1 }]);
 
-  // 7. Sign-out revokes token at EmDash and invalidates local session
+  // Now sign into site B (same UUID!) in another tab -> session cookie rotates to site B
+  const flowB = await signIn(worker, mock.env, fakeB, { workerOrigin, siteOrigin: siteB, share: sharedUuid });
+  const cbB = await worker.fetch(
+    new Request(`${workerOrigin}/callback?code=${flowB.code}&state=${flowB.state}`, { headers: { Cookie: flowB.nonceCookie } }),
+    mock.env,
+  );
+  const cookieB = cookiePair(cbB, "canvas_board_session").pair;
+
+  // Submitting stale tab A's proposal or drag against cookie B fails closed with 409 (zero leak to site B!)
+  const staleTabPropose = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: cookieB, Origin: workerOrigin, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...targetA, text: "Leaked from tab A" }).toString(),
+    }),
+    mock.env,
+  );
+  assert.equal(staleTabPropose.status, 409);
+  assert.equal(fakeB.proposals.length, 0);
+
+  const staleTabMove = await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookieB, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target: targetA, move: { id: "shared-headline", version: 1, x: 99, y: 99 } }),
+    }),
+    mock.env,
+  );
+  assert.equal(staleTabMove.status, 409);
+
+  // Site B's own card placements are completely isolated from site A even with identical share UUID
+  const stateB = await (await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookieB, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target: targetB }),
+    }),
+    mock.env,
+  )).json();
+  assert.deepEqual(stateB.cards, []);
+
+  // Upstream share stop immediately blocks POST /api/state and destroys local session
+  fakeB.stopShare();
+  const revokedRes = await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookieB, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target: targetB }),
+    }),
+    mock.env,
+  );
+  assert.equal(revokedRes.status, 403);
+  const afterRevoked = await worker.fetch(new Request(`${workerOrigin}/board`, { headers: { Cookie: cookieB } }), mock.env);
+  assert.equal(afterRevoked.status, 401);
+
+  // Bound sign-out on site A revokes token and clears session
   const signoutRes = await worker.fetch(
     new Request(`${workerOrigin}/api/signout`, {
       method: "POST",
-      headers: { Cookie: cookie, Origin: workerOrigin },
+      headers: { Cookie: cookieA, Origin: workerOrigin, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams(targetA).toString(),
     }),
     mock.env,
   );
   assert.equal(signoutRes.status, 302);
-  assert.equal(fake.revoked.length, 1);
-
-  const afterSignout = await worker.fetch(new Request(`${workerOrigin}/board`, { headers: { Cookie: cookie } }), mock.env);
-  assert.equal(afterSignout.status, 401);
+  assert.equal(fakeA.revoked.length, 1);
+  assert.equal((await worker.fetch(new Request(`${workerOrigin}/board`, { headers: { Cookie: cookieA } }), mock.env)).status, 401);
 });
 
 test("unexpected broader OAuth token scope is rejected during callback", async t => {
@@ -315,13 +451,9 @@ test("unexpected broader OAuth token scope is rejected during callback", async t
   const worker = createWorkerHandler({ fetchImpl: fake.fetchImpl });
   const mock = createMockEnv(siteOrigin);
   t.after(mock.close);
-  const openRes = await worker.fetch(
-    new Request(`${workerOrigin}/open?site=${encodeURIComponent(siteOrigin)}&plugin=dinkus-canvas&share=${randomUUID()}`),
-    mock.env,
-  );
-  const { code, state } = fake.issueCode(openRes.headers.get("location"), "s");
+  const { code, state, nonceCookie } = await signIn(worker, mock.env, fake, { workerOrigin, siteOrigin, share: randomUUID() });
   const cbRes = await worker.fetch(
-    new Request(`${workerOrigin}/callback?code=${code}&state=${state}`),
+    new Request(`${workerOrigin}/callback?code=${code}&state=${state}`, { headers: { Cookie: nonceCookie } }),
     mock.env,
   );
   assert.equal(cbRes.status, 502);
