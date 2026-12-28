@@ -8,10 +8,9 @@ const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const BOARD_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const PLACEMENT_ID_RE = /^[A-Za-z0-9_:-]{1,128}$/;
 const OPTION_ID_RE = /^[a-z0-9-]{1,64}$/;
-const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function validId(value, re) {
-  return typeof value === "string" && re.test(value) && !FORBIDDEN_KEYS.has(value);
+  return typeof value === "string" && re.test(value);
 }
 
 export function boardStorageKey(boardId, placementId) {

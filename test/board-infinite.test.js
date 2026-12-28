@@ -638,23 +638,41 @@ test("review regressions: isolated coexisting legacy pairs, unsupported/unrender
   assert.equal(reopenedAdded.cards.length, 2);
   assert.ok(reopenedAdded.cards.find(c => c.id === "cart-1").preview.includes("<h1>Cart</h1>"));
 
-  // 7. Prototype keys ("__proto__") are rejected as placementId / boardId / designId
-  const protoProject = await ws.create("Prototype key check");
-  const protoBoard = projectBoard({
-    origin, db, projectId: protoProject, resource: view.resource,
+  // 7. Legacy option IDs ("prototype", "constructor") and "__proto__" placementId remain safe via Object.fromEntries/Object.hasOwn/Map
+  const latestView = await connect().open();
+  const latestTarget = {
+    design: latestView.resource, base: latestView.base, blockKey: latestView.blockKey,
+    blockType: latestView.blockType, blockVersion: latestView.blockVersion,
+    field: latestView.field, before: latestView.value,
+  };
+  const legacyWordProject = await ws.create("Legacy word IDs");
+  const legacyWordBoard = projectBoard({
+    origin, db, projectId: legacyWordProject, resource: latestView.resource,
     workspace: () => ws, member: () => mira(),
   });
-  await assert.rejects(
-    protoBoard.save(req(), {
-      ...basePair,
-      resource: view.resource,
-      base: view.base,
-      options: [{ id: "opt-a", placementId: "__proto__", label: "Bad", by: "Mira", headline: "Test", target }],
-    }, { "__proto__": "<h1>Bad</h1>", "opt-a": "<h1>Bad</h1>" }),
-    /Invalid comparison/,
-  );
-  assert.throws(
-    () => board({ db, storeId: "demo", boardId: "__proto__", items: [] }),
-    /Invalid board/,
-  );
+  const legacyWordPair = {
+    ...basePair,
+    resource: latestView.resource,
+    base: latestView.base,
+    options: [
+      { id: "prototype", placementId: "__proto__", label: "Prototype", by: "Mira", headline: "Prototype edition", target: latestTarget },
+      { id: "constructor", label: "Constructor", by: "Jon", headline: "Constructor edition", target: latestTarget },
+    ],
+  };
+  const safePreviews = Object.fromEntries([
+    ["__proto__", "<h1>Prototype Preview</h1>"],
+    ["constructor", "<h1>Constructor Preview</h1>"],
+  ]);
+  await legacyWordBoard.save(req(), legacyWordPair, safePreviews);
+  const reopenedWords = await projectBoard({
+    origin, db, projectId: legacyWordProject, resource: latestView.resource,
+    workspace: () => ws, member: () => mira(),
+  }).handle(req());
+  assert.equal(reopenedWords.status, 200);
+  const wordsState = await reopenedWords.json();
+  assert.equal(wordsState.cards.length, 2);
+  assert.ok(wordsState.cards.find(c => c.id === "__proto__").preview.includes("<h1>Prototype Preview</h1>"));
+  assert.ok(wordsState.cards.find(c => c.id === "constructor").preview.includes("<h1>Constructor Preview</h1>"));
+  assert.equal((await legacyWordBoard.option(req(), "prototype")).headline, "Prototype edition");
+  assert.equal((await legacyWordBoard.option(req(), "constructor")).headline, "Constructor edition");
 });

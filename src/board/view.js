@@ -143,7 +143,8 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   }
 
   function zoom(amount, x = main.clientWidth / 2, y = main.clientHeight / 2, dx = 0, dy = 0) {
-    const next = Math.max(.2, Math.min(2, viewport.scale * amount));
+    const floor = Math.min(.2, viewport.scale);
+    const next = Math.max(floor, Math.min(2, viewport.scale * amount));
     viewport.left = x + dx - (x - viewport.left) * next / viewport.scale;
     viewport.top = y + dy - (y - viewport.top) * next / viewport.scale;
     viewport.scale = next;
@@ -274,7 +275,9 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     const spanH = Math.max(CARD_H, maxY - minY);
     const padX = Math.min(36, main.clientWidth * 0.08);
     const padY = Math.min(36, main.clientHeight * 0.08);
-    viewport.scale = Math.max(.2, Math.min(1, (main.clientWidth - padX) / spanW, (main.clientHeight - padY) / spanH));
+    const availW = Math.max(1, main.clientWidth - padX);
+    const availH = Math.max(1, main.clientHeight - padY);
+    viewport.scale = Math.min(1, availW / spanW, availH / spanH);
     viewport.left = (main.clientWidth - spanW * viewport.scale) / 2 - minX * viewport.scale;
     viewport.top = (main.clientHeight - spanH * viewport.scale) / 2 - minY * viewport.scale;
     layout();

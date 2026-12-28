@@ -277,3 +277,44 @@ test("browser renders safe empty state (0 designs) cleanly on desktop and mobile
   await tab.screenshot({ path: "runs/infinite-empty-desktop.png" });
   await tab.close();
 });
+
+test("large 30-card board fits entirely inside overview without clamping above true fit scale", async t => {
+  const { db, user } = await store(t);
+  const mira = () => ({ ...user, name: "Mira" });
+  const members = new Map([["fixture=mira", mira]]);
+  const items = Array.from({ length: 30 }, (_, i) => ({
+    placementId: `card-${i + 1}`,
+    designId: `design-${i + 1}`,
+    label: `Page ${i + 1}`,
+    by: "Storefront",
+    page: `Page ${i + 1}`,
+    route: `/page-${i + 1}`,
+  }));
+  const previews = card => syntheticPreview(card.label, card.route, "#246958");
+  const host = await startMultiPageHost(db, members, { items, previews, boardId: "large-30-board" });
+  t.after(host.close);
+
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const tab = await browser.newPage({ viewport: { width: 1024, height: 760 } });
+  tab.setDefaultTimeout(6000);
+  await tab.goto(host.origin + "/mira");
+  await tab.getByText("Connected", { exact: true }).waitFor();
+  assert.equal(await tab.locator("article").count(), 30);
+  const zoomPct = parseInt(await tab.locator("output").textContent(), 10);
+  assert.ok(zoomPct > 0 && zoomPct < 20, `expected true fit scale below 20% for 30 cards, got ${zoomPct}%`);
+  const bounds = await tab.evaluate(() => {
+    const mainRect = document.querySelector("main").getBoundingClientRect();
+    const firstRect = document.querySelector("article").getBoundingClientRect();
+    const lastRect = [...document.querySelectorAll("article")].at(-1).getBoundingClientRect();
+    return {
+      mainTop: mainRect.top,
+      mainBottom: mainRect.bottom,
+      firstTop: firstRect.top,
+      lastBottom: lastRect.bottom,
+    };
+  });
+  assert.ok(bounds.firstTop >= bounds.mainTop - 1 && bounds.lastBottom <= bounds.mainBottom + 1,
+    `expected all 30 rows to fit inside <main>, got ${JSON.stringify(bounds)}`);
+  await tab.close();
+});
