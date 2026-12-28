@@ -320,6 +320,9 @@ export function board({
   if (new Set(initialPlacements.map(p => p.placementId)).size !== initialPlacements.length) {
     throw new Error("Duplicate placement");
   }
+  if (typeof validatePlacement === "function") {
+    for (const item of initialPlacements) validatePlacement(item, "init");
+  }
   const resolvedBoardId = ["board", storeId, projectId ?? null, boardId];
   const manifestKey = JSON.stringify(resolvedBoardId);
   const manifests = new PluginStorageRepository(db, "dinkus-canvas", "boards", []);

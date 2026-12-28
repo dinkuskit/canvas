@@ -774,4 +774,27 @@ test("review regressions: isolated coexisting legacy pairs, unsupported/unrender
   const dupSlotB = fallbackDupState.cards.find(c => c.id === "home-slot-b");
   assert.equal(dupSlotB.designId, "design-home-v9");
   assert.ok(dupSlotB.preview.includes("<h1>Placement Keyed Preview</h1>"));
+
+  // Resource-backed initial placement without explicit designId validates via normalized resource.id
+  const resourceBackedHost = boardHost({
+    origin,
+    db,
+    storeId: "demo",
+    boardId: "resource-backed-preview",
+    items: [
+      {
+        placementId: "home-slot-a",
+        label: "Home",
+        by: "Mira",
+        resource: { v: 1, storeId: "demo", owner: "canvas", kind: "design", id: "design-home-v9", revision: "rev-9" },
+      },
+    ],
+    previews: { "design-home-v9": "<h1>Resource Backed Home</h1>" },
+    member: () => mira(),
+  });
+  const resourceBackedRes = await resourceBackedHost(req());
+  assert.equal(resourceBackedRes.status, 200);
+  const resourceBackedCard = (await resourceBackedRes.json()).cards[0];
+  assert.equal(resourceBackedCard.designId, "design-home-v9");
+  assert.ok(resourceBackedCard.preview.includes("<h1>Resource Backed Home</h1>"));
 });

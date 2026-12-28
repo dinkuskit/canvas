@@ -16,7 +16,8 @@ function makePreviewLookup(previews, initialItems = []) {
     lookup = card => {
       const candidates = typeof card === "string"
         ? [card]
-        : [card.previewKey, card.placementId, card.id, card.optionId, card.designId].filter(k => typeof k === "string");
+        : [card.previewKey, card.placementId, card.id, card.optionId, card.designId, card.resource?.id]
+            .filter(k => typeof k === "string");
       for (const key of candidates) {
         const doc = map.get(key);
         if (typeof doc === "string" && doc) return doc;
@@ -41,8 +42,12 @@ export function boardHost(options) {
     const active = { sync, member, preview, allowMutations: false, allowFork: false };
     return transport(origin, () => active);
   }
-  const preview = makePreviewLookup(previews, Array.isArray(items) ? items : []);
-  const validatePlacement = item => {
+  const preview = makePreviewLookup(previews);
+  const validatePlacement = (item, phase) => {
+    if (phase === "init") {
+      if (typeof previews !== "function") preview(item);
+      return;
+    }
     try {
       preview(item);
     } catch {
