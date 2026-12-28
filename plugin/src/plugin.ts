@@ -31,6 +31,7 @@ interface Share {
 
 const SHARE_TTL = 7 * 24 * 60 * 60 * 1000;
 const MAX_PROPOSALS = 20;
+const BOARD_DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/dinkuskit/canvas/tree/main/worker";
 
 // Storage values are typed by the collection's declared shape.
 const proposals = (ctx: PluginContext) => ctx.storage.proposals!;
@@ -257,9 +258,22 @@ async function overview(route: SandboxedRouteContext, ctx: PluginContext): Promi
     });
   }
   if (!live.length) {
-    blocks.push(context(await boardUrl(ctx)
-      ? "Nothing is shared."
-      : "No board is connected. Canvas works without one."));
+    if (await boardUrl(ctx)) {
+      blocks.push(context("Nothing is shared."));
+    } else {
+      blocks.push(
+        context("Canvas works in EmDash without a board. To review shared headlines on a board, deploy the optional Board Worker in 1 click, paste its /open URL in Canvas settings, and turn on Canvas MCP tools."),
+        {
+          type: "actions",
+          elements: [{
+            type: "link",
+            label: "1-Click Deploy Board to Cloudflare",
+            appearance: "primary",
+            target: { kind: "external", url: BOARD_DEPLOY_URL },
+          }],
+        },
+      );
+    }
   }
   return { blocks, ...(stopped && { toast: { message: "Sharing stopped.", type: "success" } }) };
 }
