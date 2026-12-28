@@ -325,3 +325,24 @@ test("unexpected broader OAuth token scope is rejected during callback", async t
   assert.equal(cbRes.status, 502);
   assert.match(await cbRes.text(), /OAUTH_SCOPE_MISMATCH/);
 });
+
+test("redirect responses are rejected instead of followed during OAuth discovery and MCP calls", async t => {
+  const siteOrigin = "https://events.example";
+  const workerOrigin = "https://board.example";
+  const seenRedirects = [];
+  const worker = createWorkerHandler({
+    fetchImpl: async (url, init = {}) => {
+      seenRedirects.push(init.redirect);
+      return new Response(null, { status: 302, headers: { Location: "https://evil.example/steal" } });
+    },
+  });
+  const mock = createMockEnv(siteOrigin);
+  t.after(mock.close);
+  const res = await worker.fetch(
+    new Request(`${workerOrigin}/open?site=${encodeURIComponent(siteOrigin)}&plugin=dinkus-canvas&share=${randomUUID()}`),
+    mock.env,
+  );
+  assert.equal(res.status, 502);
+  assert.match(await res.text(), /REDIRECT_REJECTED/);
+  assert.deepEqual(seenRedirects, ["manual"]);
+});

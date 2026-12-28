@@ -85,10 +85,16 @@ export async function pkceChallenge(verifier) {
   return base64Url(new Uint8Array(digest));
 }
 
+function rejectRedirect(response) {
+  if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+    throw new Error("REDIRECT_REJECTED");
+  }
+}
+
 async function fetchJson(fetchImpl, url, { method = "GET", body, headers } = {}) {
   const response = await fetchImpl(url, {
     method,
-    redirect: "error",
+    redirect: "manual",
     headers: {
       ...(body !== undefined && { "Content-Type": "application/json" }),
       ...headers,
@@ -96,6 +102,7 @@ async function fetchJson(fetchImpl, url, { method = "GET", body, headers } = {})
     ...(body !== undefined && { body: JSON.stringify(body) }),
     signal: AbortSignal.timeout(10_000),
   });
+  rejectRedirect(response);
   const data = await response.json().catch(() => null);
   return { ok: response.ok, status: response.status, data };
 }
@@ -203,7 +210,7 @@ export async function callMcpTool({ siteOrigin, accessToken, pluginId, toolName,
   }
   const response = await fetchImpl(`${siteOrigin}/_emdash/api/mcp`, {
     method: "POST",
-    redirect: "error",
+    redirect: "manual",
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
@@ -217,6 +224,9 @@ export async function callMcpTool({ siteOrigin, accessToken, pluginId, toolName,
     }),
     signal: AbortSignal.timeout(10_000),
   });
+  if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+    return { ok: false, status: 502, error: "REDIRECT_REJECTED" };
+  }
   const text = await response.text();
   const payloadLine = text.startsWith("{")
     ? text

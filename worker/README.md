@@ -14,7 +14,7 @@ Self-contained Cloudflare Worker + SQLite Durable Object host for the optional C
 ## Security Boundaries
 
 - Requests only the `mcp:tools:<plugin-id>` OAuth scope via authorization code + S256 PKCE against allowlisted origins.
-- Verifies discovered OAuth metadata, token, and revocation endpoints share the exact allowlisted EmDash origin with `redirect: "error"`.
+- Verifies discovered OAuth metadata, token, and revocation endpoints share the exact allowlisted EmDash origin with `redirect: "manual"` and explicit rejection of redirect responses.
 - Calls only `board_open` and `board_propose` on `/_emdash/api/mcp`. Cannot read unrelated content, approve proposals, save drafts, or publish.
 - Stores OAuth sessions server-side (`HttpOnly; SameSite=Lax` cookie) and card `(x, y, version)` coordinates + ephemeral presence in SQLite Durable Object storage with same-origin CSRF checks on mutations.
 
