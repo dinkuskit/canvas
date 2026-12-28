@@ -854,7 +854,9 @@ test("mounted board UI in real Chromium over built Worker: live WS sync, revocat
   const boxC = await tabC.page.locator("article[data-id='card-hero']").boundingBox();
   await tabC.page.mouse.move(boxC.x + 80, boxC.y + 80);
   await tabC.page.mouse.down();
-  await tabC.page.mouse.move(boxC.x + 260, boxC.y + 120, { steps: 6 });
+  // Deliver one full preview past the 40ms throttle, not a timing-dependent subset of small steps.
+  await tabC.page.waitForFunction(() => performance.now() >= 40);
+  await tabC.page.mouse.move(boxC.x + 260, boxC.y + 120);
   await tabB.page.waitForFunction(baseX => {
     const el = document.querySelector("article[data-id='card-hero']");
     return el && Number(el.dataset.x) > baseX + 50;
@@ -901,6 +903,49 @@ test("mounted board UI in real Chromium over built Worker: live WS sync, revocat
   await new Promise(resolve => setTimeout(resolve, 1_500));
   assert.ok(fallbackPolls >= pollsAtConnect + 2, `expected 650ms HTTP polling fallback, got ${fallbackPolls} polls`);
   assert.deepEqual(tabFallback.errors, []);
+});
+
+test("mounted board in Chromium: six metadata refreshes in 60s of simulated idle after WS snapshot", async t => {
+  const fake = await startFakeEmDash(t);
+  const target = { site: fake.origin, plugin: PLUGIN_ID, share: randomUUID() };
+  const worker = await startBuiltWorker(t, {
+    allowedOrigins: fake.origin,
+    bindings: { BOARD_WS_ENABLED: "1" },
+  });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const start = new Date("2026-12-28T00:00:00Z");
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(new Date(start.getTime() + 1000));
+  const requests = [];
+  const sockets = [];
+  let snapshots = 0;
+  page.on("websocket", ws => {
+    sockets.push(ws);
+    ws.on("framereceived", ({ payload }) => {
+      if (payload !== "pong" && JSON.parse(payload).type === "snapshot") snapshots++;
+    });
+  });
+  page.on("request", req => {
+    if (new URL(req.url()).pathname === "/api/state") requests.push(req.postDataJSON());
+  });
+  await page.goto(`${worker.origin}/open?${new URLSearchParams(target)}`);
+  await page.locator("article[data-id='card-hero']").waitFor();
+  assert.equal(snapshots, 1);
+  assert.deepEqual(requests.map(r => r.includePreviews), [true], "initial hydration is outside idle");
+  requests.length = 0;
+  for (let tick = 1; tick <= 6; tick++) {
+    // Wait for the mounted app to render each response before advancing the browser clock again.
+    const previous = await page.locator(".proposal-list li").elementHandle();
+    await page.clock.runFor(10_000);
+    await page.waitForFunction(el => !el.isConnected, previous, { timeout: 5000 });
+    assert.equal(requests.length, tick);
+  }
+  assert.ok(requests.every(r => r.includePreviews === false && !r.change));
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].isClosed(), false);
+  t.diagnostic(`Mounted /board: ${snapshots} snapshot, ${requests.length} idle /api/state requests in 60 simulated seconds (initial hydration excluded)`);
 });
 
 test("runnable staging benchmark executes end-to-end against actual built Worker in workerd", { timeout: 60_000 }, async t => {
@@ -1068,10 +1113,8 @@ test("built Worker in workerd: presence reauthorizes recipients (4403), clears d
   wsC2.close();
 });
 
-test("transport client and connectBoard recover sequence gaps/503s, retain events during hydration, retry transient 503 hydration, and refresh EmDash metadata", async () => {
-  // 1. Sequence gap recovery & uncorrelated 503 backoff resync in createBoardTransportClient
-  const sockets = [];
-  class FakeWebSocket extends EventTarget {
+function fakeWebSocketClass(sockets) {
+  return class FakeWebSocket extends EventTarget {
     constructor(url) {
       super();
       this.url = url;
@@ -1092,8 +1135,128 @@ test("transport client and connectBoard recover sequence gaps/503s, retain event
       const data = typeof msg === "string" ? msg : JSON.stringify(msg);
       this.dispatchEvent(Object.assign(new Event("message"), { data }));
     }
-  }
+  };
+}
 
+async function startRetryClient(options = {}) {
+  const sockets = [];
+  const timers = new Map();
+  let polls = 0;
+  const client = createBoardTransportClient({
+    mode: "auto",
+    wsUrl: "ws://127.0.0.1/api/ws",
+    WebSocketCtor: fakeWebSocketClass(sockets),
+    keepaliveIntervalMs: 0,
+    random: () => 1,
+    setTimer(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimer(fn) { timers.delete(fn); },
+    poll() { polls++; },
+    ...options,
+  });
+  client.start();
+  await Promise.resolve(); // Fake socket opens in a microtask.
+  return {
+    client, sockets, timers,
+    get polls() { return polls; },
+    get ws() { return sockets.at(-1); },
+    async tick(ms) {
+      assert.deepEqual([...timers.values()], [ms]);
+      const [fn] = timers.keys();
+      timers.delete(fn);
+      fn();
+      await Promise.resolve();
+    },
+  };
+}
+
+test("auto counts open then 1006 before sync and falls back to 650ms polling", async () => {
+  const h = await startRetryClient();
+  h.ws.close(1006);
+  await h.tick(250);
+  h.ws.close(1006);
+  assert.equal(h.client.activeTransport, "polling");
+  assert.equal(h.polls, 1);
+  await Promise.resolve();
+  await h.tick(650);
+  assert.equal(h.polls, 2);
+  assert.equal(h.sockets.length, 2);
+  h.client.stop();
+  assert.equal(h.timers.size, 0);
+});
+
+test("WebSocket-only pre-sync retries back off across five open/1006 cycles", async () => {
+  const h = await startRetryClient({ mode: "websocket" });
+  for (const delay of [250, 500, 1000, 2000, 4000]) {
+    h.ws.close(1006);
+    await h.tick(delay);
+  }
+  assert.equal(h.sockets.length, 6);
+  assert.equal(h.polls, 0);
+  h.client.stop();
+});
+
+test("pre-sync retries back off until a usable snapshot or contiguous reconnect replay", async () => {
+  const h = await startRetryClient({ maxWsFailuresBeforeFallback: 3 });
+  h.ws.emit("pong");
+  h.ws.emit({ type: "presence", people: [] });
+  h.ws.emit({ type: "snapshot", seq: -1, cards: [] });
+  h.ws.emit({ type: "snapshot", seq: 0 });
+  h.ws.emit({ type: "snapshot", seq: 0, cards: [null] });
+  h.ws.emit({ type: "replay", fromSeq: 0, latestSeq: 0, events: [] });
+  h.ws.close(1006);
+  await h.tick(250);
+  assert.equal(h.client.stats.hasSyncedOnce, false);
+  assert.deepEqual(h.ws.sent, []);
+  h.ws.close(1006);
+  await h.tick(500);
+  h.ws.emit({ type: "snapshot", seq: 0, cards: [] });
+  h.ws.close(1006);
+  await h.tick(250);
+  assert.deepEqual(h.ws.sent, [JSON.stringify({ type: "sync", sinceSeq: 0 })]);
+  h.ws.emit({ type: "replay", fromSeq: 0, latestSeq: 2, events: [{ seq: 2 }] });
+  h.ws.close(1006);
+  await h.tick(500);
+  assert.equal(h.client.lastSeq, 0);
+  const move = { seq: 1, payload: { card: { id: "card-hero", x: 10, y: 20, version: 1 } } };
+  h.ws.emit({ type: "replay", fromSeq: 0, latestSeq: 1, events: [move] });
+  assert.equal(h.client.lastSeq, 1);
+  h.ws.close(1006);
+  await h.tick(250);
+  assert.deepEqual(h.ws.sent, [JSON.stringify({ type: "sync", sinceSeq: 1 })]);
+  h.ws.emit({ type: "replay", fromSeq: 1, latestSeq: 1, events: [] });
+
+  // The healthy socket disconnects, then three consecutive reconnects fail before sync.
+  for (const delay of [250, 500, 1000]) {
+    h.ws.close(1006);
+    await h.tick(delay);
+  }
+  h.ws.close(1006);
+  assert.equal(h.client.activeTransport, "polling");
+  assert.equal(h.polls, 1);
+  h.client.stop();
+});
+
+test("pre-sync revocation is terminal even at the auto fallback threshold", async () => {
+  for (const code of [4401, 4403, 4409, "ACCESS_REVOKED", "BOARD_SCOPE_MISMATCH"]) {
+    const h = await startRetryClient();
+    h.ws.close(1006);
+    await h.tick(250);
+    if (typeof code === "number") h.ws.close(code);
+    else h.ws.emit({ type: "error", code });
+    h.client.resume();
+    h.client.start();
+    await h.client.pollNow();
+    assert.equal(h.client.state, "revoked");
+    assert.equal(h.polls, 0);
+    assert.equal(h.sockets.length, 2);
+    assert.equal(h.timers.size, 0);
+  }
+});
+
+test("transport client and connectBoard recover sequence gaps/503s, retain events during hydration, retry transient 503 hydration, and refresh EmDash metadata", async () => {
+  // 1. Sequence gap recovery & uncorrelated 503 backoff resync in createBoardTransportClient
+  const sockets = [];
+  const FakeWebSocket = fakeWebSocketClass(sockets);
   const applied = [];
   const client = createBoardTransportClient({
     mode: "websocket",

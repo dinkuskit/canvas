@@ -1202,9 +1202,10 @@ export function createBoardTransportClient({
   let activeTransport = mode === "polling" ? "polling" : "websocket";
   let socket = null;
   let hasSyncedOnce = false;
+  let syncedThisSocket = false;
   let lastSeq = null;
   let reconnectAttempt = 0;
-  let consecutiveOpenFailures = 0;
+  let consecutiveSyncFailures = 0;
   let reconnectTimer = null;
   let keepaliveTimer = null;
   let pollTimer = null;
@@ -1285,6 +1286,21 @@ export function createBoardTransportClient({
     return { ok: true, bytes };
   }
 
+  function validCards(cards) {
+    return Array.isArray(cards) && cards.every(card => typeof card?.id === "string" && card.id.length > 0);
+  }
+
+  // An upgrade alone does not establish usable board state on this socket.
+  function markSynced() {
+    syncedThisSocket = true;
+    hasSyncedOnce = true;
+    consecutiveSyncFailures = 0;
+    reconnectAttempt = 0;
+    resyncInFlight = false;
+    syncRetryAttempt = 0;
+    if (syncRetryTimer !== null) { clearTimer(syncRetryTimer); syncRetryTimer = null; }
+  }
+
   function handleIncoming(raw) {
     if (state === "stopped" || state === "revoked") return;
     if (raw === pongMessage) { pongsReceived++; return; }
@@ -1296,34 +1312,26 @@ export function createBoardTransportClient({
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "pong") { pongsReceived++; return; }
     if (msg.type === "snapshot") {
-      hasSyncedOnce = true;
-      resyncInFlight = false;
-      syncRetryAttempt = 0;
-      if (syncRetryTimer !== null) { clearTimer(syncRetryTimer); syncRetryTimer = null; }
-      if (Number.isInteger(msg.seq) && msg.seq >= 0) lastSeq = msg.seq;
+      if (!Number.isSafeInteger(msg.seq) || msg.seq < 0 || !validCards(msg.cards)) return;
+      lastSeq = msg.seq;
+      markSynced();
       onSnapshot(msg);
       return;
     }
     if (msg.type === "replay") {
-      hasSyncedOnce = true;
-      resyncInFlight = false;
-      syncRetryAttempt = 0;
-      if (syncRetryTimer !== null) { clearTimer(syncRetryTimer); syncRetryTimer = null; }
-      const prevSeq = lastSeq;
-      if (Array.isArray(msg.events)) {
-        for (const ev of msg.events) {
-          if (Number.isInteger(ev?.seq)) {
-            if (lastSeq !== null && ev.seq <= lastSeq) continue;
-            lastSeq = ev.seq;
-          }
-          onEvent(ev, { replayed: true });
-        }
+      // A replay needs a baseline. Validate the entire range before advancing the cursor.
+      const { fromSeq, latestSeq, events } = msg;
+      if (!hasSyncedOnce || !Number.isSafeInteger(fromSeq) || fromSeq < 0 || fromSeq > lastSeq ||
+          !Number.isSafeInteger(latestSeq) || latestSeq < lastSeq ||
+          (msg.cards !== undefined && !validCards(msg.cards)) ||
+          !Array.isArray(events) || events.length !== latestSeq - fromSeq ||
+          !events.every((ev, i) => ev?.seq === fromSeq + i + 1)) return;
+      for (const ev of events) {
+        if (ev.seq <= lastSeq) continue;
+        lastSeq = ev.seq;
+        onEvent(ev, { replayed: true });
       }
-      if (Number.isInteger(msg.latestSeq) && msg.latestSeq >= 0) {
-        if (msg.fromSeq === undefined || prevSeq === null || msg.fromSeq <= prevSeq) {
-          lastSeq = Math.max(lastSeq ?? 0, msg.latestSeq);
-        }
-      }
+      markSynced();
       onReplay(msg);
       return;
     }
@@ -1409,6 +1417,15 @@ export function createBoardTransportClient({
     reconnectTimer = setTimer(() => { reconnectTimer = null; openWebSocket(); }, delayMs);
   }
 
+  function recordSyncFailure(reason) {
+    consecutiveSyncFailures++;
+    if (mode === "auto" && consecutiveSyncFailures >= maxWsFailuresBeforeFallback) {
+      startPolling(reason);
+      return true;
+    }
+    return false;
+  }
+
   function openWebSocket() {
     if (state === "stopped" || state === "revoked" || paused) return;
     if (typeof WebSocketCtor !== "function") {
@@ -1423,22 +1440,16 @@ export function createBoardTransportClient({
 
     let ws;
     try { ws = new WebSocketCtor(url); } catch {
-      consecutiveOpenFailures++;
-      if (mode === "auto" && consecutiveOpenFailures >= maxWsFailuresBeforeFallback) {
-        startPolling("websocket_construct_failed");
-        return;
-      }
-      scheduleReconnect();
+      if (!recordSyncFailure("websocket_construct_failed")) scheduleReconnect();
       return;
     }
     socket = ws;
+    syncedThisSocket = false;
     let opened = false;
 
     ws.addEventListener("open", () => {
       if (socket !== ws || state === "stopped" || state === "revoked") return;
       opened = true;
-      reconnectAttempt = 0;
-      consecutiveOpenFailures = 0;
       resyncInFlight = false;
       syncRetryAttempt = 0;
       if (syncRetryTimer !== null) { clearTimer(syncRetryTimer); syncRetryTimer = null; }
@@ -1469,13 +1480,7 @@ export function createBoardTransportClient({
         revoke({ code, reason, status: code === 4409 ? 409 : 403 });
         return;
       }
-      if (!opened) {
-        consecutiveOpenFailures++;
-        if (mode === "auto" && consecutiveOpenFailures >= maxWsFailuresBeforeFallback) {
-          startPolling("websocket_upgrade_failed");
-          return;
-        }
-      }
+      if (!syncedThisSocket && recordSyncFailure(opened ? "websocket_sync_failed" : "websocket_upgrade_failed")) return;
       if (paused) { setStatus("paused", { closeCode: code }); return; }
       scheduleReconnect(code);
     });
@@ -1516,7 +1521,6 @@ export function createBoardTransportClient({
       scheduleKeepalive();
       return;
     }
-    reconnectAttempt = 0;
     openWebSocket();
   }
 
