@@ -44,7 +44,7 @@ function validateResourceRef(resource, storeId) {
   };
 }
 
-function normalizePlacement(raw, storeId) {
+function normalizePlacement(raw, storeId, defaultSlot) {
   if (!raw || typeof raw !== "object") throw new Error("Invalid placement");
   const placementId = raw.placementId ?? raw.id;
   if (typeof placementId !== "string" || !PLACEMENT_ID_RE.test(placementId)) {
@@ -78,6 +78,7 @@ function normalizePlacement(raw, storeId) {
     };
   }
   const revisionId = raw.revisionId ?? resource?.revision;
+  const slot = Number.isInteger(raw.slot) && raw.slot >= 0 ? raw.slot : defaultSlot;
   return {
     id: placementId,
     placementId,
@@ -93,6 +94,7 @@ function normalizePlacement(raw, storeId) {
     ...(raw.original !== undefined && { original: raw.original }),
     ...(resource !== undefined && { resource }),
     ...(forkedFrom !== undefined && { forkedFrom }),
+    ...(slot !== undefined && { slot }),
   };
 }
 
@@ -130,17 +132,32 @@ async function scanLegacyKeys(positions, placementScope) {
   return byOption;
 }
 
-async function readLegacyPlacement(positions, placementScope, ids, optionId, legacyCache) {
-  if (ids.length === 2) {
-    const exactKey = JSON.stringify([...placementScope, ...ids, optionId]);
-    const exact = await positions.getVersioned(exactKey);
-    if (exact) return exact;
-  }
+async function inspectLegacyPlacement(positions, placementScope, ids, optionId, legacyCache) {
   if (!legacyCache.index) {
     legacyCache.index = await scanLegacyKeys(positions, placementScope);
   }
-  const candidates = legacyCache.index.get(optionId);
-  if (!candidates?.length) return null;
+  const candidates = legacyCache.index.get(optionId) ?? [];
+  const exactKey = ids.length === 2 ? JSON.stringify([...placementScope, ...ids, optionId]) : null;
+  const exactCandidate = exactKey ? candidates.find(c => c.key === exactKey) : null;
+  const hasMultipleLegacyPairs = candidates.length > 1;
+  // When multiple distinct legacy ordered-pair rows coexist for the same
+  // (scope, optionId), preserve each existing pair's independent row so a move
+  // or removal in AB never overwrites or hides AC's pre-existing layout.
+  if (exactCandidate && hasMultipleLegacyPairs) {
+    return {
+      isolatedKey: exactKey,
+      row: await positions.getVersioned(exactKey),
+    };
+  }
+  if (exactCandidate) {
+    return {
+      isolatedKey: null,
+      row: await positions.getVersioned(exactKey),
+    };
+  }
+  if (!candidates.length) {
+    return { isolatedKey: null, row: null };
+  }
   const idSet = new Set(ids);
   let chosen = null;
   for (const candidate of candidates) {
@@ -148,7 +165,10 @@ async function readLegacyPlacement(positions, placementScope, ids, optionId, leg
     if (idSet.has(partner)) chosen = candidate;
   }
   chosen ??= candidates[candidates.length - 1];
-  return positions.getVersioned(chosen.key);
+  return {
+    isolatedKey: null,
+    row: await positions.getVersioned(chosen.key),
+  };
 }
 
 // Experimental, one coordinator per comparison. Supports 0 (safe empty state)
@@ -209,36 +229,52 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
     const legacyCache = { index: null };
     for (const [index, option] of options.entries()) {
       const pid = placementIds[index];
-      const key = boardStorageKey(resolvedBoardId, pid);
-      let row = await positions.getVersioned(key);
-      let legacyRow = null;
-      if (row === null && explicitBoardId === undefined) {
-        legacyRow = await readLegacyPlacement(positions, placementScope, ids, option.id, legacyCache);
+      const canonicalKey = boardStorageKey(resolvedBoardId, pid);
+      let row = await positions.getVersioned(canonicalKey);
+      let legacy = { isolatedKey: null, row: null };
+      if (explicitBoardId === undefined) {
+        if (row === null || ids.length === 2) {
+          legacy = await inspectLegacyPlacement(positions, placementScope, ids, option.id, legacyCache);
+        }
       }
-      let effectiveRow = row ?? legacyRow;
+      const isolatedKey = legacy.isolatedKey;
+      let effectiveRow = isolatedKey ? legacy.row : (row ?? legacy.row);
       if (change && pid === change.id) {
         const { x, y, version, remove } = change;
         if (remove !== true && ![x, y].every(validCoord)) {
           throw new Error("Invalid position");
         }
         const point = remove === true ? { removed: true } : { x, y };
-        if (row !== null) {
+        if (isolatedKey) {
+          conflict = legacy.row?.value.removed || version !== (legacy.row?.revision ?? null) ||
+            !(await positions.compareAndSet(isolatedKey, version, point)).applied;
+          effectiveRow = await positions.getVersioned(isolatedKey);
+        } else if (row !== null) {
           conflict = row.value.removed || version !== row.revision ||
-            !(await positions.compareAndSet(key, version, point)).applied;
-        } else if (legacyRow !== null) {
-          conflict = legacyRow.value.removed || version !== legacyRow.revision ||
-            !(await positions.compareAndSet(key, null, point)).applied;
+            !(await positions.compareAndSet(canonicalKey, version, point)).applied;
+          row = await positions.getVersioned(canonicalKey);
+          effectiveRow = row;
+        } else if (legacy.row !== null) {
+          conflict = legacy.row.value.removed || version !== legacy.row.revision ||
+            !(await positions.compareAndSet(canonicalKey, null, point)).applied;
+          row = await positions.getVersioned(canonicalKey);
+          effectiveRow = row ?? legacy.row;
         } else {
           conflict = version !== null ||
-            !(await positions.compareAndSet(key, null, point)).applied;
+            !(await positions.compareAndSet(canonicalKey, null, point)).applied;
+          row = await positions.getVersioned(canonicalKey);
+          effectiveRow = row;
         }
-        row = await positions.getVersioned(key);
-        effectiveRow = row ?? legacyRow;
       }
       if (!effectiveRow?.value.removed) {
+        const slot = Number.isInteger(option.slot) && option.slot >= 0 ? option.slot : index;
+        const identity = option.placementId !== undefined && option.placementId !== option.id
+          ? { id: pid, placementId: pid, optionId: option.id }
+          : {};
         cards.push({
           ...option,
-          ...(effectiveRow?.value ?? defaultPosition(index)),
+          ...identity,
+          ...(effectiveRow?.value ?? defaultPosition(slot)),
           version: effectiveRow?.revision ?? null,
         });
       }
@@ -267,6 +303,7 @@ export function board({
   items = [],
   resolveAccess,
   forkDesign,
+  validatePlacement,
   now = Date.now,
 }) {
   if (typeof storeId !== "string" || !ID_RE.test(storeId) ||
@@ -275,7 +312,7 @@ export function board({
       !Array.isArray(items) || items.length > MAX_PLACEMENTS) {
     throw new Error("Invalid board");
   }
-  const initialPlacements = items.map(item => normalizePlacement(item, storeId));
+  const initialPlacements = items.map((item, idx) => normalizePlacement(item, storeId, idx));
   if (new Set(initialPlacements.map(p => p.placementId)).size !== initialPlacements.length) {
     throw new Error("Duplicate placement");
   }
@@ -284,6 +321,15 @@ export function board({
   const manifests = new PluginStorageRepository(db, "dinkus-canvas", "boards", []);
   const positions = new PluginStorageRepository(db, "dinkus-canvas", "placements", []);
   const present = new Map();
+
+  function nextSlotFor(placements) {
+    let maxSlot = -1;
+    for (let i = 0; i < placements.length; i++) {
+      const slot = Number.isInteger(placements[i].slot) ? placements[i].slot : i;
+      if (slot > maxSlot) maxSlot = slot;
+    }
+    return maxSlot + 1;
+  }
 
   async function sync(member, change) {
     const user = await member(db);
@@ -305,7 +351,7 @@ export function board({
       const { op } = change;
       if (op === "add") {
         if (placements.length >= MAX_PLACEMENTS) throw new Error("Invalid change");
-        const nextItem = normalizePlacement(change.item, storeId);
+        const nextItem = normalizePlacement(change.item, storeId, nextSlotFor(placements));
         if (change.x !== undefined || change.y !== undefined) {
           if (![change.x, change.y].every(validCoord)) throw new Error("Invalid position");
         }
@@ -313,6 +359,7 @@ export function board({
         if (placements.some(p => p.placementId === nextItem.placementId) || existingPos?.value.removed) {
           throw new Error("Duplicate placement");
         }
+        if (typeof validatePlacement === "function") await validatePlacement(nextItem);
         const nextManifest = {
           v: 2,
           boardId,
@@ -340,12 +387,15 @@ export function board({
         const { order } = change;
         const activeIds = [];
         const tombstoned = [];
-        for (const p of placements) {
+        const slotted = placements.map((p, idx) => (
+          Number.isInteger(p.slot) && p.slot >= 0 ? p : { ...p, slot: idx }
+        ));
+        for (const p of slotted) {
           const pos = await positions.getVersioned(boardStorageKey(resolvedBoardId, p.placementId));
           if (pos?.value.removed) tombstoned.push(p);
           else activeIds.push(p.placementId);
         }
-        const allIds = placements.map(p => p.placementId);
+        const allIds = slotted.map(p => p.placementId);
         const matchesAll = Array.isArray(order) && order.length === allIds.length &&
           new Set(order).size === allIds.length && order.every(id => allIds.includes(id));
         const matchesActive = Array.isArray(order) && order.length === activeIds.length &&
@@ -353,7 +403,7 @@ export function board({
         if (!matchesAll && !matchesActive) {
           throw new Error("Invalid order");
         }
-        const byId = new Map(placements.map(p => [p.placementId, p]));
+        const byId = new Map(slotted.map(p => [p.placementId, p]));
         const nextPlacements = matchesAll
           ? order.map(id => byId.get(id))
           : [...order.map(id => byId.get(id)), ...tombstoned];
@@ -372,6 +422,9 @@ export function board({
         boardVersion = manifestRow?.revision ?? null;
       } else if (op === "duplicate" || op === "fork") {
         if (placements.length >= MAX_PLACEMENTS) throw new Error("Invalid change");
+        if (op === "fork" && typeof forkDesign !== "function") {
+          throw new Error("Fork unsupported");
+        }
         const source = placements.find(p => p.placementId === change.sourceId);
         if (!source) throw new Error("Unknown placement");
         const sourcePos = await positions.getVersioned(boardStorageKey(resolvedBoardId, source.placementId));
@@ -389,28 +442,25 @@ export function board({
           conflict = true;
         } else {
           let nextItem;
+          const nextSlot = nextSlotFor(placements);
           if (op === "duplicate") {
-            const { forkedFrom: _drop, ...copyBase } = source;
+            const { forkedFrom: _drop, slot: _slot, ...copyBase } = source;
             nextItem = normalizePlacement({
               ...copyBase,
               id: newId,
               placementId: newId,
               label: change.label ?? source.label,
-            }, storeId);
+            }, storeId, nextSlot);
           } else {
-            const forked = typeof forkDesign === "function"
-              ? await forkDesign({ source: structuredClone(source), user, db, placementId: newId })
-              : { designId: "design-" + crypto.randomUUID().slice(0, 12) };
+            const forked = await forkDesign({ source: structuredClone(source), user, db, placementId: newId });
             if (!forked || typeof forked.designId !== "string" || !BOARD_ID_RE.test(forked.designId) ||
                 forked.designId === source.designId) {
               throw new Error("Invalid fork");
             }
-            const nextRevision = forked.revisionId ?? source.revisionId;
-            const nextResource = forked.resource ?? (source.resource
-              ? { ...source.resource, id: forked.designId, ...(nextRevision && { revision: nextRevision }) }
-              : undefined);
+            const nextRevision = forked.revisionId ?? (forked.resource ? forked.resource.revision : undefined);
+            const { slot: _slot, resource: _sourceResource, ...forkBase } = source;
             nextItem = normalizePlacement({
-              ...source,
+              ...forkBase,
               id: newId,
               placementId: newId,
               designId: forked.designId,
@@ -418,14 +468,15 @@ export function board({
               label: change.label ?? forked.label ?? `${source.label} (Fork)`,
               by: forked.by ?? user.name ?? source.by,
               previewKey: forked.previewKey ?? forked.designId,
-              resource: nextResource,
+              ...(forked.resource !== undefined && { resource: forked.resource }),
               forkedFrom: {
                 placementId: source.placementId,
                 designId: source.designId,
                 revisionId: source.revisionId ?? null,
               },
-            }, storeId);
+            }, storeId, nextSlot);
           }
+          if (typeof validatePlacement === "function") await validatePlacement(nextItem);
           const nextManifest = {
             v: 2,
             boardId,
@@ -471,9 +522,11 @@ export function board({
         row = await positions.getVersioned(key);
       }
       if (!row?.value.removed) {
+        const { slot, ...publicItem } = item;
+        const effectiveSlot = Number.isInteger(slot) && slot >= 0 ? slot : index;
         cards.push({
-          ...item,
-          ...(row?.value ?? defaultPosition(index)),
+          ...publicItem,
+          ...(row?.value ?? defaultPosition(effectiveSlot)),
           version: row?.revision ?? null,
         });
       }

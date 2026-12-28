@@ -211,7 +211,7 @@ test("multi-page overview grid, personal viewport isolation, compare any two, ke
   await mobile.keyboard.press("Escape");
   await mobile.waitForFunction(() => !document.querySelector(".board").classList.contains("focused"));
 
-  // Mobile bottom tabs: Focus -> Chat -> Overview all preserve zero horizontal overflow
+  // Mobile bottom tabs: Focus -> Chat -> Overview -> Chat -> Focus preserve bounds and measure real visible canvas
   await mobile.locator('[data-tab="focus"]').tap();
   await mobile.locator(".board.focused").waitFor();
   await assertNoMobileOverflow();
@@ -221,6 +221,17 @@ test("multi-page overview grid, personal viewport isolation, compare any two, ke
   await mobile.locator('[data-tab="overview"]').tap();
   await mobile.waitForFunction(() => !document.querySelector(".board").classList.contains("focused"));
   await assertNoMobileOverflow();
+  const overviewZoomAfterChat = parseInt(await mobile.locator("output").textContent(), 10);
+  assert.ok(overviewZoomAfterChat > 20, `expected real overview zoom after leaving Chat, got ${overviewZoomAfterChat}%`);
+  await mobile.locator('[data-tab="chat"]').tap();
+  await mobile.locator(".chat-drawer").waitFor({ state: "visible" });
+  await mobile.locator('[data-tab="focus"]').tap();
+  await mobile.locator(".board.focused").waitFor();
+  const focusZoomAfterChat = parseInt(await mobile.locator("output").textContent(), 10);
+  assert.ok(focusZoomAfterChat >= 60, `expected real focus zoom after leaving Chat, got ${focusZoomAfterChat}%`);
+  const focusedBox = await mobile.locator("article.focused-card").boundingBox();
+  assert.ok(focusedBox && focusedBox.x >= 0 && focusedBox.x + focusedBox.width <= 391,
+    `expected focused card centered in 390px viewport, got ${JSON.stringify(focusedBox)}`);
 
   await desktop.context().close();
   await mobile.context().close();

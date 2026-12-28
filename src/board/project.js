@@ -15,7 +15,8 @@ async function checksum(value) {
 }
 
 function previewFor(previews, item) {
-  const candidates = [item.previewKey, item.id, item.designId].filter(k => typeof k === "string");
+  if (!previews || typeof previews !== "object") return undefined;
+  const candidates = [item.previewKey, item.placementId, item.id, item.designId].filter(k => typeof k === "string");
   for (const key of candidates) {
     if (Object.hasOwn(previews, key) && typeof previews[key] === "string" && previews[key].trim()) {
       return previews[key];
@@ -26,6 +27,7 @@ function previewFor(previews, item) {
 
 function snapshot({ resource, block, base, field, boardId, options }, previews) {
   if (!Array.isArray(options)) throw new Error("Invalid comparison");
+  const documents = {};
   const choices = options.map(item => {
     const { id, headline, value, text, label, by, target, placementId, designId, revisionId, page, route, group, kind, forkedFrom } = item;
     const html = previewFor(previews, item);
@@ -50,12 +52,9 @@ function snapshot({ resource, block, base, field, boardId, options }, previews) 
         ...(Object.hasOwn(target, "blockVersion") && { blockVersion }),
       };
     }
+    documents[choice.placementId ?? choice.id] = html;
     return choice;
   });
-  const documents = Object.fromEntries(choices.map(item => {
-    const key = item.placementId ?? item.id;
-    return [key, previewFor(previews, item)];
-  }));
   return {
     v: 1,
     pair: {
@@ -118,8 +117,8 @@ export function projectComparison({ db, projectId, resource, workspace, member, 
       db, storeId: ref.storeId, entryId: ref.id, blockKey: pair.block,
       field: pair.field, actor: () => user,
     }).open(ref);
-    if (typeof id !== "string" || !/^[A-Za-z0-9_:-]{1,128}$/.test(id)) return null;
-    const choice = pair.options.find(item => (item.placementId ?? item.id) === id || item.id === id);
+    if (typeof id !== "string" || !/^[a-z0-9-]{1,64}$/.test(id)) return null;
+    const choice = pair.options.find(item => item.id === id);
     if (!choice) return null;
     const text = optionText(choice);
     const limit = fieldLimit(view.blockType, view.field);
@@ -143,7 +142,9 @@ export function projectComparison({ db, projectId, resource, workspace, member, 
         member: req => editor(req, pair),
         preview: card => {
           const id = typeof card === "string" ? card : (card.placementId ?? card.id);
-          const doc = Object.hasOwn(documents, id) ? documents[id] : documents[card?.id];
+          const doc = Object.hasOwn(documents, id)
+            ? documents[id]
+            : (card?.optionId && Object.hasOwn(documents, card.optionId) ? documents[card.optionId] : documents[card?.id]);
           if (typeof doc !== "string" || !doc.trim()) throw new Error("Comparison unavailable");
           return policy + doc.replace(/^<!doctype html>/i, "");
         },

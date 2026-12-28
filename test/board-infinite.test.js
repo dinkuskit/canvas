@@ -441,3 +441,158 @@ test("infinite board: empty state, add, reorder, duplicate designId, fork new de
   httpAllowed = false;
   assert.equal((await post()).status, 403);
 });
+
+test("review regressions: isolated coexisting legacy pairs, unsupported/unrenderable forks, previewKey snapshots, stable reorder defaults, and separate placement/option IDs", async t => {
+  const { db, connect, user, page } = await store(t);
+  const mira = () => ({ ...user, name: "Mira" });
+  const basePair = await alternatives(connect, page);
+  const storage = new PluginStorageRepository(db, "dinkus-canvas", "placements", []);
+
+  // 1. Coexisting legacy AB and AC comparisons stay independent across move and remove
+  const legacyScope = ["demo", page.id, basePair.resource.revision];
+  await storage.put(JSON.stringify([...legacyScope, "a", "b", "a"]), { x: 120, y: 80 });
+  await storage.put(JSON.stringify([...legacyScope, "a", "c", "a"]), { x: 300, y: 200 });
+  const optA = { id: "a", label: "Variant A", by: "Mira", headline: "Midnight Sale A" };
+  const optB = { id: "b", label: "Variant B", by: "Jon", headline: "Midnight Sale B" };
+  const optC = { id: "c", label: "Variant C", by: "Sora", headline: "Midnight Sale C" };
+  const syncAB = comparison({ db, pair: { ...basePair, options: [optA, optB] } });
+  const syncAC = comparison({ db, pair: { ...basePair, options: [optA, optC] } });
+  const abInit = await syncAB(mira);
+  const acInit = await syncAC(mira);
+  assert.equal(abInit.cards.find(c => c.id === "a").x, 120);
+  assert.equal(acInit.cards.find(c => c.id === "a").x, 300);
+  const abMoved = await syncAB(mira, { id: "a", version: abInit.cards.find(c => c.id === "a").version, x: 150, y: 90 });
+  assert.equal(abMoved.conflict, false);
+  assert.equal((await syncAC(mira)).cards.find(c => c.id === "a").x, 300);
+  assert.equal((await syncAC(mira)).cards.find(c => c.id === "a").y, 200);
+  const abRemoved = await syncAB(mira, { id: "a", version: abMoved.cards.find(c => c.id === "a").version, remove: true });
+  assert.equal(abRemoved.conflict, false);
+  assert.equal(abRemoved.cards.some(c => c.id === "a"), false);
+  const acAfterAbRemove = await syncAC(mira);
+  assert.equal(acAfterAbRemove.cards.find(c => c.id === "a").x, 300);
+  assert.equal(acAfterAbRemove.cards.find(c => c.id === "a").y, 200);
+
+  // 2. Unsupported or unrenderable forks fail closed (400) without poisoning storage
+  const noForkSession = board({
+    db, storeId: "demo", boardId: "no-fork-board",
+    items: [{ placementId: "p1", designId: "d1", label: "Home", by: "Mira" }],
+  });
+  const nfInit = await noForkSession(mira);
+  await assert.rejects(
+    noForkSession(mira, { op: "fork", boardVersion: nfInit.boardVersion, sourceId: "p1", placementId: "p2" }),
+    /Fork unsupported/,
+  );
+  const origin = "https://board.example";
+  const staticHost = boardHost({
+    origin, db, storeId: "demo", boardId: "static-preview-board",
+    items: [{
+      placementId: "p1", designId: "d1", label: "Home", by: "Mira",
+      resource: { v: 1, storeId: "demo", owner: "canvas", kind: "design", id: "d1", revision: "r1" },
+    }],
+    previews: { d1: "<h1>Home</h1>" },
+    member: () => mira(),
+  });
+  const postTo = (handler, change) => handler(new Request(origin + "/board", {
+    method: "POST",
+    headers: { origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ includePreviews: true, change }),
+  }));
+  const stInit = await (await postTo(staticHost)).json();
+  assert.equal((await postTo(staticHost, { op: "fork", boardVersion: stInit.boardVersion, sourceId: "p1", placementId: "p2" })).status, 400);
+  assert.equal((await postTo(staticHost)).status, 200);
+
+  // Fork returning a designId with no preview document is rejected before manifest commit
+  const missingPreviewForkHost = boardHost({
+    origin, db, storeId: "demo", boardId: "missing-preview-fork",
+    items: [{ placementId: "p1", designId: "d1", label: "Home", by: "Mira" }],
+    previews: { d1: "<h1>Home</h1>" },
+    forkDesign: () => ({ designId: "d-unrendered" }),
+    member: () => mira(),
+  });
+  const mpInit = await (await postTo(missingPreviewForkHost)).json();
+  assert.equal((await postTo(missingPreviewForkHost, { op: "fork", boardVersion: mpInit.boardVersion, sourceId: "p1", placementId: "p2" })).status, 400);
+  const mpAfter = await postTo(missingPreviewForkHost);
+  assert.equal(mpAfter.status, 200);
+  assert.equal((await mpAfter.json()).cards.length, 1);
+
+  // 3. Reordering untouched placements preserves their default coordinates
+  const stableBoard = board({
+    db, storeId: "demo", boardId: "stable-defaults",
+    items: [
+      { placementId: "slot-a", designId: "d-a", label: "Card A", by: "Mira" },
+      { placementId: "slot-b", designId: "d-b", label: "Card B", by: "Jon" },
+    ],
+  });
+  const beforeOrder = await stableBoard(mira);
+  assert.equal(beforeOrder.cards[0].x, 0);
+  assert.equal(beforeOrder.cards[1].x, 520);
+  const afterOrder = await stableBoard(mira, {
+    op: "reorder",
+    boardVersion: beforeOrder.boardVersion,
+    order: ["slot-b", "slot-a"],
+  });
+  assert.equal(afterOrder.conflict, false);
+  assert.deepEqual(
+    afterOrder.cards.map(({ id, x, y }) => ({ id, x, y })),
+    [
+      { id: "slot-b", x: 520, y: 0 },
+      { id: "slot-a", x: 0, y: 0 },
+    ],
+  );
+
+  // 4 & 5. projectBoard saves previewKey-resolved HTML and keeps placementId vs optionId clean for canvas.reviewOption/save
+  const view = await connect().open();
+  const target = {
+    design: view.resource, base: view.base, blockKey: view.blockKey,
+    blockType: view.blockType, blockVersion: view.blockVersion,
+    field: view.field, before: view.value,
+  };
+  const ws = projects(db, () => true, async ref => !!(await connect().open(ref)));
+  const projectId = await ws.create("Separate placement and option IDs");
+  const pairWithKeys = {
+    resource: view.resource,
+    base: view.base,
+    block: view.blockKey,
+    options: [
+      { id: "weekend", placementId: "home-slot-a", previewKey: "render-weekend", label: "Slot A", by: "Mira", headline: "Made for the weekend", target },
+      { id: "weekend", placementId: "home-slot-b", previewKey: "render-weekend", label: "Slot B", by: "Mira", headline: "Made for the weekend", target },
+    ],
+  };
+  const req = change => new Request(origin, {
+    method: "POST",
+    headers: { origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ includePreviews: true, change }),
+  });
+  const directSync = comparison({ db, pair: pairWithKeys, projectId });
+  const directState = await directSync(mira);
+  assert.deepEqual(directState.cards.map(c => ({ id: c.id, optionId: c.optionId })), [
+    { id: "home-slot-a", optionId: "weekend" },
+    { id: "home-slot-b", optionId: "weekend" },
+  ]);
+  const directMoved = await directSync(mira, { id: "home-slot-a", version: null, x: 95, y: 45 });
+  assert.equal(directMoved.conflict, false);
+  assert.equal(directMoved.cards.find(c => c.id === "home-slot-a").x, 95);
+  assert.equal(directMoved.cards.find(c => c.id === "home-slot-b").x, 520);
+
+  const pb = projectBoard({
+    origin, db, projectId, resource: view.resource,
+    workspace: () => ws, member: () => mira(),
+  });
+  await pb.save(req(), pairWithKeys, { "render-weekend": "<h1>Weekend Preview</h1>" });
+  const reopenedPb = await projectBoard({
+    origin, db, projectId, resource: view.resource,
+    workspace: () => ws, member: () => mira(),
+  }).handle(req());
+  assert.equal(reopenedPb.status, 200);
+  const pbState = await reopenedPb.json();
+  assert.equal(pbState.cards.length, 2);
+  assert.equal(pbState.cards[0].id, "home-slot-a");
+  assert.equal(pbState.cards[0].optionId, "weekend");
+  assert.ok(pbState.cards[0].preview.includes("<h1>Weekend Preview</h1>"));
+  // option() resolves by optionId ("weekend"), rejects placementId ("home-slot-a"), and feeds canvas.reviewOption + save
+  assert.equal(await pb.option(req(), "home-slot-a"), null);
+  const editor = connect({ resolveOption: id => pb.option(req(), id) });
+  const review = await editor.reviewOption(view.base, pbState.cards[0].optionId);
+  const savedDraft = await editor.save(review);
+  assert.equal((await connect().open(savedDraft)).headline, "Made for the weekend");
+});

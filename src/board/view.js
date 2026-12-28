@@ -417,10 +417,14 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   };
   tabOverview.onclick = () => {
     viewport.panelOpen = false;
+    viewport.activeTab = "overview";
+    syncChrome();
     enterOverview(false);
   };
   tabFocus.onclick = () => {
     viewport.panelOpen = false;
+    viewport.activeTab = "focus";
+    syncChrome();
     const targetId = viewport.focusedCardId ?? cards[0]?.id;
     if (targetId) focusCard(targetId, false);
   };
@@ -525,7 +529,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       preview.onclick = async () => {
         preview.disabled = true;
         try {
-          if (await onPreview(card.id) === false) preview.textContent = "Retry preview";
+          if (await onPreview(card.optionId ?? card.id) === false) preview.textContent = "Retry preview";
         } catch {
           preview.textContent = "Retry preview";
         } finally {

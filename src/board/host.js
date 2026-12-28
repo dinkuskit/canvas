@@ -19,7 +19,7 @@ function makePreviewLookup(previews, requiredKeys = []) {
   return card => {
     const candidates = typeof card === "string"
       ? [card]
-      : [card.previewKey, card.placementId, card.id, card.designId].filter(k => typeof k === "string");
+      : [card.previewKey, card.placementId, card.id, card.optionId, card.designId].filter(k => typeof k === "string");
     for (const key of candidates) {
       const doc = map.get(key);
       if (typeof doc === "string" && doc) return doc;
@@ -39,15 +39,24 @@ export function boardHost(options) {
       ? pair.options.map(option => option.previewKey ?? option.placementId ?? option.id)
       : [];
     const preview = makePreviewLookup(previews, requiredKeys);
-    const active = { sync, member, preview, allowMutations: false };
+    const active = { sync, member, preview, allowMutations: false, allowFork: false };
     return transport(origin, () => active);
   }
-  const sync = board({ db, storeId, boardId, projectId, title, items, resolveAccess, forkDesign });
   const requiredKeys = Array.isArray(items)
     ? items.map(item => item.previewKey ?? item.designId ?? item.placementId ?? item.id)
     : [];
   const preview = makePreviewLookup(previews, requiredKeys);
-  const active = { sync, member, preview, allowMutations: true };
+  const validatePlacement = item => {
+    try {
+      preview(item);
+    } catch {
+      throw new Error("Invalid fork");
+    }
+  };
+  const sync = board({
+    db, storeId, boardId, projectId, title, items, resolveAccess, forkDesign, validatePlacement,
+  });
+  const active = { sync, member, preview, allowMutations: true, allowFork: typeof forkDesign === "function" };
   return transport(origin, () => active);
 }
 
@@ -72,9 +81,10 @@ const badRequestErrors = new Set([
   "Invalid order",
   "Duplicate placement",
   "Invalid fork",
+  "Fork unsupported",
 ]);
 
-function validChange(change, allowMutations) {
+function validChange(change, allowMutations, allowFork) {
   if (change === undefined) return true;
   if (!change || typeof change !== "object") return false;
   if (Object.hasOwn(change, "op")) {
@@ -86,6 +96,7 @@ function validChange(change, allowMutations) {
         Object.keys(change).every(key => ["op", "boardVersion", "order"].includes(key));
     }
     if (op === "duplicate" || op === "fork") {
+      if (op === "fork" && !allowFork) return false;
       return Object.hasOwn(change, "boardVersion") &&
         typeof change.sourceId === "string" && typeof change.placementId === "string" &&
         (change.label === undefined || typeof change.label === "string") &&
@@ -108,7 +119,7 @@ function projectCard(card, includePreviews, preview) {
     y: card.y,
     preview: includePreviews ? preview(card) : undefined,
   };
-  for (const field of ["placementId", "designId", "revisionId", "page", "route", "group", "kind", "resource", "forkedFrom", "original"]) {
+  for (const field of ["placementId", "optionId", "designId", "revisionId", "page", "route", "group", "kind", "resource", "forkedFrom", "original"]) {
     if (card[field] !== undefined) projected[field] = card[field];
   }
   return projected;
@@ -132,7 +143,7 @@ function transport(origin, resolve) {
     if (typeof includePreviews !== "boolean") return deny(400);
     try {
       const resolved = await resolve(request);
-      if (!validChange(change, Boolean(resolved.allowMutations))) return deny(400);
+      if (!validChange(change, Boolean(resolved.allowMutations), Boolean(resolved.allowFork))) return deny(400);
       const state = await resolved.sync(db => resolved.member(request, db), change);
       const cards = state.cards.map(card => projectCard(card, includePreviews, resolved.preview));
       return Response.json({ ...state, cards }, { headers });
