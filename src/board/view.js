@@ -2,6 +2,8 @@ const CARD_W = 480;
 const CARD_H = 408;
 const MIN_PREVIEW_WIDTH = 64;
 const PREVIEW_OVERSCAN = 240;
+const NEIGHBOR_DELAY = 50;
+const MAX_SPARE_PREVIEWS = 8;
 
 function compatKey(card) {
   return card.group ?? card.page ?? card.resource?.id ?? null;
@@ -132,13 +134,24 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   let drag, busy, stopped, initialized, conflict, saved;
   let cards = [];
   let jumpIndex = 0;
+  let size = null;
+
+  // Reading main's box after DOM writes forces a synchronous reflow. Each camera
+  // action measures once before writing; resize events arrive too late to rely on.
+  function viewSize() {
+    return size ??= { width: main.clientWidth, height: main.clientHeight };
+  }
+
+  function invalidateSize() {
+    size = null;
+  }
 
   function shouldMountPreview(card) {
     if (!card.preview) return false;
     if (viewport.mode === "compare") return comparePairIds.has(card.id);
     if (viewport.mode === "focus" && viewport.focusedCardId === card.id) return true;
-    const vw = main.clientWidth;
-    const vh = main.clientHeight;
+    const vw = viewSize().width;
+    const vh = viewSize().height;
     if (vw <= 0 || vh <= 0 || viewport.scale * CARD_W < MIN_PREVIEW_WIDTH) return false;
     const left = card.x * viewport.scale + viewport.left;
     const top = card.y * viewport.scale + viewport.top;
@@ -149,45 +162,118 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       bottom >= -overscan && top <= vh + overscan;
   }
 
-  function syncPreviews() {
+  const loaded = new WeakSet();
+  function setPreview(frame, card) {
+    loaded.delete(frame);
+    frame.onload = () => {
+      loaded.add(frame);
+      frame.style.visibility = "";
+    };
+    frame.title = card.label;
+    frame.srcdoc = card.preview;
+  }
+
+  // Hand a departing sandboxed frame to the next card instead of rebuilding its
+  // browsing context. It stays invisible until the new document has loaded so
+  // the previous design never shows under another card.
+  function reusePreview(frame, slot, card) {
+    frame.style.visibility = "hidden";
+    slot.moveBefore(frame, null);
+    setPreview(frame, card);
+  }
+
+  // A focus switch loads the focused preview first. Partly visible neighbours
+  // follow once the switch settles, and rapid switching skips them entirely.
+  let settle;
+  function syncPreviews(focusFirst = false) {
+    clearTimeout(settle);
+    if (focusFirst) settle = setTimeout(() => syncPreviews(), NEIGHBOR_DELAY);
+    const mounts = [];
+    const spare = [];
+    const moved = new Set();
     for (const card of cards) {
-      const node = nodes.get(card.id);
-      if (!node) continue;
-      const slot = node.querySelector(".preview-slot");
-      if (!slot) continue;
-      const existing = slot.firstElementChild;
+      const view = nodes.get(card.id);
+      if (!view) continue;
+      const existing = view.slot.firstElementChild;
       if (shouldMountPreview(card)) {
-        if (!existing) {
-          const frame = document.createElement("iframe");
-          frame.setAttribute("sandbox", "");
-          frame.inert = true;
-          frame.title = card.label;
-          frame.srcdoc = card.preview;
-          slot.append(frame);
-        } else if (existing.srcdoc !== card.preview) {
-          existing.title = card.label;
-          existing.srcdoc = card.preview;
+        if (existing) {
+          if (existing.srcdoc !== card.preview) setPreview(existing, card);
+        } else if (!focusFirst || card.id === viewport.focusedCardId) {
+          mounts.push([view.slot, card]);
         }
       } else if (existing) {
-        existing.remove();
+        spare.push(existing);
       }
+    }
+    // A frame still loading could reveal its old document late, so only loaded
+    // frames are handed over.
+    const reusable = typeof plane.moveBefore === "function" ? spare.filter(frame => loaded.has(frame)) : [];
+    for (const [slot, card] of mounts) {
+      const departing = reusable.pop();
+      if (departing) {
+        reusePreview(departing, slot, card);
+        moved.add(departing);
+        continue;
+      }
+      const frame = document.createElement("iframe");
+      frame.setAttribute("sandbox", "");
+      frame.inert = true;
+      setPreview(frame, card);
+      slot.append(frame);
+    }
+    // During a switch, a few departing frames wait offscreen for the neighbours.
+    const idle = spare.filter(frame => !moved.has(frame));
+    for (const frame of focusFirst ? idle.slice(MAX_SPARE_PREVIEWS) : idle) frame.remove();
+  }
+
+  // Writes are skipped when the card already has the requested position.
+  function place(view, point) {
+    if (view.x === point.x && view.y === point.y) return;
+    view.x = point.x;
+    view.y = point.y;
+    view.node.style.transform = `translate(${point.x}px,${point.y}px)`;
+    view.node.dataset.x = String(Math.round(point.x));
+    view.node.dataset.y = String(Math.round(point.y));
+  }
+
+  function setHidden(view, hidden) {
+    if (view.hidden === hidden) return;
+    view.hidden = hidden;
+    view.node.hidden = hidden;
+  }
+
+  function syncCard(view, { focused, selected, selectable, multi }) {
+    if (view.focused !== focused) {
+      view.focused = focused;
+      view.node.classList.toggle("focused-card", focused);
+      view.focusBtn.ariaPressed = String(focused);
+    }
+    if (view.selected !== selected) {
+      view.selected = selected;
+      view.selectBtn.ariaPressed = String(selected);
+      view.selectBtn.textContent = selected ? "Selected" : "Select";
+    }
+    if (view.selectable !== selectable) {
+      view.selectable = selectable;
+      view.selectBtn.hidden = !selectable;
+    }
+    if (view.multi !== multi) {
+      view.multi = multi;
+      view.focusBtn.hidden = !multi;
     }
   }
 
-  function place(node, card) {
-    node.style.transform = `translate(${card.x}px,${card.y}px)`;
-    node.dataset.x = String(Math.round(card.x));
-    node.dataset.y = String(Math.round(card.y));
-  }
-
-  function camera() {
+  function camera(focusFirst = false) {
     plane.style.transform = `translate(${viewport.left}px,${viewport.top}px) scale(${viewport.scale})`;
     main.style.backgroundPosition = `${viewport.left}px ${viewport.top}px`;
     output.textContent = Math.round(viewport.scale * 100) + "%";
-    syncPreviews();
+    syncPreviews(focusFirst);
   }
 
-  function zoom(amount, x = main.clientWidth / 2, y = main.clientHeight / 2, dx = 0, dy = 0) {
+  function zoom(amount, x, y, dx = 0, dy = 0) {
+    invalidateSize();
+    x ??= viewSize().width / 2;
+    y ??= viewSize().height / 2;
     const floor = Math.min(.2, viewport.scale);
     const next = Math.max(floor, Math.min(2, viewport.scale * amount));
     viewport.left = x + dx - (x - viewport.left) * next / viewport.scale;
@@ -216,8 +302,15 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     return [];
   }
 
+  let chromeKey = "";
   function syncChrome() {
     const multi = isMultiPageSet(cards, options);
+    // Only these toggles change the space main receives.
+    const key = `${multi}|${viewport.panelOpen}|${viewport.activeTab === "chat"}`;
+    if (key !== chromeKey) {
+      chromeKey = key;
+      invalidateSize();
+    }
     root.classList.toggle("multipage", multi);
     root.classList.toggle("comparing", viewport.mode === "compare");
     root.classList.toggle("focused", viewport.mode === "focus");
@@ -237,26 +330,20 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     tabChat.ariaPressed = String(viewport.activeTab === "chat");
     tabFocus.disabled = cards.length === 0;
     for (const card of cards) {
-      const node = nodes.get(card.id);
-      if (!node) continue;
-      node.classList.toggle("focused-card", viewport.mode === "focus" && viewport.focusedCardId === card.id);
-      const selectBtn = node.querySelector('[data-action="select"]');
-      if (selectBtn) {
-        selectBtn.hidden = cards.length <= 2;
-        const selected = viewport.compareIds.includes(card.id);
-        selectBtn.ariaPressed = String(selected);
-        selectBtn.textContent = selected ? "Selected" : "Select";
-      }
-      const focusBtn = node.querySelector('[data-action="focus"]');
-      if (focusBtn) {
-        focusBtn.hidden = !multi;
-        focusBtn.ariaPressed = String(viewport.mode === "focus" && viewport.focusedCardId === card.id);
-      }
+      const view = nodes.get(card.id);
+      if (!view) continue;
+      syncCard(view, {
+        focused: viewport.mode === "focus" && viewport.focusedCardId === card.id,
+        selected: viewport.compareIds.includes(card.id),
+        selectable: cards.length > 2,
+        multi,
+      });
     }
   }
 
   function layout(sync = true) {
-    const stacked = main.clientWidth < 760;
+    if (sync) invalidateSize();
+    const stacked = viewSize().width < 760;
     const comparing = viewport.mode === "compare";
     if (comparing) {
       const pair = resolveComparePair();
@@ -266,18 +353,17 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       } else {
         comparePairIds = new Set(pair.map(c => c.id));
         for (const card of cards) {
-          const node = nodes.get(card.id);
-          if (!node) continue;
-          node.hidden = !comparePairIds.has(card.id);
+          const view = nodes.get(card.id);
+          if (view) setHidden(view, !comparePairIds.has(card.id));
         }
         for (const [i, card] of pair.entries()) {
           place(nodes.get(card.id), { x: stacked ? 0 : i * 520, y: stacked ? i * 432 : 0 });
         }
         const width = stacked ? CARD_W : 1000;
         const height = stacked ? 840 : CARD_H;
-        viewport.scale = Math.min(1, (main.clientWidth - 24) / width, (main.clientHeight - 24) / height);
-        viewport.left = (main.clientWidth - width * viewport.scale) / 2;
-        viewport.top = (main.clientHeight - height * viewport.scale) / 2;
+        viewport.scale = Math.min(1, (viewSize().width - 24) / width, (viewSize().height - 24) / height);
+        viewport.left = (viewSize().width - width * viewport.scale) / 2;
+        viewport.top = (viewSize().height - height * viewport.scale) / 2;
         syncChrome();
         camera();
         return;
@@ -285,17 +371,18 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     }
     comparePairIds = new Set();
     for (const card of cards) {
-      const node = nodes.get(card.id);
-      if (!node) continue;
-      node.hidden = false;
-      place(node, card);
+      const view = nodes.get(card.id);
+      if (!view) continue;
+      setHidden(view, false);
+      place(view, card);
     }
     syncChrome();
     if (sync) syncPreviews();
   }
 
   function revealCanvas(nextTab) {
-    if (viewport.activeTab === "chat" || (viewport.panelOpen && main.clientWidth === 0)) {
+    invalidateSize();
+    if (viewport.activeTab === "chat" || (viewport.panelOpen && viewSize().width === 0)) {
       viewport.panelOpen = false;
       viewport.activeTab = nextTab;
       syncChrome();
@@ -321,18 +408,19 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     const maxY = Math.max(...cards.map(c => c.y + CARD_H));
     const spanW = Math.max(CARD_W, maxX - minX);
     const spanH = Math.max(CARD_H, maxY - minY);
-    const padX = Math.min(36, main.clientWidth * 0.08);
-    const padY = Math.min(36, main.clientHeight * 0.08);
-    const availW = Math.max(1, main.clientWidth - padX);
-    const availH = Math.max(1, main.clientHeight - padY);
+    const padX = Math.min(36, viewSize().width * 0.08);
+    const padY = Math.min(36, viewSize().height * 0.08);
+    const availW = Math.max(1, viewSize().width - padX);
+    const availH = Math.max(1, viewSize().height - padY);
     viewport.scale = Math.min(1, availW / spanW, availH / spanH);
-    viewport.left = (main.clientWidth - spanW * viewport.scale) / 2 - minX * viewport.scale;
-    viewport.top = (main.clientHeight - spanH * viewport.scale) / 2 - minY * viewport.scale;
+    viewport.left = (viewSize().width - spanW * viewport.scale) / 2 - minX * viewport.scale;
+    viewport.top = (viewSize().height - spanH * viewport.scale) / 2 - minY * viewport.scale;
     layout(false);
     camera();
   }
 
   function reset() {
+    invalidateSize();
     viewport.mode = "overview";
     viewport.focusedCardId = null;
     viewport.activeTab = "overview";
@@ -340,10 +428,10 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       return fitAll();
     }
     const first = cards[0] ?? { x: 0, y: 0 };
-    const width = main.clientWidth < 760 || cards.length <= 1 ? CARD_W : 1000;
-    viewport.scale = Math.min(1, (main.clientWidth - 36) / width);
-    viewport.left = (main.clientWidth - width * viewport.scale) / 2 - first.x * viewport.scale;
-    viewport.top = (main.clientHeight - CARD_H * viewport.scale) / 2 - first.y * viewport.scale;
+    const width = viewSize().width < 760 || cards.length <= 1 ? CARD_W : 1000;
+    viewport.scale = Math.min(1, (viewSize().width - 36) / width);
+    viewport.left = (viewSize().width - width * viewport.scale) / 2 - first.x * viewport.scale;
+    viewport.top = (viewSize().height - CARD_H * viewport.scale) / 2 - first.y * viewport.scale;
     layout(false);
     camera();
   }
@@ -355,13 +443,13 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     viewport.mode = "focus";
     viewport.focusedCardId = card.id;
     viewport.activeTab = "focus";
-    const pad = main.clientWidth < 760 ? 20 : 48;
-    viewport.scale = Math.max(.25, Math.min(1.25, (main.clientWidth - pad) / CARD_W, (main.clientHeight - pad) / CARD_H));
-    viewport.left = (main.clientWidth - CARD_W * viewport.scale) / 2 - card.x * viewport.scale;
-    viewport.top = (main.clientHeight - CARD_H * viewport.scale) / 2 - card.y * viewport.scale;
+    const pad = viewSize().width < 760 ? 20 : 48;
+    viewport.scale = Math.max(.25, Math.min(1.25, (viewSize().width - pad) / CARD_W, (viewSize().height - pad) / CARD_H));
+    viewport.left = (viewSize().width - CARD_W * viewport.scale) / 2 - card.x * viewport.scale;
+    viewport.top = (viewSize().height - CARD_H * viewport.scale) / 2 - card.y * viewport.scale;
     layout(false);
-    camera();
-    if (focusDom) nodes.get(card.id)?.focus();
+    camera(true);
+    if (focusDom) nodes.get(card.id)?.node.focus();
   }
 
   function enterOverview(focusButton = false) {
@@ -370,6 +458,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     if (focusButton) jumpBtn.focus();
   }
 
+  let jumpKey = "";
   function renderJumpOptions() {
     const query = jumpSearch.value.trim().toLowerCase();
     const entries = [{ id: "__overview__", label: "Overview", meta: `${cards.length} design${cards.length === 1 ? "" : "s"}` }];
@@ -388,6 +477,16 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       entries.shift();
     }
     jumpIndex = Math.max(0, Math.min(jumpIndex, entries.length - 1));
+    // Reuse the rows when the same destinations are listed again.
+    const key = JSON.stringify(entries);
+    if (key === jumpKey) {
+      for (const [i, li] of [...jumpList.children].entries()) {
+        const selected = String(i === jumpIndex);
+        if (li.ariaSelected !== selected) li.ariaSelected = selected;
+      }
+      return;
+    }
+    jumpKey = key;
     jumpList.replaceChildren();
     for (const [i, entry] of entries.entries()) {
       const li = document.createElement("li");
@@ -472,8 +571,9 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     syncChrome();
   };
   chatBtn.onclick = () => {
+    invalidateSize();
     viewport.panelOpen = !viewport.panelOpen;
-    if (viewport.panelOpen && main.clientWidth < 760) viewport.activeTab = "chat";
+    if (viewport.panelOpen && viewSize().width < 760) viewport.activeTab = "chat";
     else if (!viewport.panelOpen && viewport.activeTab === "chat") viewport.activeTab = "overview";
     syncChrome();
   };
@@ -597,7 +697,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       };
       node.querySelector(".card-head").append(preview);
     }
-    nodes.set(card.id, node);
+    nodes.set(card.id, { node, slot: node.querySelector(".preview-slot"), selectBtn, focusBtn, removeBtn: remove, hidden: false });
     plane.append(node);
   }
 
@@ -619,11 +719,11 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       cards = state.cards;
       saved = state.saved;
       if (state.title && !options.title) titleEl.textContent = state.title;
-      for (const [id, node] of nodes) {
+      for (const [id, view] of nodes) {
         if (cards.some(card => card.id === id)) {
-          node.querySelector('[data-action="remove"]').disabled = false;
+          view.removeBtn.disabled = false;
         } else {
-          node.remove();
+          view.node.remove();
           nodes.delete(id);
         }
       }
@@ -635,7 +735,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       for (const card of cards) {
         if (!nodes.has(card.id)) create(card, state.original);
         if (onPreview) {
-          const previewBtn = nodes.get(card.id).querySelector(".preview-option");
+          const previewBtn = nodes.get(card.id).node.querySelector(".preview-option");
           if (previewBtn) previewBtn.hidden = state.current === false;
         }
       }
@@ -761,14 +861,14 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     main.setPointerCapture(event.pointerId);
     if (pointers.size === 2) {
       // A second finger takes over the camera. Never commit the tentative drag.
-      if (drag?.card) place(drag.node, drag.card);
+      if (drag?.card) place(drag.view, drag.card);
       drag = { pinch: span() };
       return;
     }
     const node = event.target.closest("article");
     const panning = viewport.panMode || viewport.spacePan || viewport.mode === "compare";
-    const card = !panning && cards.find(item => nodes.get(item.id) === node);
-    drag = { node, card, x: event.clientX, y: event.clientY, left: viewport.left, top: viewport.top };
+    const card = !panning && cards.find(item => nodes.get(item.id)?.node === node);
+    drag = { view: card && nodes.get(card.id), card, x: event.clientX, y: event.clientY, left: viewport.left, top: viewport.top };
   };
   main.onpointermove = event => {
     if (!pointers.has(event.pointerId)) return;
@@ -788,7 +888,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     } else {
       const { id, version, x, y } = drag.card;
       drag.change = { id, version, x: x + dx / viewport.scale, y: y + dy / viewport.scale };
-      place(drag.node, drag.change);
+      place(drag.view, drag.change);
     }
   };
   main.onpointercancel = main.onlostpointercapture = event => {
@@ -805,7 +905,9 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     drag = null;
     if (change) submit(change);
   };
+  window.addEventListener("resize", invalidateSize);
   const resize = new ResizeObserver(() => {
+    invalidateSize();
     if (initialized && !drag && viewport.mode === "compare") layout();
   });
   resize.observe(main);
@@ -814,12 +916,14 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   return () => {
     stopped = true;
     waiting.length = 0;
+    clearTimeout(settle);
     resize.disconnect();
     clearInterval(timer);
     document.removeEventListener("keydown", onDocumentKeyDown);
     document.removeEventListener("keyup", onDocumentKeyUp);
     document.removeEventListener("pointerdown", onDocumentPointerDown);
     window.removeEventListener("blur", onWindowBlur);
+    window.removeEventListener("resize", invalidateSize);
     root.replaceChildren();
   };
 }
