@@ -1,15 +1,26 @@
 name: Release
 
-# Publishes @dinkuskit/canvas to npm via OIDC Trusted Publishing (zero static
-# npm token secret). Uses a hardened 2-job split: pack verifies tests, TLA+
-# models, isolated consumer import, and SHA-512 SRI before publish runs with
-# id-token: write.
+# Publishes @dinkuskit/canvas to npm via OIDC Trusted Publishing and
+# dinkus-canvas to the EmDash Registry via GitHub OIDC + Sigstore build
+# provenance (zero static npm or ATProto secrets).
+#
+# Uses a hardened build-once / least-privilege split:
+# - pack (contents: read): verifies fail-closed gate, root tests, TLA+ models,
+#   plugin tests, npm tarball + isolated consumer smoke test, and the actual
+#   dinkus-canvas Registry archive (identity, capabilities, files, 120 KiB soft
+#   headroom, upstream hard limits).
+# - publish (contents: read, id-token: write): publishes verified npm tarball.
+# - publish-registry (contents: read, id-token: write, attestations: write):
+#   attests and publishes verified dinkus-canvas archive on stable vX.Y.Z tags
+#   and verifies the published PDS record, blob, and identity.
 #
 # Triggers:
-# - Push of tag `vX.Y.Z` (stable -> --tag latest) or `vX.Y.Z-beta.N` (beta -> --tag beta)
+# - Push of tag `vX.Y.Z` (stable -> npm --tag latest + EmDash Registry dinkus-canvas)
+#   or `vX.Y.Z-beta.N` (beta -> npm --tag beta; EmDash Registry stable listing skipped)
 # - workflow_dispatch:
-#     - action=dry-run: tests, models, packs, and verifies without starting OIDC publish
-#     - action=retry-publish (on a v*.*.* tag ref): idempotently retries OIDC publish
+#     - action=dry-run: verifies npm and plugin archives without starting OIDC publish
+#     - action=retry-publish (on a v*.*.* tag ref): idempotently retries publish after
+#       partial success while failing closed on conflicting immutable artifacts
 
 on:
   push:
@@ -29,16 +40,16 @@ on:
 permissions: {}
 
 # Serialize per repository so concurrent version tags cannot race to move shared
-# dist-tags (`latest` / `beta` / `release-X.Y`) backwards.
+# dist-tags (`latest` / `beta` / `release-X.Y`) backwards or race Registry writes.
 concurrency:
   group: release-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
   pack:
-    name: Test, model, pack, and verify @dinkuskit/canvas tarball
+    name: Test, model, pack, and verify npm & EmDash Registry artifacts
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
     outputs:
@@ -47,8 +58,17 @@ jobs:
       release_mode: ${{ steps.gate.outputs.release_mode }}
       planned_dist_tag: ${{ steps.gate.outputs.planned_dist_tag }}
       dry_run: ${{ steps.gate.outputs.dry_run }}
+      publish_npm: ${{ steps.gate.outputs.publish_npm }}
+      publish_registry: ${{ steps.gate.outputs.publish_registry }}
       tarball_name: ${{ steps.pack.outputs.tarball_name }}
       tarball_sri: ${{ steps.pack.outputs.tarball_sri }}
+      plugin_slug: ${{ steps.plugin_bundle.outputs.plugin_slug }}
+      plugin_version: ${{ steps.plugin_bundle.outputs.plugin_version }}
+      plugin_publisher_did: ${{ steps.plugin_bundle.outputs.plugin_publisher_did }}
+      plugin_bundle_name: ${{ steps.plugin_bundle.outputs.plugin_bundle_name }}
+      plugin_bundle_size: ${{ steps.plugin_bundle.outputs.plugin_bundle_size }}
+      plugin_bundle_sha256: ${{ steps.plugin_bundle.outputs.plugin_bundle_sha256 }}
+      plugin_bundle_multihash: ${{ steps.plugin_bundle.outputs.plugin_bundle_multihash }}
       node_version: ${{ steps.toolchain.outputs.node_version }}
     steps:
       - name: Checkout repository
@@ -57,71 +77,16 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Fail-closed release gate (event, visibility, tag, strict SemVer)
+      - name: Fail-closed release gate (event, visibility, repo, tag, SemVer, alignment)
         id: gate
         env:
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_ACTION: ${{ inputs.action || '' }}
+          GITHUB_REPOSITORY_VAL: ${{ github.repository }}
           REPO_VISIBILITY: ${{ github.event.repository.visibility }}
           GITHUB_REF_VAL: ${{ github.ref }}
           GITHUB_SHA_VAL: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          node --input-type=module - <<'NODE'
-          import { execFileSync } from "node:child_process";
-          import fs from "node:fs";
-
-          const eventName = process.env.EVENT_NAME || "";
-          const action = process.env.DISPATCH_ACTION || "";
-          const visibility = process.env.REPO_VISIBILITY || "";
-          const ref = process.env.GITHUB_REF_VAL || "";
-          const sha = process.env.GITHUB_SHA_VAL || "";
-
-          if (eventName !== "push" && eventName !== "workflow_dispatch") {
-            throw new Error(`Unsupported trigger event "${eventName}"; expected push or workflow_dispatch.`);
-          }
-          const isDryRun = eventName === "workflow_dispatch" && action === "dry-run";
-          if (!isDryRun && visibility !== "public") {
-            throw new Error(`Repository visibility is "${visibility}"; npm OIDC Trusted Publishing requires a public repository.`);
-          }
-
-          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-          let version = "";
-          if (ref.startsWith("refs/tags/v")) {
-            version = ref.slice("refs/tags/v".length);
-            const tagCommit = execFileSync("git", ["rev-parse", "--verify", `${ref}^{commit}`], { encoding: "utf8" }).trim();
-            const headCommit = execFileSync("git", ["rev-parse", "--verify", "HEAD"], { encoding: "utf8" }).trim();
-            if (tagCommit !== sha || headCommit !== sha) {
-              throw new Error(`Tag commit mismatch: tag=${tagCommit}, head=${headCommit}, github.sha=${sha}`);
-            }
-          } else if (isDryRun) {
-            version = String(pkg.version || "");
-          } else {
-            throw new Error(`Publish requires a v*.*.* tag ref; got "${ref}".`);
-          }
-
-          const isCanonicalStable = /^\d+\.\d+\.\d+$/.test(version);
-          const isCanonicalBeta = /^\d+\.\d+\.\d+-beta\.\d+$/.test(version);
-          if (!isCanonicalStable && !isCanonicalBeta) {
-            throw new Error(`Expected canonical X.Y.Z or X.Y.Z-beta.N SemVer; got "${version}".`);
-          }
-          if (pkg.version !== version) {
-            throw new Error(`package.json version (${pkg.version}) != target version (${version}).`);
-          }
-
-          const releaseMode = isCanonicalBeta ? "beta" : "stable";
-          const plannedTag = releaseMode === "beta" ? "beta" : "latest";
-          fs.appendFileSync(
-            process.env.GITHUB_OUTPUT,
-            [
-              `target_version=${version}`,
-              `release_mode=${releaseMode}`,
-              `planned_dist_tag=${plannedTag}`,
-              `dry_run=${isDryRun ? "true" : "false"}`,
-            ].join("\n") + "\n",
-          );
-          console.log(`Gate passed: ref=${ref} version=${version} mode=${releaseMode} dry_run=${isDryRun}`);
-          NODE
+        run: node plugin/scripts/release-gate.mjs
 
       - name: Read the template-store HomeOpener and seed
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -180,13 +145,16 @@ jobs:
           echo "node_version=${NODE_VER}" >> "$GITHUB_OUTPUT"
           echo "Toolchain verified: node=${NODE_VER}, npm=${NPM_VER}"
 
-      - name: Install dependencies (clean lockfile)
-        run: npm ci --ignore-scripts
+      - name: Install root and plugin dependencies (clean lockfiles, ignore-scripts)
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          (cd plugin && npm ci --ignore-scripts)
 
       - name: Install Playwright Chromium
         run: node_modules/.bin/playwright install --with-deps chromium
 
-      - name: Run unit, browser, and local D1 tests
+      - name: Run root unit, browser, and local D1 tests
         run: npm test
 
       - name: Check TLA+ invariants
@@ -197,6 +165,10 @@ jobs:
           curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o "$TLA2TOOLS_JAR"
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $TLA2TOOLS_JAR" | sha256sum --check --strict
           bin/model
+
+      - name: Run Canvas EmDash plugin typecheck, build, and browser tests
+        working-directory: plugin
+        run: npm test
 
       - name: Pack once with npm and verify tarball manifest, exports, and SHA-512 SRI
         id: pack
@@ -289,7 +261,7 @@ jobs:
           console.log(`Verified tarball ${filename} (${bytes.length} B, ${entries.size} files) SRI=${sri}`);
           NODE
 
-      - name: Smoke-test packed tarball in an isolated consumer project
+      - name: Smoke-test packed npm tarball in an isolated consumer project
         env:
           TARBALL_PATH: ${{ runner.temp }}/canvas-pack/${{ steps.pack.outputs.tarball_name }}
         run: |
@@ -302,11 +274,31 @@ jobs:
           npm --prefix "$CONSUMER_DIR" install --no-audit --no-fund --ignore-scripts "$TARBALL_PATH"
           node "$CONSUMER_DIR/consumer.mjs"
 
-      - name: Upload verified tarball artifact
+      - name: Bundle dinkus-canvas once and validate Registry archive (identity, capabilities, 120 KiB headroom, upstream limits)
+        id: plugin_bundle
+        env:
+          PLUGIN_TARGET_VERSION: ${{ steps.gate.outputs.plugin_target_version }}
+          BUNDLE_DIR: ${{ runner.temp }}/canvas-plugin-bundle
+        run: |
+          set -euo pipefail
+          node plugin/scripts/bundle-and-verify.mjs \
+            --plugin-dir plugin \
+            --out-dir "$BUNDLE_DIR" \
+            --expected-version "$PLUGIN_TARGET_VERSION"
+
+      - name: Upload verified npm tarball artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v7.0.0
         with:
           name: canvas-tarball-${{ steps.pack.outputs.version }}
           path: ${{ runner.temp }}/canvas-pack/${{ steps.pack.outputs.tarball_name }}
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload verified EmDash plugin bundle artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v7.0.0
+        with:
+          name: canvas-plugin-bundle-${{ steps.plugin_bundle.outputs.plugin_version }}
+          path: ${{ runner.temp }}/canvas-plugin-bundle/${{ steps.plugin_bundle.outputs.plugin_bundle_name }}
           retention-days: 1
           if-no-files-found: error
 
@@ -317,17 +309,41 @@ jobs:
           PKG_VERSION: ${{ steps.pack.outputs.version }}
           PLANNED_TAG: ${{ steps.gate.outputs.planned_dist_tag }}
           TARBALL_SRI: ${{ steps.pack.outputs.tarball_sri }}
+          PLUGIN_SLUG: ${{ steps.plugin_bundle.outputs.plugin_slug }}
+          PLUGIN_VERSION: ${{ steps.plugin_bundle.outputs.plugin_version }}
+          PLUGIN_MULTIHASH: ${{ steps.plugin_bundle.outputs.plugin_bundle_multihash }}
+          PLUGIN_SIZE: ${{ steps.plugin_bundle.outputs.plugin_bundle_size }}
+          PLUGIN_LARGEST_FILE: ${{ steps.plugin_bundle.outputs.plugin_largest_file }}
+          PLUGIN_LARGEST_BYTES: ${{ steps.plugin_bundle.outputs.plugin_largest_file_bytes }}
+          PLUGIN_SOFT_HEADROOM: ${{ steps.plugin_bundle.outputs.plugin_soft_headroom_bytes }}
+          VERSION_ALIGNED: ${{ steps.gate.outputs.version_aligned }}
         run: |
           {
-            echo "## npm dry-run verified \`${PKG_NAME}@${PKG_VERSION}\` (planned tag \`${PLANNED_TAG}\`)"
-            echo "- Verified tarball SRI: \`${TARBALL_SRI}\`"
-            echo "- OIDC publish job skipped (\`action=dry-run\`)."
+            echo "## Dry-run verified \`${PKG_NAME}@${PKG_VERSION}\` and \`${PLUGIN_SLUG}@${PLUGIN_VERSION}\`"
+            echo "- npm tarball SRI (planned tag \`${PLANNED_TAG}\`): \`${TARBALL_SRI}\`"
+            echo "- EmDash plugin bundle: \`${PLUGIN_SIZE} B\`, multihash \`${PLUGIN_MULTIHASH}\`"
+            echo "- Largest plugin file: \`${PLUGIN_LARGEST_FILE}\` (${PLUGIN_LARGEST_BYTES} B; ${PLUGIN_SOFT_HEADROOM} B headroom under 120 KiB soft limit)"
+            if [ "${VERSION_ALIGNED}" != "true" ]; then
+              echo "- Note: \`package.json\` (${PKG_VERSION}) and \`plugin/package.json\` (${PLUGIN_VERSION}) differ; align both before tagging \`vX.Y.Z\`."
+            fi
+            echo "- OIDC publish jobs skipped (\`action=dry-run\`)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Note skipped Registry publish on beta tag
+        if: steps.gate.outputs.dry_run == 'false' && steps.gate.outputs.publish_registry == 'false'
+        env:
+          PLUGIN_SLUG: ${{ steps.plugin_bundle.outputs.plugin_slug }}
+          PKG_VERSION: ${{ steps.pack.outputs.version }}
+        run: |
+          {
+            echo "## EmDash Registry publish skipped for beta tag \`v${PKG_VERSION}\`"
+            echo "- \`${PLUGIN_SLUG}\` bundle verified, but beta prereleases are not published to the stable \`${PLUGIN_SLUG}\` listing."
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     name: Publish verified @dinkuskit/canvas tarball to npm (OIDC)
     needs: pack
-    if: needs.pack.outputs.dry_run == 'false'
+    if: needs.pack.outputs.dry_run == 'false' && needs.pack.outputs.publish_npm == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -337,7 +353,13 @@ jobs:
       dist_tag: ${{ steps.publish.outputs.dist_tag }}
       status: ${{ steps.publish.outputs.status }}
     steps:
-      - name: Download verified tarball artifact
+      - name: Checkout release helper scripts
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download verified npm tarball artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: canvas-tarball-${{ needs.pack.outputs.version }}
@@ -358,194 +380,107 @@ jobs:
           PKG_NAME: ${{ needs.pack.outputs.package_name }}
           PKG_VERSION: ${{ needs.pack.outputs.version }}
           RELEASE_MODE: ${{ needs.pack.outputs.release_mode }}
+        run: node plugin/scripts/publish-npm.mjs
+
+  publish-registry:
+    name: Publish verified dinkus-canvas bundle to EmDash Registry (OIDC)
+    needs: pack
+    if: >-
+      needs.pack.outputs.dry_run == 'false' &&
+      needs.pack.outputs.publish_registry == 'true' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.event.repository.visibility == 'public' &&
+      github.repository == 'dinkuskit/canvas' &&
+      github.ref == format('refs/tags/v{0}', needs.pack.outputs.version)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      status: ${{ steps.verify.outputs.status }}
+      release_uri: ${{ steps.verify.outputs.release_uri }}
+      release_cid: ${{ steps.verify.outputs.release_cid }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Node.js (exact version from pack job)
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ needs.pack.outputs.node_version }}
+
+      - name: Download verified EmDash plugin bundle into workspace
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: canvas-plugin-bundle-${{ needs.pack.outputs.plugin_version }}
+          path: .emdash-release
+
+      - name: Re-verify downloaded plugin bundle bytes, checksums, limits, and identity
+        env:
+          PLUGIN_BUNDLE_NAME: ${{ needs.pack.outputs.plugin_bundle_name }}
+          TARGET_VERSION: ${{ needs.pack.outputs.version }}
+          EXPECTED_SHA256: ${{ needs.pack.outputs.plugin_bundle_sha256 }}
+          EXPECTED_MULTIHASH: ${{ needs.pack.outputs.plugin_bundle_multihash }}
+          EXPECTED_SIZE: ${{ needs.pack.outputs.plugin_bundle_size }}
         run: |
           set -euo pipefail
-          node --input-type=module - <<'NODE'
-          import { execFileSync } from "node:child_process";
-          import crypto from "node:crypto";
-          import fs from "node:fs";
-          import path from "node:path";
+          node plugin/scripts/bundle-and-verify.mjs \
+            --plugin-dir plugin \
+            --verify-existing ".emdash-release/${PLUGIN_BUNDLE_NAME}" \
+            --meta-path "${RUNNER_TEMP}/verified-bundle-meta.json" \
+            --expected-version "$TARGET_VERSION" \
+            --expected-sha256 "$EXPECTED_SHA256" \
+            --expected-multihash "$EXPECTED_MULTIHASH" \
+            --expected-size "$EXPECTED_SIZE"
 
-          const tarballPath = path.join(process.env.TARBALL_DIR, process.env.TARBALL_NAME);
-          const expectedSri = process.env.EXPECTED_SRI;
-          const pkgName = process.env.PKG_NAME;
-          const pkgVersion = process.env.PKG_VERSION;
-          const releaseMode = process.env.RELEASE_MODE;
-          const commitSha = process.env.GITHUB_SHA || "";
+      - name: Probe publisher PDS for existing immutable release
+        id: registry-probe
+        run: |
+          set -euo pipefail
+          node plugin/scripts/verify-pds-release.mjs \
+            --mode probe \
+            --meta "${RUNNER_TEMP}/verified-bundle-meta.json"
 
-          // 1. Re-verify npm >= 11.5.1 in the OIDC publish job.
-          const npmVer = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
-          const vm = /^(\d+)\.(\d+)\.(\d+)/.exec(npmVer);
-          if (!vm) throw new Error(`Unable to parse npm version "${npmVer}"`);
-          const [nmaj, nmin, npat] = vm.slice(1).map(Number);
-          if (!(nmaj > 11 || (nmaj === 11 && (nmin > 5 || (nmin === 5 && npat >= 1))))) {
-            throw new Error(`npm ${npmVer} < 11.5.1 required for OIDC Trusted Publishing.`);
-          }
+      - name: Create GitHub build provenance attestation for verified bundle
+        id: attest
+        if: steps.registry-probe.outputs.already_published != 'true'
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: .emdash-release/${{ needs.pack.outputs.plugin_bundle_name }}
 
-          // 2. Re-verify downloaded tarball SHA-512 SRI and embedded manifest.
-          const bytes = fs.readFileSync(tarballPath);
-          const actualSri = `sha512-${crypto.createHash("sha512").update(bytes).digest("base64")}`;
-          if (actualSri !== expectedSri) {
-            throw new Error(`Tarball SRI mismatch: expected ${expectedSri}, got ${actualSri}`);
-          }
-          const packedPkg = JSON.parse(
-            execFileSync("tar", ["-xOzf", tarballPath, "package/package.json"], { encoding: "utf8" }),
-          );
-          if (packedPkg.name !== pkgName || packedPkg.version !== pkgVersion || packedPkg.private === true) {
-            throw new Error(`Tarball manifest mismatch: ${packedPkg.name}@${packedPkg.version}`);
-          }
-          if (!packedPkg.exports || typeof packedPkg.exports !== "object") {
-            throw new Error("Tarball package.json is missing exports");
-          }
+      - name: Publish verified plugin bundle to EmDash Registry via OIDC
+        id: publish-action
+        if: steps.registry-probe.outputs.already_published != 'true'
+        continue-on-error: true
+        uses: emdash-cms/emdash/apps/release-action@85c68031d371fbea8a5404af4a39924f5fa6e81e
+        with:
+          service-url: https://releases.emdashcms.com
+          publisher-did: ${{ needs.pack.outputs.plugin_publisher_did }}
+          bundle-file: .emdash-release/${{ needs.pack.outputs.plugin_bundle_name }}
+          plugin-directory: plugin
+          provenance-file: ${{ steps.attest.outputs.bundle-path }}
+          wait-for-approval: "true"
 
-          // 3. Fail-closed 4-state registry probe with 3 backoff retries.
-          const encodedName = encodeURIComponent(pkgName);
-          const url = `https://registry.npmjs.org/${encodedName}`;
-          let resp;
-          let lastErr;
-          for (let attempt = 1; attempt <= 3; attempt++) {
-            try {
-              resp = await fetch(url, {
-                headers: { Accept: "application/json" },
-                signal: AbortSignal.timeout(15000),
-              });
-              if (resp.status === 200 || resp.status === 404) break;
-              if (resp.status === 429 || resp.status >= 500) {
-                lastErr = new Error(`npm registry HTTP ${resp.status} (attempt ${attempt}/3)`);
-                if (attempt < 3) await new Promise((r) => setTimeout(r, 1500 * attempt));
-                continue;
-              }
-              throw new Error(`npm registry returned non-retryable HTTP ${resp.status} for ${pkgName}`);
-            } catch (err) {
-              lastErr = err;
-              if (attempt < 3) await new Promise((r) => setTimeout(r, 1500 * attempt));
-            }
-          }
-          if (!resp) {
-            throw new Error(`INDETERMINATE registry state for ${pkgName}: ${String(lastErr)}`);
-          }
-          if (resp.status === 404) {
-            throw new Error(
-              `PACKAGE_ABSENT: ${pkgName} does not exist on npmjs.com yet. ` +
-              `OIDC Trusted Publishing requires the package to exist first: run the 1-time bootstrap ` +
-              `(publish a 0.0.0 placeholder with --access public, attach Trusted Publisher for ` +
-              `dinkuskit/canvas workflow release.yml, require 2FA & disallow tokens), ` +
-              `then re-run with action=retry-publish on tag v${pkgVersion}.`,
-            );
-          }
-          if (resp.status !== 200) {
-            throw new Error(`INDETERMINATE registry HTTP ${resp.status} for ${pkgName} after retries.`);
-          }
-
-          const doc = await resp.json();
-          if (!doc || doc.name !== pkgName || typeof doc.versions !== "object") {
-            throw new Error(`INDETERMINATE malformed registry document for ${pkgName}.`);
-          }
-
-          const existing = doc.versions[pkgVersion];
-          if (existing) {
-            if (existing.version !== pkgVersion) {
-              throw new Error(`Registry metadata mismatch for ${pkgName}@${pkgVersion}`);
-            }
-            if (existing.dist?.integrity !== actualSri) {
-              throw new Error(
-                `Refusing idempotent skip: ${pkgName}@${pkgVersion} on npm has dist.integrity=${String(existing.dist?.integrity)}, ` +
-                `expected ${actualSri}.`,
-              );
-            }
-            if (existing.gitHead && commitSha && existing.gitHead !== commitSha) {
-              throw new Error(
-                `Refusing idempotent skip: ${pkgName}@${pkgVersion} on npm has gitHead=${existing.gitHead}, ` +
-                `expected ${commitSha}.`,
-              );
-            }
-            const hasAttestationRecord = Boolean(existing.dist?.attestations?.url);
-            if (!hasAttestationRecord) {
-              throw new Error(
-                `Refusing idempotent skip: ${pkgName}@${pkgVersion} exists on npm without an attestation record.`,
-              );
-            }
-            const tagUsed = releaseMode === "beta" ? "beta" : "latest";
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `status=already-published\n`);
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `dist_tag=${tagUsed}\n`);
-            fs.appendFileSync(
-              process.env.GITHUB_STEP_SUMMARY,
-              `## npm: \`${pkgName}@${pkgVersion}\` already published (tarball integrity matched, attestation record present)\n`,
-            );
-            console.log(`PUBLISHED (tarball integrity matched, attestation record present): ${pkgName}@${pkgVersion}; skipping.`);
-            process.exit(0);
-          }
-
-          // VERSION_ABSENT: choose a monotonic dist-tag so no shared channel (`latest`, `beta`, `release-X.Y`) ever moves backward.
-          const parseSemver = (v) => {
-            const m = /^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$/.exec(v || "");
-            if (!m) return null;
-            return {
-              major: Number(m[1]),
-              minor: Number(m[2]),
-              patch: Number(m[3]),
-              beta: m[4] === undefined ? null : Number(m[4]),
-            };
-          };
-          const compareSemver = (a, b) => {
-            for (const key of ["major", "minor", "patch"]) {
-              if (a[key] !== b[key]) return a[key] - b[key];
-            }
-            if (a.beta === null && b.beta === null) return 0;
-            if (a.beta === null) return 1;
-            if (b.beta === null) return -1;
-            return a.beta - b.beta;
-          };
-          const channelHigherThanIncoming = (channelTag, incomingVer) => {
-            const current = parseSemver(doc["dist-tags"]?.[channelTag]);
-            return Boolean(current && compareSemver(current, incomingVer) > 0);
-          };
-
-          const incoming = parseSemver(pkgVersion);
-          if (!incoming) {
-            throw new Error(`Unable to parse canonical incoming version "${pkgVersion}".`);
-          }
-          const archiveTag = `archive-${pkgVersion.replace(/[^0-9A-Za-z.-]/g, "-")}`;
-
-          let effectiveTag;
-          if (releaseMode === "beta") {
-            if (channelHigherThanIncoming("beta", incoming)) {
-              effectiveTag = archiveTag;
-              console.log(
-                `Preserving higher dist-tag beta=${doc["dist-tags"].beta}; publishing ${pkgVersion} to --tag ${effectiveTag}`,
-              );
-            } else {
-              effectiveTag = "beta";
-            }
-          } else if (channelHigherThanIncoming("latest", incoming)) {
-            const maintTag = `release-${incoming.major}.${incoming.minor}`;
-            if (channelHigherThanIncoming(maintTag, incoming)) {
-              effectiveTag = archiveTag;
-              console.log(
-                `Preserving higher dist-tag ${maintTag}=${doc["dist-tags"][maintTag]}; publishing ${pkgVersion} to --tag ${effectiveTag}`,
-              );
-            } else {
-              effectiveTag = maintTag;
-              console.log(
-                `Preserving higher dist-tag latest=${doc["dist-tags"].latest}; publishing ${pkgVersion} to --tag ${effectiveTag}`,
-              );
-            }
-          } else {
-            effectiveTag = "latest";
-          }
-
-          // 4. Publish the exact verified tarball with lifecycle scripts disabled.
-          console.log(`Publishing ${tarballPath} (${actualSri}) to --tag ${effectiveTag} with npm ${npmVer}...`);
-          execFileSync(
-            "npm",
-            ["publish", tarballPath, "--ignore-scripts", "--provenance", "--access", "public", "--tag", effectiveTag],
-            { stdio: "inherit" },
-          );
-
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, `status=published\n`);
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, `dist_tag=${effectiveTag}\n`);
-          fs.appendFileSync(
-            process.env.GITHUB_STEP_SUMMARY,
-            `## Published \`${pkgName}@${pkgVersion}\` to npm (\`--tag ${effectiveTag}\`)\n- Verified tarball SRI: \`${actualSri}\`\n`,
-          );
-          NODE
+      - name: Verify published PDS release record, blob integrity, identity, and attestation
+        id: verify
+        env:
+          PDS_URL: ${{ steps.registry-probe.outputs.pds_url }}
+          ALREADY_PUBLISHED: ${{ steps.registry-probe.outputs.already_published }}
+          ACTION_OUTCOME: ${{ steps.publish-action.outcome }}
+          ACTION_STATE: ${{ steps.publish-action.outputs.state }}
+          ACTION_REASON_CODE: ${{ steps.publish-action.outputs.reason-code }}
+          ACTION_RELEASE_URI: ${{ steps.publish-action.outputs.release-uri }}
+          EXPECTED_BUILDER: https://github.com/${{ github.workflow_ref }}
+          SIGNER_WORKFLOW: ${{ github.repository }}/.github/workflows/release.yml
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node plugin/scripts/verify-pds-release.mjs \
+            --mode verify \
+            --meta "${RUNNER_TEMP}/verified-bundle-meta.json" \
+            --verify-attestation
