@@ -296,13 +296,14 @@ test("large 30-card board fits entirely inside overview without clamping above t
 
   const browser = await chromium.launch();
   t.after(() => browser.close());
-  const tab = await browser.newPage({ viewport: { width: 1024, height: 760 } });
+  const tab = await browser.newPage({ viewport: { width: 1024, height: 600 } });
   tab.setDefaultTimeout(6000);
   await tab.goto(host.origin + "/mira");
   await tab.getByText("Connected", { exact: true }).waitFor();
   assert.equal(await tab.locator("article").count(), 30);
+  await tab.getByRole("button", { name: "Fit all", exact: true }).click();
   const zoomPct = parseInt(await tab.locator("output").textContent(), 10);
-  assert.ok(zoomPct > 0 && zoomPct < 20, `expected true fit scale below 20% for 30 cards, got ${zoomPct}%`);
+  assert.ok(zoomPct > 0 && zoomPct < 15, `expected true fit scale below 15% for 30 cards in 600px viewport, got ${zoomPct}%`);
   const bounds = await tab.evaluate(() => {
     const mainRect = document.querySelector("main").getBoundingClientRect();
     const firstRect = document.querySelector("article").getBoundingClientRect();

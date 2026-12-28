@@ -638,41 +638,92 @@ test("review regressions: isolated coexisting legacy pairs, unsupported/unrender
   assert.equal(reopenedAdded.cards.length, 2);
   assert.ok(reopenedAdded.cards.find(c => c.id === "cart-1").preview.includes("<h1>Cart</h1>"));
 
-  // 7. Legacy option IDs ("prototype", "constructor") and "__proto__" placementId remain safe via Object.fromEntries/Object.hasOwn/Map
+  // 7. Pre-existing checksummed v:1 stored comparison with legacy option IDs ("prototype", "constructor")
+  //    reopens cleanly in direct boardHost and cold projectBoard.handle, resolves options, and moves placements;
+  //    "__proto__" placementId also round-trips safely via Object.fromEntries/Object.hasOwn/Map.
   const latestView = await connect().open();
   const latestTarget = {
     design: latestView.resource, base: latestView.base, blockKey: latestView.blockKey,
     blockType: latestView.blockType, blockVersion: latestView.blockVersion,
     field: latestView.field, before: latestView.value,
   };
-  const legacyWordProject = await ws.create("Legacy word IDs");
-  const legacyWordBoard = projectBoard({
-    origin, db, projectId: legacyWordProject, resource: latestView.resource,
+  const preUpgradePair = {
+    resource: latestView.resource,
+    block: latestView.blockKey,
+    base: latestView.base,
+    options: [
+      { id: "prototype", headline: "Prototype edition", label: "Prototype", by: "Mira", target: latestTarget },
+      { id: "constructor", headline: "Constructor edition", label: "Constructor", by: "Jon", target: latestTarget },
+    ],
+  };
+  const preUpgradeDocs = {
+    prototype: "<h1>Prototype Preview</h1>",
+    constructor: "<h1>Constructor Preview</h1>",
+  };
+  // Seed pre-upgrade v:1 comparison record + legacy ordered-pair placement directly in storage
+  const preUpgradeProject = await ws.create("Pre-upgrade prototype/constructor");
+  await ws.add(preUpgradeProject, latestView.resource);
+  const comparisonsRepo = new PluginStorageRepository(db, "dinkus-canvas", "comparisons", []);
+  const preUpgradeKey = JSON.stringify(["demo", preUpgradeProject, page.id, latestView.resource.revision]);
+  const preUpgradeData = { v: 1, pair: preUpgradePair, documents: preUpgradeDocs };
+  const preDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([preUpgradeKey, preUpgradeData])));
+  const preChecksum = btoa(String.fromCharCode(...new Uint8Array(preDigest)));
+  await comparisonsRepo.put(preUpgradeKey, { data: preUpgradeData, checksum: preChecksum });
+  const preLegacyScope = ["project", preUpgradeProject, "demo", page.id, latestView.resource.revision];
+  await storage.put(JSON.stringify([...preLegacyScope, "prototype", "constructor", "prototype"]), { x: 120, y: 80 });
+
+  // Direct boardHost opens and moves legacy "prototype"/"constructor" options cleanly
+  const directLegacyHost = boardHost({
+    origin, db, pair: preUpgradePair, previews: preUpgradeDocs, member: () => mira(),
+  });
+  const directLegacyRes = await directLegacyHost(req());
+  assert.equal(directLegacyRes.status, 200);
+  const directLegacyState = await directLegacyRes.json();
+  assert.equal(directLegacyState.cards.length, 2);
+  const directLegacyMove = await (await directLegacyHost(req({ id: "prototype", version: null, x: 144, y: 88 }))).json();
+  assert.equal(directLegacyMove.conflict, false);
+  assert.equal(directLegacyMove.cards.find(c => c.id === "prototype").x, 144);
+
+  // Cold projectBoard.handle opens pre-seeded v:1 checksummed record, reads legacy (120, 80), resolves options, and moves
+  const coldPreUpgrade = projectBoard({
+    origin, db, projectId: preUpgradeProject, resource: latestView.resource,
     workspace: () => ws, member: () => mira(),
   });
-  const legacyWordPair = {
-    ...basePair,
-    resource: latestView.resource,
-    base: latestView.base,
+  const coldPreRes = await coldPreUpgrade.handle(req());
+  assert.equal(coldPreRes.status, 200);
+  const coldPreState = await coldPreRes.json();
+  const protoCard = coldPreState.cards.find(c => c.id === "prototype");
+  assert.equal(protoCard.x, 120);
+  assert.equal(protoCard.y, 80);
+  assert.ok(protoCard.preview.includes("<h1>Prototype Preview</h1>"));
+  assert.ok(coldPreState.cards.find(c => c.id === "constructor").preview.includes("<h1>Constructor Preview</h1>"));
+  assert.equal((await coldPreUpgrade.option(req(), "prototype")).headline, "Prototype edition");
+  assert.equal((await coldPreUpgrade.option(req(), "constructor")).headline, "Constructor edition");
+  const coldPreMove = await (await coldPreUpgrade.handle(req({ id: "prototype", version: protoCard.version, x: 185, y: 95 }))).json();
+  assert.equal(coldPreMove.conflict, false);
+  assert.equal(coldPreMove.cards.find(c => c.id === "prototype").x, 185);
+
+  // Separate "__proto__" placementId also persists and reopens safely via Object.fromEntries/Object.hasOwn
+  const protoPlacementProject = await ws.create("Proto placement key");
+  const protoPlacementBoard = projectBoard({
+    origin, db, projectId: protoPlacementProject, resource: latestView.resource,
+    workspace: () => ws, member: () => mira(),
+  });
+  const safePreviews = Object.fromEntries([
+    ["__proto__", "<h1>Proto Placement Preview</h1>"],
+    ["constructor", "<h1>Constructor Preview</h1>"],
+  ]);
+  await protoPlacementBoard.save(req(), {
+    ...preUpgradePair,
     options: [
       { id: "prototype", placementId: "__proto__", label: "Prototype", by: "Mira", headline: "Prototype edition", target: latestTarget },
       { id: "constructor", label: "Constructor", by: "Jon", headline: "Constructor edition", target: latestTarget },
     ],
-  };
-  const safePreviews = Object.fromEntries([
-    ["__proto__", "<h1>Prototype Preview</h1>"],
-    ["constructor", "<h1>Constructor Preview</h1>"],
-  ]);
-  await legacyWordBoard.save(req(), legacyWordPair, safePreviews);
-  const reopenedWords = await projectBoard({
-    origin, db, projectId: legacyWordProject, resource: latestView.resource,
+  }, safePreviews);
+  const reopenedProtoPlacement = await projectBoard({
+    origin, db, projectId: protoPlacementProject, resource: latestView.resource,
     workspace: () => ws, member: () => mira(),
   }).handle(req());
-  assert.equal(reopenedWords.status, 200);
-  const wordsState = await reopenedWords.json();
-  assert.equal(wordsState.cards.length, 2);
-  assert.ok(wordsState.cards.find(c => c.id === "__proto__").preview.includes("<h1>Prototype Preview</h1>"));
-  assert.ok(wordsState.cards.find(c => c.id === "constructor").preview.includes("<h1>Constructor Preview</h1>"));
-  assert.equal((await legacyWordBoard.option(req(), "prototype")).headline, "Prototype edition");
-  assert.equal((await legacyWordBoard.option(req(), "constructor")).headline, "Constructor edition");
+  assert.equal(reopenedProtoPlacement.status, 200);
+  assert.ok((await reopenedProtoPlacement.json()).cards.find(c => c.id === "__proto__").preview.includes("<h1>Proto Placement Preview</h1>"));
 });
