@@ -740,6 +740,17 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       viewport.compareIds = viewport.compareIds.filter(id => cards.some(card => card.id === id));
       for (const card of cards) {
         if (!nodes.has(card.id)) create(card, state.original);
+        else {
+          const view = nodes.get(card.id);
+          if (card.revisionId) view.node.dataset.revisionId = card.revisionId;
+          else delete view.node.dataset.revisionId;
+          const cardOriginal = card.original ?? state.original;
+          const footerStrike = view.node.querySelector("p s");
+          if (cardOriginal && footerStrike) {
+            footerStrike.hidden = false;
+            footerStrike.textContent = cardOriginal;
+          }
+        }
         if (onPreview) {
           const previewBtn = nodes.get(card.id).node.querySelector(".preview-option");
           if (previewBtn) previewBtn.hidden = state.current === false;
@@ -754,6 +765,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       if (!jumpMenu.hidden) renderJumpOptions();
       if (!initialized) reset();
       else if (changed || change || viewport.mode !== "compare") layout();
+      else syncPreviews();
       initialized = true;
       if (!cards.length) status.textContent = "No cards · originals kept";
       else if (conflict) status.textContent = "Moved elsewhere · synced";

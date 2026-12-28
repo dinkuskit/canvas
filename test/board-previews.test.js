@@ -175,3 +175,54 @@ test("Jump to rows reset, move and filter when the list is reopened", async t =>
   await page.keyboard.press("Enter");
   await assertFocused(page, 33);
 });
+
+test("Compare mode refreshes preview iframe, revisionId, and original wording when a shared revision updates", async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const script = await readFile("src/board/view.js", "utf8");
+  const css = await readFile("src/board/view.css", "utf8");
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(6000);
+  await page.setContent(`<!doctype html><style>body{margin:0}${css}</style><div id="root"></div>`);
+  await page.addScriptTag({
+    type: "module",
+    content: `${script}
+      let rev = "rev_1";
+      let before = "Autumn Screening";
+      let html = '<!doctype html><body><h1>Autumn Film Night</h1><p>Current: Autumn Screening</p></body>';
+      window.bumpRevision = () => {
+        rev = "rev_2";
+        before = "Winter Screening";
+        html = '<!doctype html><body><h1>Autumn Film Night</h1><p>Current: Winter Screening</p></body>';
+      };
+      mountBoard(document.querySelector("#root"), async () => ({
+        cards: [
+          {
+            id: "c1", designId: "d1", pageId: "events", revisionId: rev, group: "events",
+            page: "Events", label: "Headline", by: "Mira", original: before,
+            x: 0, y: 0, version: null, preview: '<!doctype html><body><h1>' + before + '</h1></body>',
+          },
+          {
+            id: "c2", designId: "d2", pageId: "events", revisionId: rev, group: "events",
+            page: "Events", label: "Headline", by: "Mira", original: before,
+            x: 520, y: 0, version: null, preview: html,
+          },
+        ],
+        people: ["Mira"],
+      }), undefined, { pollIntervalMs: 60 });`,
+  });
+  await page.getByText("Connected", { exact: true }).waitFor();
+  await page.locator('[data-action="compare"]').click();
+  await page.locator("#root.comparing").waitFor();
+  await page.waitForFunction(() => document.querySelector('article[data-id="c2"] iframe')?.srcdoc.includes("Autumn Screening"));
+
+  await page.evaluate(() => window.bumpRevision());
+  await page.waitForFunction(() => {
+    const card = document.querySelector('article[data-id="c2"]');
+    const frame = card?.querySelector("iframe");
+    return document.querySelector("#root")?.classList.contains("comparing") &&
+      card?.dataset.revisionId === "rev_2" &&
+      card?.querySelector("p s")?.textContent === "Winter Screening" &&
+      frame?.srcdoc.includes("Winter Screening");
+  });
+});
