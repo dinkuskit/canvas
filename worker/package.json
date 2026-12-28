@@ -1,0 +1,16 @@
+{
+  "name": "@dinkuskit/canvas-board-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "1-Click Cloudflare Worker + SQLite Durable Object host for the optional Canvas board",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.22.0"
+  },
+  "scripts": {
+    "dev": "npx wrangler dev",
+    "deploy": "npx wrangler deploy",
+    "test": "node --test test/*.test.js"
+  }
+}
