@@ -50,7 +50,7 @@ function isLoopback(hostname) {
   return hostname === "localhost" || hostname === "127.0.0.1";
 }
 
-function normalizeOrigin(raw) {
+export function normalizeOrigin(raw) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.includes("*")) return null;
@@ -61,7 +61,8 @@ function normalizeOrigin(raw) {
   return allowedProto ? url.origin : null;
 }
 
-function parseAllowedOrigins(raw) {
+/** Parses ALLOWED_EMDASH_ORIGINS (comma-separated exact origins). Fails closed if empty. */
+export function parseAllowedOrigins(raw) {
   const set = new Set();
   if (typeof raw !== "string") return set;
   for (const part of raw.split(",")) {
@@ -71,21 +72,35 @@ function parseAllowedOrigins(raw) {
   return set;
 }
 
-function isReadOnlyByEnv(env, shareId) {
-  if (env?.BOARD_ROLE_MODE === "viewer" || env?.BOARD_ROLE_MODE === "read-only") return true;
-  if (typeof env?.BOARD_READ_ONLY_SHARES !== "string") return false;
-  for (const part of env.BOARD_READ_ONLY_SHARES.split(",")) {
+export function parseReadOnlyShares(raw) {
+  const shares = new Set();
+  let all = false;
+  if (typeof raw !== "string") return { all, shares };
+  for (const part of raw.split(",")) {
     const trimmed = part.trim();
     if (!trimmed) continue;
-    if (trimmed === "*") return true;
-    if (SHARE_ID_RE.test(trimmed) && typeof shareId === "string" && trimmed.toLowerCase() === shareId.toLowerCase()) {
-      return true;
+    if (trimmed === "*") {
+      all = true;
+      continue;
     }
+    if (SHARE_ID_RE.test(trimmed)) shares.add(trimmed.toLowerCase());
   }
-  return false;
+  return { all, shares };
 }
 
-function resolveSessionRole(session, sharedData, env) {
+export function isReadOnlyByEnv(env, shareId) {
+  if (env?.BOARD_ROLE_MODE === "viewer" || env?.BOARD_ROLE_MODE === "read-only") return true;
+  const parsed = parseReadOnlyShares(env?.BOARD_READ_ONLY_SHARES);
+  if (parsed.all) return true;
+  return typeof shareId === "string" && parsed.shares.has(shareId.toLowerCase());
+}
+
+/**
+ * Resolves effective board role from trusted server configuration and EmDash MCP
+ * responses only. Preserves historical editor access when no restriction is set
+ * and can only narrow editor -> viewer (never elevate or trust client input).
+ */
+export function resolveSessionRole(session, sharedData, env) {
   if (isReadOnlyByEnv(env, session?.shareId)) return BOARD_ROLES.VIEWER;
   if (sharedData?.role === BOARD_ROLES.VIEWER || sharedData?.readOnly === true) {
     return BOARD_ROLES.VIEWER;
@@ -93,20 +108,32 @@ function resolveSessionRole(session, sharedData, env) {
   return BOARD_ROLES.EDITOR;
 }
 
-function isAuthOrShareDenial(result) {
+export function isAuthOrShareDenial(result) {
   if (result.status === 401 || result.status === 403) return true;
   if (result.data?.error === "SHARE_UNAVAILABLE" || result.data?.error === "INVALID_INPUT") return true;
+  // EmDash MCP tool denial returns HTTP 200 with isError=true (string message from EmDash).
   if (result.status === 200 && result.ok === false && result.error !== "INVALID_MCP_RESPONSE") return true;
   return false;
 }
 
-async function sha256Hex(value) {
+export async function sha256Hex(value) {
   const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(String(value)));
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function callMcpTool({ siteOrigin, accessToken, pluginId, toolName, args, fetchImpl = fetch }) {
-  if (toolName !== "board_open") throw new Error("DISALLOWED_TOOL");
+/** Calls one Canvas MCP tool on EmDash (`board_open` or `board_propose`). */
+export async function callMcpTool({
+  siteOrigin,
+  accessToken,
+  pluginId,
+  toolName,
+  args,
+  fetchImpl = fetch,
+  allowedTools = ["board_open", "board_propose"],
+}) {
+  if (!Array.isArray(allowedTools) || !allowedTools.includes(toolName)) {
+    throw new Error("DISALLOWED_TOOL");
+  }
   const response = await fetchImpl(`${siteOrigin}/_emdash/api/mcp`, {
     method: "POST",
     redirect: "manual",
@@ -143,7 +170,8 @@ async function callMcpTool({ siteOrigin, accessToken, pluginId, toolName, args, 
   }
 }
 
-function normalizeDesigns(sharedData) {
+/** Normalizes authorized designs from board_open, synthesizing 1 fallback card only for legacy v1 mocks. */
+export function normalizeDesigns(sharedData) {
   if (Array.isArray(sharedData?.designs)) {
     return sharedData.designs.map(d => ({
       placementId: String(d.placementId),
@@ -176,7 +204,7 @@ function normalizeDesigns(sharedData) {
   }];
 }
 
-function mergeBoardCards(designs, persistedCards) {
+export function mergeBoardCards(designs, persistedCards, renderPreview = null) {
   const savedById = new Map((persistedCards ?? []).map(c => [c.id, c]));
   return designs.map((d, i) => {
     const saved = savedById.get(d.placementId);
@@ -201,6 +229,7 @@ function mergeBoardCards(designs, persistedCards) {
       x,
       y,
       version,
+      ...(typeof renderPreview === "function" && { preview: renderPreview(d) }),
     };
   });
 }
@@ -729,18 +758,20 @@ export class CanvasBoardRoom {
     return matched;
   }
 
-  async collectPeople(boardKey, now, excludeWs = null) {
+  async collectPresence(boardKey, now, excludeWs = null) {
     const httpRows = this.queryRows(
       "SELECT session_id, label FROM presence WHERE board_key = ? AND seen_at > ? ORDER BY seen_at DESC",
       boardKey, now - PRESENCE_TTL_MS,
     );
     const seenSessions = new Set();
+    const activeActors = new Set();
     const people = [];
     const sockets = await this.scopedSockets(boardKey);
     for (const { ws, attachment } of sockets) {
       if (excludeWs && ws === excludeWs) continue;
       if (ws.readyState !== undefined && ws.readyState !== 1) continue;
       if (attachment.expiresAt <= now) continue;
+      if (attachment.actorId) activeActors.add(attachment.actorId);
       if (seenSessions.has(attachment.sessionId)) continue;
       seenSessions.add(attachment.sessionId);
       people.push(attachment.label);
@@ -750,7 +781,11 @@ export class CanvasBoardRoom {
       seenSessions.add(row.session_id);
       people.push(row.label);
     }
-    return people;
+    return { people, activeActorIds: [...activeActors] };
+  }
+
+  async collectPeople(boardKey, now, excludeWs = null) {
+    return (await this.collectPresence(boardKey, now, excludeWs)).people;
   }
 
   async lookupSession(sessionId, now) {
@@ -800,10 +835,18 @@ export class CanvasBoardRoom {
     }
   }
 
-  async revokeSocketsForSession(sessionId, reason = "Access revoked", broadcastPresence = true) {
+  async revokeSocketsForSession(
+    sessionId,
+    reason = "Access revoked",
+    broadcastPresence = true,
+    closeCode = WS_CLOSE_CODES.ACCESS_REVOKED,
+  ) {
     const tag = await sessionTagForId(sessionId);
     const sockets = this.getWebSocketsByTag(tag);
-    const affectedBoards = new Set();
+    const affectedBoards = new Map();
+    const errorCode = closeCode === WS_CLOSE_CODES.BOARD_MISMATCH
+      ? "BOARD_SCOPE_MISMATCH"
+      : "ACCESS_REVOKED";
     let closed = 0;
     for (const ws of sockets) {
       let attachment = null;
@@ -812,16 +855,21 @@ export class CanvasBoardRoom {
       } catch {
         attachment = null;
       }
-      if (attachment?.boardKey) affectedBoards.add(attachment.boardKey);
-      safeSend(ws, { type: "error", code: "ACCESS_REVOKED" });
-      safeClose(ws, WS_CLOSE_CODES.ACCESS_REVOKED, reason);
+      if (attachment?.boardKey) {
+        if (!affectedBoards.has(attachment.boardKey)) affectedBoards.set(attachment.boardKey, new Set());
+        if (attachment.actorId) affectedBoards.get(attachment.boardKey).add(attachment.actorId);
+      }
+      safeSend(ws, { type: "error", code: errorCode });
+      safeClose(ws, closeCode, reason);
       closed++;
     }
     if (closed > 0 && broadcastPresence) {
       const now = Date.now();
-      for (const boardKey of affectedBoards) {
+      for (const [boardKey, actorIds] of affectedBoards) {
         const people = await this.collectPeople(boardKey, now);
-        await this.broadcastPresence(boardKey, people, now, sessionId);
+        await this.broadcastPresence(boardKey, people, now, sessionId, null, {
+          disconnectedActorIds: [...actorIds],
+        });
       }
     }
     return closed;
@@ -856,6 +904,7 @@ export class CanvasBoardRoom {
         toolName: "board_open",
         args: { share: session.shareId },
         fetchImpl: this.fetchImpl,
+        allowedTools: ["board_open"],
       });
     } catch {
       return { ok: false, retryable: true, code: "UPSTREAM_UNAVAILABLE" };
@@ -883,24 +932,55 @@ export class CanvasBoardRoom {
     };
   }
 
-  async broadcastPresence(boardKey, people, now, excludeSessionId = null, excludeWs = null) {
+  async broadcastPresence(
+    boardKey,
+    _people,
+    now,
+    excludeSessionId = null,
+    excludeWs = null,
+    { disconnectedActorIds = [] } = {},
+  ) {
     const sockets = await this.scopedSockets(boardKey);
-    const encoded = JSON.stringify({ type: "presence", people });
+    const authorized = [];
+    const clearedActors = new Set(
+      Array.isArray(disconnectedActorIds) ? disconnectedActorIds.filter(Boolean) : [],
+    );
+    const revokedSessions = new Set();
+
     for (const { ws, attachment } of sockets) {
       if (excludeWs && ws === excludeWs) continue;
       if (excludeSessionId && attachment.sessionId === excludeSessionId) continue;
       if (ws.readyState !== undefined && ws.readyState !== 1) continue;
-      if (attachment.expiresAt <= now) {
-        safeSend(ws, { type: "error", code: "ACCESS_REVOKED" });
-        safeClose(ws, WS_CLOSE_CODES.ACCESS_REVOKED, "Session expired");
+      if (revokedSessions.has(attachment.sessionId)) continue;
+      const checkNow = Math.max(now, Date.now());
+      const auth = await this.reauthorizeAttachment(attachment, checkNow);
+      if (!auth.ok) {
+        if (!auth.retryable) {
+          revokedSessions.add(attachment.sessionId);
+          if (attachment.actorId) clearedActors.add(attachment.actorId);
+          const closeCode = auth.code === "BOARD_SCOPE_MISMATCH"
+            ? WS_CLOSE_CODES.BOARD_MISMATCH
+            : WS_CLOSE_CODES.ACCESS_REVOKED;
+          await this.revokeSocketsForSession(attachment.sessionId, "Access revoked", false, closeCode);
+        }
         continue;
       }
-      const session = await this.lookupSession(attachment.sessionId, now);
-      if (!session) {
-        safeSend(ws, { type: "error", code: "ACCESS_REVOKED" });
-        safeClose(ws, WS_CLOSE_CODES.ACCESS_REVOKED, "Access revoked");
-        continue;
+      if (auth.role !== attachment.role) {
+        const updated = { ...attachment, role: auth.role, lastAuthCheckAt: Date.now() };
+        if (checkAttachment(updated).ok) ws.serializeAttachment(updated);
       }
+      authorized.push(ws);
+    }
+
+    if (!authorized.length) return;
+    const { people, activeActorIds } = await this.collectPresence(boardKey, Math.max(now, Date.now()), excludeWs);
+    const encoded = JSON.stringify({
+      type: "presence",
+      people,
+      activeActorIds,
+      ...(clearedActors.size > 0 && { disconnectedActorIds: [...clearedActors] }),
+    });
+    for (const ws of authorized) {
       safeSend(ws, encoded);
     }
   }
@@ -910,7 +990,7 @@ export class CanvasBoardRoom {
     if (!sockets.length) return 0;
     const encoded = JSON.stringify(payload);
     let sent = 0;
-    let revokedAny = false;
+    const revokedActors = new Set();
     for (const { ws, attachment } of sockets) {
       if (excludeWs && ws === excludeWs) continue;
       if (ws.readyState !== undefined && ws.readyState !== 1) continue;
@@ -921,8 +1001,11 @@ export class CanvasBoardRoom {
           if (auth.retryable) {
             safeSend(ws, { type: "error", code: "UPSTREAM_UNAVAILABLE", retryable: true });
           } else {
-            revokedAny = true;
-            await this.revokeSocketsForSession(attachment.sessionId, "Access revoked", false);
+            if (attachment.actorId) revokedActors.add(attachment.actorId);
+            const closeCode = auth.code === "BOARD_SCOPE_MISMATCH"
+              ? WS_CLOSE_CODES.BOARD_MISMATCH
+              : WS_CLOSE_CODES.ACCESS_REVOKED;
+            await this.revokeSocketsForSession(attachment.sessionId, "Access revoked", false, closeCode);
           }
           continue;
         }
@@ -933,10 +1016,12 @@ export class CanvasBoardRoom {
       }
       if (safeSend(ws, encoded)) sent++;
     }
-    if (revokedAny) {
+    if (revokedActors.size > 0) {
       const freshNow = Date.now();
       const people = await this.collectPeople(boardKey, freshNow);
-      await this.broadcastPresence(boardKey, people, freshNow);
+      await this.broadcastPresence(boardKey, people, freshNow, null, null, {
+        disconnectedActorIds: [...revokedActors],
+      });
     }
     return sent;
   }
@@ -947,7 +1032,7 @@ export class CanvasBoardRoom {
     if (containsPersistedPreviewField(cards)) {
       throw new Error("PERSISTED_PREVIEW_FORBIDDEN");
     }
-    const people = await this.collectPeople(attachment.boardKey, now);
+    const { people, activeActorIds } = await this.collectPresence(attachment.boardKey, now);
     return {
       type: "snapshot",
       reason,
@@ -956,6 +1041,7 @@ export class CanvasBoardRoom {
       cards,
       proposals: Array.isArray(proposals) ? proposals : [],
       people,
+      activeActorIds,
       role: attachment.role,
       runtime: this.runtimeMeta(),
     };
@@ -964,13 +1050,23 @@ export class CanvasBoardRoom {
   async sendReplayOrSnapshot({ ws, attachment, sinceSeq, designs, proposals, now }) {
     const result = this.readReplay(attachment.boardKey, sinceSeq);
     if (result.mode === "replay") {
-      const people = await this.collectPeople(attachment.boardKey, now);
+      const { people, activeActorIds } = await this.collectPresence(attachment.boardKey, now);
+      let cards;
+      if (Array.isArray(designs)) {
+        cards = mergeBoardCards(designs, this.listPersistedCards(attachment.boardKey), null);
+        if (containsPersistedPreviewField(cards)) {
+          throw new Error("PERSISTED_PREVIEW_FORBIDDEN");
+        }
+      }
       safeSend(ws, {
         type: "replay",
         fromSeq: result.fromSeq,
         latestSeq: result.latestSeq,
         events: result.events,
+        ...(cards !== undefined && { cards }),
+        proposals: Array.isArray(proposals) ? proposals : [],
         people,
+        activeActorIds,
         role: attachment.role,
         runtime: this.runtimeMeta(),
       });
@@ -1148,7 +1244,9 @@ export class CanvasBoardRoom {
         safeSend(ws, { type: "error", code: "ACCESS_REVOKED" });
         safeClose(ws, WS_CLOSE_CODES.ACCESS_REVOKED, "Access revoked");
         const people = await this.collectPeople(attachment.boardKey, now, ws);
-        await this.broadcastPresence(attachment.boardKey, people, now, attachment.sessionId, ws);
+        await this.broadcastPresence(attachment.boardKey, people, now, attachment.sessionId, ws, {
+          disconnectedActorIds: [attachment.actorId],
+        });
         return;
       }
       safeSend(ws, { type: "pong", runtime: this.runtimeMeta() });
@@ -1168,10 +1266,12 @@ export class CanvasBoardRoom {
       safeSend(ws, { type: "error", code: auth.code });
       safeClose(ws, closeCode, "Access revoked");
       if (auth.code === "ACCESS_REVOKED") {
-        await this.revokeSocketsForSession(attachment.sessionId, "Access revoked", false);
+        await this.revokeSocketsForSession(attachment.sessionId, "Access revoked", false, closeCode);
       }
       const people = await this.collectPeople(attachment.boardKey, now, ws);
-      await this.broadcastPresence(attachment.boardKey, people, now, attachment.sessionId, ws);
+      await this.broadcastPresence(attachment.boardKey, people, now, attachment.sessionId, ws, {
+        disconnectedActorIds: [attachment.actorId],
+      });
       return;
     }
 
@@ -1286,7 +1386,9 @@ export class CanvasBoardRoom {
     if (isValidAttachmentShape(attachment)) {
       const now = Date.now();
       const people = await this.collectPeople(attachment.boardKey, now, ws);
-      await this.broadcastPresence(attachment.boardKey, people, now, null, ws);
+      await this.broadcastPresence(attachment.boardKey, people, now, null, ws, {
+        disconnectedActorIds: [attachment.actorId],
+      });
     }
   }
 
@@ -1301,7 +1403,9 @@ export class CanvasBoardRoom {
     if (isValidAttachmentShape(attachment)) {
       const now = Date.now();
       const people = await this.collectPeople(attachment.boardKey, now, ws);
-      await this.broadcastPresence(attachment.boardKey, people, now, null, ws);
+      await this.broadcastPresence(attachment.boardKey, people, now, null, ws, {
+        disconnectedActorIds: [attachment.actorId],
+      });
     }
   }
 

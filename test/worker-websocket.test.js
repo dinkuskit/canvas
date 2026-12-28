@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { chromium } from "@playwright/test";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { connectBoard, createBoardTransportClient } from "../src/board/view.js";
 import { runSyntheticStagingBenchmark } from "../worker/test/transport/staging-benchmark.js";
 
 const PLUGIN_ID = "dinkus-canvas";
@@ -37,8 +38,9 @@ async function startFakeEmDash(t, { designs = null } = {}) {
   const mcpCalls = [];
   const stoppedShares = new Set();
   let outage503 = false;
+  let customDesigns = designs;
 
-  const defaultDesigns = share => designs ?? [{
+  const defaultDesigns = share => customDesigns ?? [{
     placementId: "card-hero",
     designId: "design-hero",
     pageId: "home",
@@ -199,6 +201,8 @@ async function startFakeEmDash(t, { designs = null } = {}) {
     revokeToken(token) { tokens.delete(token); },
     stopShare(share) { stoppedShares.add(share); },
     setOutage503(flag) { outage503 = flag; },
+    setDesigns(next) { customDesigns = next; },
+    addProposal(entry) { proposals.push(entry); },
     proposeCount() { return mcpCalls.filter(c => c.tool === `${PLUGIN_ID}__board_propose`).length; },
   };
 }
@@ -840,6 +844,26 @@ test("mounted board UI in real Chromium over built Worker: live WS sync, revocat
     const el = document.querySelector("article[data-id='card-hero']");
     return el && Number(el.dataset.x) > 50;
   });
+  const committedX = await tabB.page.locator("article[data-id='card-hero']").evaluate(el => Number(el.dataset.x));
+
+  // Abandoned drag: Tab C starts dragging without pointer-up and disconnects -> Tab B snaps back to committedX
+  const tabC = await openTab();
+  await tabC.page.goto(`${worker.origin}/open?${new URLSearchParams(target)}`);
+  await tabC.page.waitForURL(`${worker.origin}/board`);
+  await tabC.page.locator("article[data-id='card-hero']").waitFor();
+  const boxC = await tabC.page.locator("article[data-id='card-hero']").boundingBox();
+  await tabC.page.mouse.move(boxC.x + 80, boxC.y + 80);
+  await tabC.page.mouse.down();
+  await tabC.page.mouse.move(boxC.x + 260, boxC.y + 120, { steps: 6 });
+  await tabB.page.waitForFunction(baseX => {
+    const el = document.querySelector("article[data-id='card-hero']");
+    return el && Number(el.dataset.x) > baseX + 50;
+  }, committedX);
+  await tabC.context.close();
+  await tabB.page.waitForFunction(baseX => {
+    const el = document.querySelector("article[data-id='card-hero']");
+    return el && Number(el.dataset.x) === baseX;
+  }, committedX);
 
   // Revoke Tab B's token in EmDash, then commit a move from Tab A -> Tab B wipes DOM and stops retrying!
   fake.revokeToken(tokenB);
@@ -926,4 +950,326 @@ test("runnable staging benchmark executes end-to-end against actual built Worker
   // Local workerd run never claims real cloud eviction
   assert.equal(result.websocket.hibernationEvidence.realCloudEvictionProven, false);
   assert.equal(result.costModel.pricingRates.wsIncomingBillingRatio, 20);
+});
+
+test("built Worker in workerd: presence reauthorizes recipients (4403), clears disconnected actor drags, and carries fresh metadata on replay", async t => {
+  const fake = await startFakeEmDash(t);
+  const share = randomUUID();
+  const target = { site: fake.origin, plugin: PLUGIN_ID, share };
+  const worker = await startBuiltWorker(t, {
+    allowedOrigins: fake.origin,
+    bindings: { BOARD_WS_ENABLED: "1" },
+  });
+
+  const peerA = await signIn(worker.origin, fake, { share });
+  const peerB = await signIn(worker.origin, fake, { share });
+  const wsA = await openWs(worker.mf, worker.origin, peerA.cookie, target);
+  const wsB = await openWs(worker.mf, worker.origin, peerB.cookie, target);
+  assert.equal(wsA.status, 101);
+  assert.equal(wsB.status, 101);
+  await wsA.nextFrame(); // initial snapshot
+  await wsB.nextFrame(); // initial snapshot
+  wsB.send("ping");
+  assert.equal(await wsB.nextFrame(), "pong");
+  await wsA.nextMatching(f => f.type === "presence");
+
+  // Revoke Peer B's EmDash token while its Worker session stays unexpired, then connect Peer C
+  fake.revokeToken(peerB.token);
+  const peerC = await signIn(worker.origin, fake, { share });
+  const wsC = await openWs(worker.mf, worker.origin, peerC.cookie, target);
+  assert.equal(wsC.status, 101);
+  await wsC.nextFrame(); // initial snapshot
+
+  // Peer B must receive ZERO presence frames and must close with 4403 ACCESS_REVOKED
+  const closeB = await wsB.waitForClose();
+  assert.equal(closeB.code, 4403);
+  assert.equal(wsB.queue.some(f => f.type === "presence"), false, "revoked peer must never receive presence broadcast");
+  assert.ok(wsB.queue.some(f => f.type === "error" && f.code === "ACCESS_REVOKED"));
+
+  // Drain Peer A's presence update from Peer C connecting
+  await wsA.nextMatching(f => f.type === "presence");
+
+  // Connect Peer D, revoke Peer D's token, then close Peer A -> webSocketClose presence fanout must also reject Peer D with 4403
+  const peerD = await signIn(worker.origin, fake, { share });
+  const wsD = await openWs(worker.mf, worker.origin, peerD.cookie, target);
+  assert.equal(wsD.status, 101);
+  await wsD.nextFrame(); // initial snapshot
+  wsD.send("ping");
+  assert.equal(await wsD.nextFrame(), "pong");
+  await wsA.nextMatching(f => f.type === "presence");
+  await wsC.nextMatching(f => f.type === "presence");
+
+  // Peer A sends a drag preview, Peer D's token is revoked, and Peer A disconnects abruptly WITHOUT drag_end
+  wsA.send({ type: "drag", cardId: "card-hero", x: 320, y: 240 });
+  const dragFrame = await wsC.nextMatching(f => f.type === "drag");
+  assert.ok(dragFrame.actorId, "drag frame must carry sender actorId");
+  fake.revokeToken(peerD.token);
+  wsA.close();
+  await wsA.waitForClose();
+
+  // Revoked Peer D must receive ZERO presence frames on webSocketClose and close with 4403
+  const closeD = await wsD.waitForClose();
+  assert.equal(closeD.code, 4403);
+  assert.equal(wsD.queue.some(f => f.type === "presence"), false, "revoked peer must never receive presence on peer disconnect");
+  assert.ok(wsD.queue.some(f => f.type === "error" && f.code === "ACCESS_REVOKED"));
+
+  // Peer C receives presence with disconnectedActorIds containing Peer A's actorId
+  const presenceAfterClose = await wsC.nextMatching(
+    f => f.type === "presence" && Array.isArray(f.disconnectedActorIds) && f.disconnectedActorIds.includes(dragFrame.actorId),
+  );
+  assert.equal(presenceAfterClose.activeActorIds.includes(dragFrame.actorId), false);
+
+  // Update EmDash shared designs & proposals, then verify reconnect replay delivers updated metadata
+  fake.setDesigns([
+    {
+      placementId: "card-hero",
+      designId: "design-hero",
+      pageId: "home",
+      pageTitle: "Home",
+      route: "/",
+      revisionId: "rev-2",
+      label: "Hero Headline v2",
+      before: "Original Headline",
+      text: "Updated Headline",
+      limit: 160,
+      by: "Editor",
+      createdAt: "2026-12-28T01:00:00.000Z",
+    },
+    {
+      placementId: "card-footer",
+      designId: "design-footer",
+      pageId: "footer",
+      pageTitle: "Footer",
+      route: "/footer",
+      revisionId: "rev-1",
+      label: "Footer Copy",
+      before: "Old Footer",
+      text: "New Footer",
+      limit: 160,
+      by: "Editor",
+      createdAt: "2026-12-28T01:00:00.000Z",
+    },
+  ]);
+  fake.addProposal({ id: "prop-1", text: "Ship rev-2", by: "Editor", status: "approved" });
+
+  wsC.close();
+  await wsC.waitForClose();
+  const wsC2 = await openWs(worker.mf, worker.origin, peerC.cookie, target, { reconnect: true });
+  wsC2.send({ type: "sync", sinceSeq: 0 });
+  const replay = await wsC2.nextMatching(f => f.type === "replay");
+  assert.deepEqual(replay.cards.map(c => `${c.id}@${c.revisionId}`), ["card-hero@rev-2", "card-footer@rev-1"]);
+  assert.equal(replay.proposals.length, 1);
+  assert.equal(replay.proposals[0].status, "approved");
+  wsC2.close();
+});
+
+test("transport client and connectBoard recover sequence gaps/503s, retain events during hydration, retry transient 503 hydration, and refresh EmDash metadata", async () => {
+  // 1. Sequence gap recovery & uncorrelated 503 backoff resync in createBoardTransportClient
+  const sockets = [];
+  class FakeWebSocket extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      sockets.push(this);
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      });
+    }
+    send(data) { this.sent.push(data); }
+    close(code = 1000, reason = "") {
+      this.readyState = 3;
+      this.dispatchEvent(Object.assign(new Event("close"), { code, reason }));
+    }
+    emit(msg) {
+      const data = typeof msg === "string" ? msg : JSON.stringify(msg);
+      this.dispatchEvent(Object.assign(new Event("message"), { data }));
+    }
+  }
+
+  const applied = [];
+  const client = createBoardTransportClient({
+    mode: "websocket",
+    wsUrl: "ws://127.0.0.1/api/ws",
+    WebSocketCtor: FakeWebSocket,
+    keepaliveIntervalMs: 0,
+    reconnectBaseMs: 20,
+    reconnectMaxMs: 40,
+    random: () => 0,
+    onEvent(ev) { applied.push(ev); },
+  });
+  client.start();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const ws = sockets.at(-1);
+  ws.emit({ type: "snapshot", seq: 0, boardId: "b1", cards: [] });
+  assert.equal(client.lastSeq, 0);
+
+  // Server skipped seq 1 due to recipient 503, then delivers seq 2: client must detect gap and sync sinceSeq=0
+  ws.emit({ type: "error", code: "UPSTREAM_UNAVAILABLE", retryable: true });
+  ws.emit({ type: "event", seq: 2, event: { seq: 2, payload: { card: { id: "card-b", x: 20, y: 20, version: 1 } } } });
+  assert.equal(client.lastSeq, 0, "must not advance lastSeq past skipped event 1");
+  assert.equal(applied.length, 0, "must not apply out-of-order seq 2 before recovering seq 1");
+  const syncFrames = ws.sent.map(s => JSON.parse(s)).filter(f => f.type === "sync");
+  assert.equal(syncFrames.length, 1);
+  assert.equal(syncFrames[0].sinceSeq, 0);
+
+  // Server replies with replay [1, 2] -> both events apply in order
+  ws.emit({
+    type: "replay",
+    fromSeq: 0,
+    latestSeq: 2,
+    events: [
+      { seq: 1, payload: { card: { id: "card-a", x: 10, y: 10, version: 1 } } },
+      { seq: 2, payload: { card: { id: "card-b", x: 20, y: 20, version: 1 } } },
+    ],
+  });
+  assert.equal(client.lastSeq, 2);
+  assert.deepEqual(applied.map(e => e.seq), [1, 2]);
+
+  // Uncorrelated 503 with NO subsequent event must still trigger delayed backoff sync sinceSeq=2
+  ws.emit({ type: "error", code: "UPSTREAM_UNAVAILABLE", retryable: true });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const syncFramesAfter503 = ws.sent.map(s => JSON.parse(s)).filter(f => f.type === "sync");
+  assert.equal(syncFramesAfter503.length, 2);
+  assert.equal(syncFramesAfter503[1].sinceSeq, 2);
+  client.stop();
+
+  // 2. connectBoard: retain events during hydration, retry transient 503 hydration, and refresh authoritative metadata
+  const originalFetch = globalThis.fetch;
+  const originalWS = globalThis.WebSocket;
+  const cbSockets = [];
+  class MockWS extends FakeWebSocket {
+    constructor(url) {
+      super(url);
+      cbSockets.push(this);
+    }
+  }
+
+  let fetchAttempt = 0;
+  let releaseHydration = null;
+  const hydrationInFlight = new Promise(resolve => { releaseHydration = resolve; });
+  let emdashRev = "rev-1";
+  let emdashProposals = [];
+  let extraCard = false;
+
+  globalThis.WebSocket = MockWS;
+  globalThis.fetch = async (_url, init) => {
+    fetchAttempt++;
+    const body = JSON.parse(init.body);
+    // Attempt 1: transient 503 on initial preview hydration
+    if (fetchAttempt === 1) {
+      return new Response(JSON.stringify({ error: "UPSTREAM_UNAVAILABLE" }), { status: 503 });
+    }
+    // Attempt 2: hold open so a peer WS event arrives during hydration, then resolve with older coordinates
+    if (fetchAttempt === 2) {
+      await hydrationInFlight;
+    }
+    const cards = [
+      {
+        id: "card-hero",
+        placementId: "card-hero",
+        designId: "design-hero",
+        revisionId: emdashRev,
+        label: emdashRev === "rev-2" ? "Hero v2" : "Hero v1",
+        by: "Editor",
+        x: 0,
+        y: 0,
+        version: null,
+        ...(body.includePreviews && { preview: `<p>${emdashRev}</p>` }),
+      },
+      ...(extraCard ? [{
+        id: "card-extra",
+        placementId: "card-extra",
+        designId: "design-extra",
+        revisionId: "rev-1",
+        label: "Extra Card",
+        by: "Editor",
+        x: 520,
+        y: 0,
+        version: null,
+        ...(body.includePreviews && { preview: "<p>extra</p>" }),
+      }] : []),
+    ];
+    return new Response(JSON.stringify({
+      boardId: "b1",
+      cards,
+      proposals: emdashProposals,
+      people: ["Collaborator A"],
+      role: "editor",
+      saved: true,
+      current: true,
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  try {
+    const emitted = [];
+    let disconnectedCalls = 0;
+    const sync = connectBoard("/api/state", {
+      transport: "websocket",
+      wsUrl: "ws://127.0.0.1/api/ws",
+      hydrationRetryBaseMs: 25,
+      hydrationRetryMaxMs: 50,
+      metadataRefreshIntervalMs: 50,
+    });
+    const handle = sync.connect({
+      onState(state) { emitted.push(state); },
+      onDisconnected() { disconnectedCalls++; },
+      onAccessEnded() { throw new Error("unexpected revocation"); },
+    });
+
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const ws2 = cbSockets.at(-1);
+    ws2.emit({
+      type: "snapshot",
+      seq: 0,
+      boardId: "b1",
+      cards: [{ id: "card-hero", revisionId: "rev-1", label: "Hero v1", by: "Editor", x: 0, y: 0, version: null }],
+      proposals: [],
+      people: ["Collaborator A"],
+      role: "editor",
+    });
+
+    // Wait for first 503 failure + retry to start attempt 2
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.ok(disconnectedCalls >= 1, "transient 503 should notify disconnected");
+    assert.equal(emitted.length, 0, "board has not hydrated yet");
+
+    // Peer move arrives WHILE attempt 2 hydration is in-flight!
+    ws2.emit({
+      type: "event",
+      seq: 1,
+      event: { seq: 1, payload: { card: { id: "card-hero", x: 240, y: 160, version: 1 } } },
+    });
+    releaseHydration();
+
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.ok(emitted.length >= 1, "retry must hydrate board after transient 503");
+    const firstState = emitted.at(-1);
+    assert.equal(firstState.cards[0].x, 240, "in-flight WS move must survive snapshot hydration");
+    assert.equal(firstState.cards[0].y, 160);
+    assert.equal(firstState.cards[0].version, 1);
+    assert.equal(firstState.cards[0].preview, "<p>rev-1</p>");
+
+    // Now mutate EmDash metadata while WS stays healthy: bump revision, add 2nd design, add proposal
+    emdashRev = "rev-2";
+    extraCard = true;
+    emdashProposals = [{ id: "p-2", text: "Approved edit", status: "approved" }];
+    await new Promise(resolve => setTimeout(resolve, 120));
+
+    const refreshed = emitted.at(-1);
+    assert.equal(refreshed.cards.length, 2, "authoritative metadata refresh must add new EmDash design");
+    assert.equal(refreshed.cards[0].revisionId, "rev-2");
+    assert.equal(refreshed.cards[0].preview, "<p>rev-2</p>");
+    assert.equal(refreshed.cards[0].x, 240, "metadata refresh must preserve newer live WS coordinates");
+    assert.equal(refreshed.cards[0].version, 1);
+    assert.equal(refreshed.cards[1].preview, "<p>extra</p>");
+    assert.equal(refreshed.proposals[0].status, "approved");
+
+    handle.stop();
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.WebSocket = originalWS;
+  }
 });

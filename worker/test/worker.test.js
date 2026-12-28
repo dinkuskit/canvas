@@ -3,9 +3,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import * as authMod from "../src/auth.js";
 import { parseAllowedOrigins, validateSiteOrigin } from "../src/auth.js";
 import { BOARD_VIEW_CSS, BOARD_VIEW_JS } from "../src/board-assets.js";
 import { CanvasBoardRoom, createWorkerHandler } from "../src/index.js";
+import * as roomMod from "../src/room.js";
 import {
   MAX_WS_PAYLOAD_BYTES,
   checkAttachment,
@@ -1207,4 +1209,24 @@ test("WS byte guards enforce exact 16,384 vs 16,385 UTF-8 bytes and forbid attac
   // Hibernation close code sanitizer strips non-sendable codes
   assert.deepEqual(safeCloseArgs(1006, "abnormal"), []);
   assert.deepEqual(safeCloseArgs(4403, "Access revoked"), [4403, "Access revoked"]);
+});
+
+test("shared authorization and normalization policy has one import-free implementation reused by auth.js", async () => {
+  const roomSource = await readFile(new URL("../src/room.js", import.meta.url), "utf8");
+  assert.equal(/^\s*import\s/m.test(roomSource), false, "room.js must remain import-free for standalone DO harnesses");
+
+  for (const name of [
+    "BOARD_ROLES",
+    "parseAllowedOrigins",
+    "parseReadOnlyShares",
+    "isReadOnlyByEnv",
+    "resolveSessionRole",
+    "isAuthOrShareDenial",
+    "normalizeDesigns",
+    "mergeBoardCards",
+    "sha256Hex",
+    "callMcpTool",
+  ]) {
+    assert.strictEqual(authMod[name], roomMod[name], `auth.js must reuse room.js's ${name} directly`);
+  }
 });
