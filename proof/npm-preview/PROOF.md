@@ -1,7 +1,7 @@
-# Canvas npm preview
+# Canvas npm 0.1.0 installation check
 
-Local package check on Node 24.22.1 and npm 11.19.1, based on `e70b39c6359d30b94e3e1096a2742aa20538fc55`.
-The package version is `0.0.0` and the publish guard remains enabled.
+Local package check on Node 24.22.1 and npm 11.19.1, based on `ccf14ac1a3ccaf808e4cd85916a658046d169b66`.
+The package targets public npm distribution. The commands below only build and test a local archive.
 
 ## Replay
 
@@ -15,7 +15,7 @@ npm pack --pack-destination "$preview"
 cp proof/npm-preview/consumer.mjs "$preview/"
 cd "$preview"
 printf '%s\n' '{"name":"local-consumer","type":"module","private":true}' > package.json
-npm install --ignore-scripts --omit=dev --no-audit --no-fund ./dinkuskit-canvas-0.0.0.tgz
+npm install --ignore-scripts --omit=dev --no-audit --no-fund ./dinkuskit-canvas-0.1.0.tgz
 npm ls --omit=dev --all
 node consumer.mjs
 ```
@@ -25,7 +25,7 @@ node consumer.mjs
 The [consumer](consumer.mjs) passed and npm reported a complete runtime dependency tree.
 The tarball contained 13 files including the README, license and package metadata.
 The [package test](../../test/package.test.js) checks the npm file list.
-The preview tarball's SHA-256 was `55d51d2d9ecb8855651b3c9b444178ee5c3dcedd8bf462c2c63d0b0cdbb1f396`.
+The 0.1.0 tarball's SHA-256 was `4bafd7c385cb8965a0648cbe9291c4eb1b80911aa59c40a8722d407dc513dae4`.
 
 The consumer imported the editor, board and trusted host modules by their package names. It resolved both CSS exports and verified that opening the editor without a user was denied. The install resolved EmDash 1.8.0. Neither Pi nor Workspace was installed for this check.
 
@@ -33,4 +33,4 @@ The consumer imported the editor, board and trusted host modules by their packag
 
 The clean install reported transitive deprecations including Oslo packages and Arctic. Review these with the host dependency versions before release.
 
-This check covers the local tarball. It does not publish to npm or reserve a package name.
+The local `npm stage publish ./dinkuskit-canvas-0.1.0.tgz --access public --dry-run` check also passed. This verifies local package preparation only. It sends no archive to npm and gives no indication of account access or release status.

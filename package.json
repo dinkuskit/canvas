@@ -1,7 +1,9 @@
 {
   "name": "@dinkuskit/canvas",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Preview and compare storefront edits and save EmDash drafts in a trusted merchant host",
   "repository": {
     "type": "git",

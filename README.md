@@ -140,9 +140,9 @@ return board.handle(request);
 Use Node from `.nvmrc` and run `npm pack` in this checkout. From your EmDash 1.8.0 host project, install the resulting tarball.
 
 ```sh
-npm install /path/to/dinkuskit-canvas-0.0.0.tgz
+npm install /path/to/dinkuskit-canvas-0.1.0.tgz
 ```
 
-This private preview packages the editor, board, trusted host adapters and stylesheets. The merchant host supplies authentication, page access and preview rendering. Installing the library does not start a board server or register an EmDash plugin.
+The npm package includes the editor, board, trusted host adapters and stylesheets. The merchant host supplies authentication, page access and preview rendering. Installing the library does not start a board server or register an EmDash plugin.
 
 See the [isolated install check](proof/npm-preview/PROOF.md) to verify each public import.
