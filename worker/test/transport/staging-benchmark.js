@@ -1,23 +1,13 @@
-// Runnable, strictly-gated synthetic staging benchmark for opt-in Canvas Board
-// WebSocket Hibernation transport vs existing 650ms polling.
-//
-// Safety invariants:
-// - Never runs unless CANVAS_STAGING_BENCH_RUN=1 and CANVAS_STAGING_DISPOSABLE=1.
-// - Never touches production; requires explicit disposable target URL, hostname
-//   confirmation, synthetic board prefix, and exact 40-char git revision match.
-// - Never uses magic auth bypasses or logs session cookies/credentials.
-// - Never claims local simulation or browser throttling as real cloud eviction
-//   or real mobile device evidence.
-
-import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import { measureBoard } from "./browser-driver.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "../../src/transport/client.js";
 
 const HEX_SHA_40_RE = /^[0-9a-f]{40}$/i;
 const SYNTHETIC_BOARD_PREFIX = "bench-synthetic-";
-const PRODUCTION_HOST_RE = /(^|\.)(prod|production|live|www)\./i;
-const DISPOSABLE_HOST_HINT_RE = /(staging|stage|sandbox|dev|preview|ephemeral|disposable|test|workers\.dev)/i;
-const FORBIDDEN_MAGIC_HEADER_RE = /^x-(magic|bypass|test-auth|skip-auth|fake-auth)/i;
+const PRODUCTION_HOST_RE = /(^|[.-])(prod|production|live|www)([.-]|$)/;
+const DISPOSABLE_LABEL = /(^|-)(staging|sandbox|disposable|ephemeral|test)(-|$)/;
+const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
 /**
  * Official Cloudflare Workers Paid Plan & Durable Objects SQLite marginal
@@ -49,95 +39,42 @@ export const CLOUDFLARE_PAID_PLAN_DEFAULTS = Object.freeze({
   wsIncomingBillingRatio: 20, // 20 incoming WS messages = 1 billable DO request
 });
 
-function isLoopbackHost(hostname) {
-  return hostname === "127.0.0.1" || hostname === "localhost";
+function allowedOrigin(raw, local) {
+  if (!URL.canParse(raw)) return false;
+  const url = new URL(raw);
+  if (raw !== url.origin || url.origin === "null") return false;
+  if (local) return url.protocol === "http:" && url.hostname === "127.0.0.1" && !!url.port;
+  return url.protocol === "https:" && !url.port && !PRODUCTION_HOST_RE.test(url.hostname) &&
+    /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(url.hostname) && DISPOSABLE_LABEL.test(url.hostname.split(".")[0]);
 }
 
-export function validateStagingTargetConfig(env = process.env, { allowLoopback = false } = {}) {
-  if (env.CANVAS_STAGING_BENCH_RUN !== "1") {
-    return { ok: false, code: "BENCH_NOT_ENABLED", message: "Set CANVAS_STAGING_BENCH_RUN=1 to run the staging benchmark." };
-  }
-  if (env.CANVAS_STAGING_DISPOSABLE !== "1") {
-    return { ok: false, code: "DISPOSABLE_NOT_CONFIRMED", message: "Set CANVAS_STAGING_DISPOSABLE=1 to confirm target is disposable." };
-  }
-  const rawUrl = env.CANVAS_STAGING_TARGET_URL;
-  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
-    return { ok: false, code: "MISSING_TARGET_URL", message: "CANVAS_STAGING_TARGET_URL is required." };
-  }
-  let parsedUrl;
-  try {
-    parsedUrl = new URL(rawUrl.trim());
-  } catch {
-    return { ok: false, code: "INVALID_TARGET_URL", message: "CANVAS_STAGING_TARGET_URL is not a valid URL." };
-  }
-  if (parsedUrl.username || parsedUrl.password || parsedUrl.search || parsedUrl.hash) {
-    return { ok: false, code: "INVALID_TARGET_URL", message: "Target URL must be a clean origin without credentials, query, or hash." };
-  }
-  const loopback = isLoopbackHost(parsedUrl.hostname);
-  if (loopback && !allowLoopback) {
-    return { ok: false, code: "LOOPBACK_NOT_ALLOWED", message: "Loopback targets require explicit local test mode (allowLoopback: true)." };
-  }
-  if (!loopback && parsedUrl.protocol !== "https:") {
-    return { ok: false, code: "HTTPS_REQUIRED", message: "Staging target URL must use https://." };
-  }
-  if (!loopback && PRODUCTION_HOST_RE.test(parsedUrl.hostname)) {
-    return { ok: false, code: "PRODUCTION_TARGET_FORBIDDEN", message: "Refusing production-like hostname." };
-  }
-  if (!loopback && !DISPOSABLE_HOST_HINT_RE.test(parsedUrl.hostname)) {
-    return {
-      ok: false,
-      code: "TARGET_NOT_MARKED_STAGING",
-      message: "Hostname must clearly indicate a disposable staging/sandbox/dev/preview/workers.dev environment.",
-    };
-  }
-  if (env.CANVAS_STAGING_CONFIRM_HOST !== parsedUrl.hostname) {
-    return {
-      ok: false,
-      code: "TARGET_HOST_UNCONFIRMED",
-      message: `Set CANVAS_STAGING_CONFIRM_HOST=${parsedUrl.hostname} to confirm the exact disposable host.`,
-    };
-  }
+const fail = code => ({ ok: false, code });
 
-  const expectedRevision = (env.CANVAS_STAGING_EXPECTED_REVISION ?? "").trim();
-  if (!HEX_SHA_40_RE.test(expectedRevision)) {
-    return {
-      ok: false,
-      code: "INVALID_EXPECTED_REVISION",
-      message: "CANVAS_STAGING_EXPECTED_REVISION must be a 40-character git commit SHA.",
-    };
+export function validateStagingTargetConfig(env, { local = false } = {}) {
+  if (env.CANVAS_STAGING_BENCH_RUN !== "1") return fail("BENCH_NOT_ENABLED");
+  if (env.CANVAS_STAGING_DISPOSABLE !== "1") return fail("DISPOSABLE_NOT_CONFIRMED");
+  if (Object.keys(env).some(key => /^CANVAS_STAGING_(HEADER|COOKIE|TOKEN|AUTH|PROFILE|STORAGE)/i.test(key))) {
+    return fail("AUTH_INPUT_FORBIDDEN");
   }
-
-  const boardId = (env.CANVAS_STAGING_SYNTHETIC_BOARD_ID ?? `${SYNTHETIC_BOARD_PREFIX}${randomUUID()}`).trim();
-  if (!boardId.startsWith(SYNTHETIC_BOARD_PREFIX) || boardId.length > 96) {
-    return {
-      ok: false,
-      code: "NON_SYNTHETIC_BOARD_ID",
-      message: `Board ID must start with "${SYNTHETIC_BOARD_PREFIX}" to guarantee no real data is touched.`,
-    };
+  const targetOrigin = env.CANVAS_STAGING_TARGET_URL;
+  const site = env.CANVAS_STAGING_SITE_ORIGIN;
+  if (!allowedOrigin(targetOrigin, local) || !allowedOrigin(site, local)) return fail("UNSAFE_ORIGIN");
+  if (new URL(targetOrigin).host !== env.CANVAS_STAGING_CONFIRM_HOST) return fail("TARGET_HOST_UNCONFIRMED");
+  const expectedRevision = env.CANVAS_STAGING_EXPECTED_REVISION;
+  if (!HEX_SHA_40_RE.test(expectedRevision)) return fail("INVALID_EXPECTED_REVISION");
+  const plugin = env.CANVAS_STAGING_PLUGIN_ID ?? "";
+  const boardId = env.CANVAS_STAGING_SYNTHETIC_BOARD_ID ?? "";
+  const share = boardId.slice(SYNTHETIC_BOARD_PREFIX.length);
+  if (!boardId.startsWith(SYNTHETIC_BOARD_PREFIX) || !UUID.test(share) || !/^[A-Za-z0-9_.:-]{1,128}$/.test(plugin)) {
+    return fail("INVALID_SYNTHETIC_TARGET");
   }
-
-  // Reject any magic auth bypass env vars if supplied.
-  for (const key of Object.keys(env)) {
-    if (key.startsWith("CANVAS_STAGING_HEADER_") && FORBIDDEN_MAGIC_HEADER_RE.test(key.slice("CANVAS_STAGING_HEADER_".length).replaceAll("_", "-"))) {
-      return { ok: false, code: "MAGIC_AUTH_FORBIDDEN", message: "Magic auth bypass headers are forbidden." };
-    }
-  }
-
-  return {
-    ok: true,
-    config: {
-      targetOrigin: parsedUrl.origin,
-      hostname: parsedUrl.hostname,
-      expectedRevision: expectedRevision.toLowerCase(),
-      boardId,
-      cookieA: env.CANVAS_STAGING_COOKIE_A ?? "",
-      cookieB: env.CANVAS_STAGING_COOKIE_B ?? "",
-      moveCount: Math.max(4, Math.min(200, Number.parseInt(env.CANVAS_STAGING_MOVE_COUNT ?? "24", 10) || 24)),
-      pollIntervalMs: Math.max(50, Number.parseInt(env.CANVAS_STAGING_POLL_INTERVAL_MS ?? String(DEFAULT_POLL_INTERVAL_MS), 10) || DEFAULT_POLL_INTERVAL_MS),
-      idleWindowMs: Math.max(0, Number.parseInt(env.CANVAS_STAGING_IDLE_WINDOW_MS ?? "30000", 10) || 30_000),
-      seed: Number.parseInt(env.CANVAS_STAGING_SEED ?? "20261228", 10) || 20261228,
-    },
-  };
+  const moveCount = Number(env.CANVAS_STAGING_MOVE_COUNT ?? 24);
+  const idleWindowMs = Number(env.CANVAS_STAGING_IDLE_WINDOW_MS ?? 30_000);
+  const seed = Number(env.CANVAS_STAGING_SEED ?? 20261228);
+  if (!Number.isInteger(moveCount) || moveCount < 4 || moveCount > 200 || !Number.isInteger(seed) ||
+      !Number.isInteger(idleWindowMs) || idleWindowMs < 1500 || idleWindowMs > 300_000) return fail("INVALID_WORKLOAD");
+  return { ok: true, config: { local, targetOrigin, expectedRevision: expectedRevision.toLowerCase(),
+    target: { site, plugin, share }, moveCount, idleWindowMs, seed } };
 }
 
 /** Deterministic Mulberry32 PRNG for reproducible non-phase-biased send schedules. */
@@ -153,14 +90,14 @@ export function createSeededRandom(seed = 20261228) {
 
 /**
  * Generates varied inter-send delays spanning the full polling phase [0, pollIntervalMs)
- * plus mixed burst and quiet pauses to avoid phase-biased latency measurements.
+ * with one poll period of headroom so a single-card snapshot need not coalesce moves.
  */
 export function generateVariedSendDelays({
   count = 24,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
   seed = 20261228,
-  minDelayMs = 25,
-  maxDelayMs = Math.round(pollIntervalMs * 1.45),
+  minDelayMs = pollIntervalMs + 25,
+  maxDelayMs = minDelayMs + pollIntervalMs,
 } = {}) {
   const rand = createSeededRandom(seed);
   const delays = [];
@@ -168,13 +105,7 @@ export function generateVariedSendDelays({
   let cumulativeMs = 0;
 
   for (let i = 0; i < count; i++) {
-    // Mix bursts (every 4th move) with phase-uniform jitter across [minDelayMs, maxDelayMs]
-    let delay;
-    if (i % 4 === 1) {
-      delay = Math.round(minDelayMs + rand() * Math.max(10, Math.min(140, pollIntervalMs * 0.25)));
-    } else {
-      delay = Math.round(minDelayMs + rand() * Math.max(1, maxDelayMs - minDelayMs));
-    }
+    const delay = Math.round(minDelayMs + rand() * (maxDelayMs - minDelayMs));
     delays.push(delay);
     cumulativeMs += delay;
     const phase = cumulativeMs % pollIntervalMs;
@@ -239,7 +170,7 @@ export function classifyHibernationEvidence({
       afterInstanceId,
     };
   }
-  if (beforeInstanceId !== afterInstanceId && socketStayedConnected) {
+  if (beforeInstanceId !== afterInstanceId && socketStayedConnected && afterRuntime.bootedAt > beforeRuntime.bootedAt) {
     return {
       status: "observed_eviction_and_wake",
       realCloudEvictionProven: true,
@@ -252,9 +183,9 @@ export function classifyHibernationEvidence({
   }
   if (beforeInstanceId !== afterInstanceId) {
     return {
-      status: "instance_changed_after_reconnect",
+      status: socketStayedConnected ? "unknown" : "instance_changed_after_reconnect",
       realCloudEvictionProven: false,
-      socketStayedConnected: false,
+      socketStayedConnected,
       beforeInstanceId,
       afterInstanceId,
     };
@@ -268,32 +199,15 @@ export function classifyHibernationEvidence({
   };
 }
 
-export function normalizeServerTelemetry(raw) {
-  if (!raw || typeof raw !== "object") {
-    return {
-      status: "unknown",
-      doRequests: null,
-      sqliteRowsRead: null,
-      sqliteRowsWritten: null,
-    };
+export function serverDeltas(before, after) {
+  const result = { status: "unknown" };
+  for (const key of ["doRequests", "sqliteRowsRead", "sqliteRowsWritten"]) {
+    const a = before?.[key], b = after?.[key];
+    const valid = Number.isSafeInteger(a) && Number.isSafeInteger(b) && a >= 0 && b >= a;
+    result[key] = valid ? b - a : null;
+    if (valid) result.status = "observed";
   }
-  const hasAny = Number.isFinite(raw.doRequests) ||
-    Number.isFinite(raw.sqliteRowsRead) ||
-    Number.isFinite(raw.sqliteRowsWritten);
-  if (!hasAny) {
-    return {
-      status: "unknown",
-      doRequests: null,
-      sqliteRowsRead: null,
-      sqliteRowsWritten: null,
-    };
-  }
-  return {
-    status: "observed",
-    doRequests: Number.isFinite(raw.doRequests) ? raw.doRequests : null,
-    sqliteRowsRead: Number.isFinite(raw.sqliteRowsRead) ? raw.sqliteRowsRead : null,
-    sqliteRowsWritten: Number.isFinite(raw.sqliteRowsWritten) ? raw.sqliteRowsWritten : null,
-  };
+  return result;
 }
 
 /**
@@ -455,206 +369,82 @@ export async function verifyTargetRevision({ targetOrigin, expectedRevision, fet
       headers: { Accept: "application/json" },
       signal: AbortSignal.timeout(10_000),
     });
-  } catch (err) {
-    return { ok: false, code: "HEALTH_UNREACHABLE", message: err?.message ?? "Health request failed" };
+  } catch {
+    return fail("HEALTH_UNREACHABLE");
   }
-  if (!response.ok) {
-    return { ok: false, code: "HEALTH_HTTP_ERROR", status: response.status };
-  }
+  if (!response.ok || response.redirected) return fail("HEALTH_HTTP_ERROR");
   const data = await response.json().catch(() => null);
-  const actualRevision = typeof data?.revision === "string" ? data.revision.trim().toLowerCase() : null;
-  if (!actualRevision) {
-    return { ok: false, code: "REVISION_UNAVAILABLE", message: "/health response must include exact 40-char `revision`." };
+  if (typeof data?.revision !== "string" || !HEX_SHA_40_RE.test(data.revision)) return fail("REVISION_UNAVAILABLE");
+  if (data.revision.toLowerCase() !== expectedRevision) return fail("REVISION_MISMATCH");
+  if (data.ok !== true || data.service !== "dinkus-canvas-board" || data.disposable !== true) {
+    return fail("DISPOSABLE_TARGET_UNVERIFIED");
   }
-  if (actualRevision !== expectedRevision.toLowerCase()) {
-    return {
-      ok: false,
-      code: "REVISION_MISMATCH",
-      expectedRevision: expectedRevision.toLowerCase(),
-      actualRevision,
-    };
-  }
-  return { ok: true, revision: actualRevision, health: data };
+  return { ok: true };
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-/**
- * Runs the gated synthetic staging benchmark against a verified disposable target
- * or a local loopback harness (for unit tests of the measurement code).
- */
-export async function runSyntheticStagingBenchmark({
-  env = process.env,
-  allowLoopback = false,
-  fetchImpl = fetch,
-  wsDriver = null,
-  pollDriver = null,
-  sleepImpl = sleep,
-  now = () => performance.now(),
-  pricing = {},
-  simulatedEviction = false,
-} = {}) {
-  const gate = validateStagingTargetConfig(env, { allowLoopback });
-  if (!gate.ok) {
-    return { ok: false, phase: "safety_gate", error: gate };
-  }
+export async function runSyntheticStagingBenchmark({ env = process.env, local = false, fetchImpl = fetch, headless = false } = {}) {
+  const gate = validateStagingTargetConfig(env, { local });
+  if (!gate.ok) return { ok: false, phase: "safety_gate", error: gate };
   const cfg = gate.config;
-
-  const revCheck = await verifyTargetRevision({
-    targetOrigin: cfg.targetOrigin,
-    expectedRevision: cfg.expectedRevision,
-    fetchImpl,
-  });
-  if (!revCheck.ok) {
-    return { ok: false, phase: "revision_check", error: revCheck };
+  let browser;
+  let phase = "revision_check";
+  async function checkRevision() {
+    phase = "revision_check";
+    const result = await verifyTargetRevision({ ...cfg, fetchImpl });
+    if (!result.ok) throw result;
   }
-
-  if (!wsDriver || !pollDriver) {
+  try {
+    await checkRevision();
+    phase = "browser_launch";
+    const { chromium } = createRequire(import.meta.url)("playwright");
+    browser = await chromium.launch({ headless: local && headless });
+    phase = "manual_login";
+    if (!local || !headless) console.error("Complete ordinary EmDash sign-in and consent in both fresh windows (5 min). Do not interact afterwards.");
+    const pages = await Promise.all([0, 1].map(async () => {
+      const context = await browser.newContext({ serviceWorkers: "block", acceptDownloads: false });
+      const page = await context.newPage();
+      // Keep bootstrap + auth intact but prevent the UI's extra polling loop.
+      await page.route(`${cfg.targetOrigin}/assets/app.js`, route => route.abort());
+      await page.goto(`${cfg.targetOrigin}/open?${new URLSearchParams(cfg.target)}`, { waitUntil: "commit" });
+      await page.waitForURL(`${cfg.targetOrigin}/board`, { timeout: 300_000 });
+      return page;
+    }));
+    await checkRevision();
+    phase = "browser_measurement";
+    const schedule = generateVariedSendDelays({ count: cfg.moveCount, seed: cfg.seed });
+    const { websocket, polling650ms, reconnectFromZero, idleProbe } = await measureBoard(pages, cfg, schedule);
+    await checkRevision();
+    for (const result of [websocket, polling650ms]) {
+      result.latency = summarizeLatencies(result.samples);
+      delete result.samples;
+      result.droppedCount = cfg.moveCount - result.latency.count;
+      result.serverTelemetry = serverDeltas(result.before, result.after);
+      delete result.before;
+      delete result.after;
+    }
+    websocket.reconnectFromZero = reconnectFromZero;
+    const { beforeRuntime, afterRuntime } = idleProbe;
+    websocket.hibernationEvidence = classifyHibernationEvidence({
+      ...idleProbe,
+      simulated: local && beforeRuntime && afterRuntime && beforeRuntime.instanceId !== afterRuntime.instanceId,
+    });
     return {
-      ok: false,
-      phase: "driver_required",
-      error: {
-        code: "STAGE_DRIVER_NOT_WIRED",
-        message: "Phase 2 must wire concrete staging WebSocket and HTTP polling drivers after unified Worker integration.",
-      },
+      ok: !websocket.droppedCount && !polling650ms.droppedCount && reconnectFromZero.ok && idleProbe.socketStayedConnected,
+      target: { local, origin: cfg.targetOrigin, revision: cfg.expectedRevision },
+      sendTiming: schedule, websocket, polling650ms, costModel: modelBoardHourCost(),
     };
+  } catch (error) {
+    // Never print Playwright errors, URLs, response bodies or page content.
+    return { ok: false, phase, error: phase === "revision_check" && error?.ok === false ? error : fail("BENCHMARK_FAILED") };
+  } finally {
+    await browser?.close().catch(() => {});
   }
-
-  const schedule = generateVariedSendDelays({
-    count: cfg.moveCount,
-    pollIntervalMs: cfg.pollIntervalMs,
-    seed: cfg.seed,
-  });
-
-  // 1. Measure opt-in WebSocket path with varied send timing
-  const wsLatencies = [];
-  const wsExpectedIds = [];
-  const wsObservedIds = new Set();
-  const wsClientCounts = { upgrades: 0, framesSent: 0, framesReceived: 0, pingsSent: 0 };
-
-  const wsSession = await wsDriver.connectPair({
-    targetOrigin: cfg.targetOrigin,
-    boardId: cfg.boardId,
-    cookieA: cfg.cookieA,
-    cookieB: cfg.cookieB,
-  });
-  wsClientCounts.upgrades += 2;
-
-  for (let i = 0; i < schedule.delaysMs.length; i++) {
-    await sleepImpl(schedule.delaysMs[i]);
-    const opId = `ws-op-${i + 1}`;
-    wsExpectedIds.push(opId);
-    const t0 = now();
-    wsClientCounts.framesSent++;
-    const delivered = await wsSession.sendAndAwaitPeer({ opId, x: (i + 1) * 17, y: (i + 1) * 11 });
-    if (delivered?.received) {
-      wsClientCounts.framesReceived++;
-      wsObservedIds.add(opId);
-      wsLatencies.push(Math.max(0, (delivered.receivedAt ?? now()) - t0));
-    }
-  }
-  const wsDroppedCount = wsExpectedIds.filter(id => !wsObservedIds.has(id)).length;
-
-  // 2. Measure reconnect after background/resume at seq=0 and replay convergence
-  const reconnectResult = await wsSession.testReconnectFromZero({
-    targetOrigin: cfg.targetOrigin,
-    boardId: cfg.boardId,
-    movesWhileOffline: 3,
-  });
-
-  // 3. Idle window + eviction/wake probe (distinguishing real vs simulated vs unknown)
-  const beforeRuntime = await wsSession.probeRuntime();
-  if (cfg.idleWindowMs > 0) {
-    await sleepImpl(cfg.idleWindowMs);
-    wsClientCounts.pingsSent++;
-  }
-  const afterProbe = await wsSession.probeAfterIdle();
-  const hibernationEvidence = classifyHibernationEvidence({
-    beforeRuntime,
-    afterRuntime: afterProbe?.runtime ?? null,
-    socketStayedConnected: Boolean(afterProbe?.socketStayedConnected),
-    simulated: Boolean(simulatedEviction || afterProbe?.simulated),
-  });
-  const wsServerTelemetry = normalizeServerTelemetry(await wsSession.readServerTelemetry?.());
-  await wsSession.close();
-
-  // 4. Measure existing 650ms polling baseline with the exact same varied send timing
-  const pollLatencies = [];
-  const pollExpectedIds = [];
-  const pollObservedIds = new Set();
-  const pollClientCounts = { httpRequests: 0 };
-
-  const pollSession = await pollDriver.connectPair({
-    targetOrigin: cfg.targetOrigin,
-    boardId: `${cfg.boardId}-poll`,
-    pollIntervalMs: cfg.pollIntervalMs,
-    cookieA: cfg.cookieA,
-    cookieB: cfg.cookieB,
-  });
-
-  for (let i = 0; i < schedule.delaysMs.length; i++) {
-    await sleepImpl(schedule.delaysMs[i]);
-    const opId = `poll-op-${i + 1}`;
-    pollExpectedIds.push(opId);
-    const t0 = now();
-    const delivered = await pollSession.sendAndAwaitPeer({ opId, x: (i + 1) * 17, y: (i + 1) * 11 });
-    pollClientCounts.httpRequests += delivered?.httpRequests ?? 1;
-    if (delivered?.received) {
-      pollObservedIds.add(opId);
-      pollLatencies.push(Math.max(0, (delivered.receivedAt ?? now()) - t0));
-    }
-  }
-  const pollDroppedCount = pollExpectedIds.filter(id => !pollObservedIds.has(id)).length;
-  const pollServerTelemetry = normalizeServerTelemetry(await pollSession.readServerTelemetry?.());
-  await pollSession.close();
-
-  const costModel = modelBoardHourCost({ pricing });
-  const totalDropped = wsDroppedCount + pollDroppedCount + (reconnectResult?.droppedCount ?? 0);
-  const ok = totalDropped === 0 && Boolean(reconnectResult?.ok);
-
-  // Never include cookies or credentials in the returned report!
-  return {
-    ok,
-    target: {
-      origin: cfg.targetOrigin,
-      revision: revCheck.revision,
-      syntheticBoardId: cfg.boardId,
-      disposableConfirmed: true,
-    },
-    sendTiming: {
-      seed: schedule.seed,
-      moveCount: schedule.delaysMs.length,
-      minDelayMs: schedule.minDelayMs,
-      maxDelayMs: schedule.maxDelayMs,
-      stddevMs: schedule.stddevMs,
-      pollingPhaseQuartilesCovered: schedule.pollingPhaseQuartilesCovered,
-    },
-    websocket: {
-      latency: summarizeLatencies(wsLatencies),
-      droppedCount: wsDroppedCount,
-      clientObserved: wsClientCounts,
-      serverTelemetry: wsServerTelemetry,
-      reconnectFromZero: reconnectResult,
-      hibernationEvidence,
-    },
-    polling650ms: {
-      pollIntervalMs: cfg.pollIntervalMs,
-      latency: summarizeLatencies(pollLatencies),
-      droppedCount: pollDroppedCount,
-      clientObserved: pollClientCounts,
-      serverTelemetry: pollServerTelemetry,
-    },
-    costModel,
-    deviceEvidenceDisclaimer:
-      "Synthetic harness results are NOT mobile device evidence. Run separate registered-phone Wi-Fi and cellular passes per docs/board-websocket-testing.md.",
-  };
 }
 
-// CLI entrypoint (gated — never executes network calls unless explicitly enabled).
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const result = await runSyntheticStagingBenchmark({ env: process.env, allowLoopback: false });
+  const args = process.argv.slice(2);
+  const result = args.length === 0 || (args.length === 1 && args[0] === "--local")
+    ? await runSyntheticStagingBenchmark({ local: args.length === 1 }) : fail("INVALID_ARGUMENTS");
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   if (!result.ok) process.exitCode = 1;
 }

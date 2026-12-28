@@ -2,7 +2,7 @@
 
 This document covers the isolated opt-in WebSocket transport helpers (`worker/src/transport/`), their unit tests, the gated synthetic staging benchmark (`worker/test/transport/staging-benchmark.js`), the real-device mobile test plan, and the Phase 2 unified Worker integration checklist.
 
-> **Phase 1 boundary**: Unit tests in Phase 1 verify only the isolated transport helpers and local benchmark measurement code. End-to-end unified Worker integration, deployed staging runs, and real mobile device verification belong to Phase 2.
+> **Boundary:** Browser transport clients can be exercised over real loopback HTTP and WebSockets. This is not built Worker, OAuth, rendered UI, cloud eviction, staging, or phone proof. The unified Worker still needs the integration in §5.
 
 ## Transport & Hibernation Invariants
 
@@ -34,42 +34,54 @@ Running the staging benchmark entrypoint without safety flags must fail closed w
 node worker/test/transport/staging-benchmark.js
 ```
 
-## 2. Gated Synthetic Staging Benchmark (Phase 2)
+### Opt-in loopback exercise
 
-After Phase 2 wires the transport helpers into the unified Worker and deploys a **disposable** staging Worker at an exact git commit SHA, run the synthetic benchmark with all safety gates explicitly set:
+With the repo's Node version, root dependencies (`playwright`, `ws`) and matching Chromium already installed:
 
 ```sh
-CANVAS_STAGING_BENCH_RUN=1 \
-CANVAS_STAGING_DISPOSABLE=1 \
-CANVAS_STAGING_TARGET_URL="https://<disposable-staging-host>.workers.dev" \
-CANVAS_STAGING_CONFIRM_HOST="<disposable-staging-host>.workers.dev" \
-CANVAS_STAGING_EXPECTED_REVISION="<exact-40-char-git-sha>" \
-CANVAS_STAGING_SYNTHETIC_BOARD_ID="bench-synthetic-<run-id>" \
-CANVAS_STAGING_COOKIE_A="<ephemeral-session-cookie-a>" \
-CANVAS_STAGING_COOKIE_B="<ephemeral-session-cookie-b>" \
+node --test worker/test/transport/loopback.js
+```
+
+This starts an ephemeral `127.0.0.1` listener, serves the unmodified transport modules and static synthetic documents, uses `createBoardSocketTransport` with in-memory SQLite replay, and closes everything on exit. No users, authentication, Worker or external endpoints. A fixture-only revision sentinel tests equality, not build provenance. It first rejects a mismatched second board, then runs both drivers headlessly. The second runtime probe recreates the transport on the same sockets **only in the fixture**.
+
+## 2. Authorized disposable benchmark (after integration)
+
+Only with separate approval, provision an isolated disposable Worker **and** EmDash site containing just a new synthetic share, a single unplaced design (`version: null`, `seq: 0`) and two authorized testers. No other traffic. This test commits moves; use a new share per run. A naming convention alone cannot establish isolation. Obtain the exact site, plugin ID and share UUID from the normal Open board link; do not supply a session or callback URL.
+
+Use the following for an approved **local** integrated build (replace the two placeholders):
+
+```sh
+export CANVAS_STAGING_BENCH_RUN=1 CANVAS_STAGING_DISPOSABLE=1
+export CANVAS_STAGING_EXPECTED_REVISION='<deployed-40-hex-sha>'
+export CANVAS_STAGING_SYNTHETIC_BOARD_ID='bench-synthetic-<lowercase-share-uuid>'
+export CANVAS_STAGING_PLUGIN_ID='canvas' # replace if different
+CANVAS_STAGING_TARGET_URL=http://127.0.0.1:8787 \
+CANVAS_STAGING_CONFIRM_HOST=127.0.0.1:8787 \
+CANVAS_STAGING_SITE_ORIGIN=http://127.0.0.1:4321 \
+node worker/test/transport/staging-benchmark.js --local
+```
+
+For a separately approved **staging** build set the four exports above for that build and its fresh share, then omit `--local`:
+
+```sh
+CANVAS_STAGING_TARGET_URL=https://board-staging.example \
+CANVAS_STAGING_CONFIRM_HOST=board-staging.example \
+CANVAS_STAGING_SITE_ORIGIN=https://shop-sandbox.example \
 node worker/test/transport/staging-benchmark.js
 ```
 
-### Safety Gates Enforced by Code
+- Local mode requires both origins to be HTTP `127.0.0.1` with explicit ports. Otherwise both must be canonical HTTPS origins, no port/path/credentials/query/fragment, no production labels, with a separate `staging`, `sandbox`, `test`, `disposable` or `ephemeral` token in the leftmost DNS label. `workers.dev` alone does not qualify. Confirmation includes any port.
+- `GET /health` must not redirect and must report `{ok:true, service:"dinkus-canvas-board", disposable:true, revision:"<exact SHA>"}` before browser launch, after sign-in and after measurement. The last two fields require integration. Never set the disposable marker on shared or production targets.
+- An authorized tester manually completes ordinary `/open?site=…&plugin=…&share=…` → EmDash consent → `/callback` → `/board` in **both** fresh Chromium contexts within five minutes. No imported profiles, storage, headers, automation of sign-in or credential inputs. Do not enable tracing or browser debug logs. Leave both windows alone after consent. The harness blocks `/assets/app.js` to avoid a second polling loop, not the login or authorization checks. It runs the actual `createBoardTransportClient` in each document, not pointer gestures or rendering.
 
-- Refuses to run unless `CANVAS_STAGING_BENCH_RUN=1` and `CANVAS_STAGING_DISPOSABLE=1`.
-- Rejects non-HTTPS targets (loopback is allowed only in programmatic local tests with `allowLoopback: true`).
-- Rejects production-like hostnames and requires `CANVAS_STAGING_CONFIRM_HOST` to match `URL.hostname` exactly.
-- Fetches `/health` (`redirect: "error"`) and requires an exact 40-character `revision` match before sending any benchmark traffic.
-- Requires `CANVAS_STAGING_SYNTHETIC_BOARD_ID` to begin with `bench-synthetic-` (no real store or merchant data).
-- Rejects magic auth bypass headers and never prints session cookies to stdout, logs, or JSON reports. Obtain session cookies through the normal disposable staging sign-in flow.
+### Contract and evidence
 
-### Measurements Recorded
-
-- **Varied send timing**: Uses a seeded PRNG (`CANVAS_STAGING_SEED`) to mix burst and phase-uniform inter-send delays across the full `650 ms` polling phase so polling latency is not distorted by fixed-interval phase bias.
-- **Latency p50 / p95**: Nearest-rank `min`, `p50`, `p95`, `max`, and `mean` delivery latency for both opt-in WebSocket and `650 ms` polling.
-- **Reconnect after background/resume & idle**: Explicit `sinceSeq: 0` reconnect replay convergence and dropped-event detection (`droppedCount > 0` fails the run).
-- **Eviction & wake evidence vs simulated**: Compares the Durable Object's in-memory `runtime.instanceId` and `bootedAt` before and after an idle window while the socket remains connected:
-  - `observed_eviction_and_wake` (`realCloudEvictionProven: true`): `instanceId` changed across the idle window and the socket stayed connected without client reconnect.
-  - `no_eviction_observed`: `instanceId` did not change (for example, idle window too short or local `workerd`, which does not evict Durable Objects per Cloudflare docs).
-  - `simulated_local_eviction`: Local unit harness only (`realCloudEvictionProven: false`).
-  - `unknown`: Target did not report runtime instance metadata.
-- **Requests & durable writes (`observed` vs `unknown`)**: Client-observed HTTP requests, WebSocket upgrades, and frames are always counted; server-side DO requests and SQLite rows read/written are marked `observed` only when returned by the target and `unknown` otherwise.
+- Reference `d7bd82a9` uses `#board-bootstrap.target = {site,plugin,share}` and same-origin JSON `POST /api/state` with `{target, includePreviews:false, change?:{id,x,y,version}}`. The synthetic prefix is a gate, not part of the UUID. Both bootstrap targets, HTTP `boardId`, placement and initial WS snapshots must agree before any moves. Conflicts, access errors and mismatched versions fail closed.
+- Provisional paths in `worker/test/transport/browser-driver.js`: serve `/assets/transport/client.js` and its relative modules, and upgrade `/api/ws?site=…&plugin=…&share=…` with `reconnect=1` only on resume. Enforce the target against the browser session on the server. Use the helper's snapshot, ack, event, replay and JSON ping/pong shapes; committed `event.payload` carries `clientOpId` and `card`. Verify CSP permits same-origin WS. These are **not** routes already available in the reference.
+- Pause, close and freeze the receiver in Chromium at sequence zero. Commit three changes, thaw, and check one sync from zero and the ordered replay of all three operations. This is a controlled desktop disconnect, not mobile background behavior.
+- Compare the same placement, start point, coordinates and seeded absolute schedule. `CANVAS_STAGING_SEED` defaults to `20261228`, `CANVAS_STAGING_MOVE_COUNT` to `24` (4–200). Jitter spans a full poll period with one period of headroom. No waiting for peer delivery between sends. Actual offsets expose sender stalls. Peer callback time minus sender time uses `performance.timeOrigin + performance.now()` on one machine. Only matching versions/coordinates (and WS operation and sequence) count. Nearest-rank p50/p95 exclude misses; unseen or coalesced movements after two final polling periods count as loss and fail the run.
+- Each mode reports active and idle durations and client-side HTTP requests, accepted logical moves, WS upgrades and frames; setup, replay, probes and reset are outside active/idle. The `650 ms` polling timer skips busy ticks. `CANVAS_STAGING_IDLE_WINDOW_MS` defaults to `30000` per mode (1500–300000). Optional authenticated `/api/state` `telemetry` monotonic board counters (`doRequests`, `sqliteRowsRead`, `sqliteRowsWritten`) are differenced across each active+idle run, including the ending state probe. Missing or regressed counters are unknown, never inferred from ACKs or the separate cost model.
+- JSON ping probes bracket WS idle. A changed instance ID, later boot time and uninterrupted sockets are evidence of wake on a verified cloud deployment. Missing metadata, unchanged instance, reconnect and local simulation do not prove cloud eviction. An `ok` delivery run alone is not eviction evidence.
 
 ## 3. Real Device Verification Plan (Phase 2 — Separate Wi-Fi & Cellular Passes)
 
@@ -122,12 +134,12 @@ Phase 2 resumes on `feat/board-websocket-transport` after `feat/worker-infinite-
 1. **Unified Worker & Durable Object wiring**:
    - Add an opt-in WebSocket upgrade route in the unified Worker, validating origin, session, board scope, and current EmDash permissions **in the Worker** before forwarding to the Durable Object.
    - Delegate Durable Object `fetch` (opt-in upgrade), `webSocketMessage`, `webSocketClose`, and `webSocketError` to `createBoardSocketTransport()` from `worker/src/transport/hibernation.js`.
-   - Expose exact deployed git `revision` on `/health` (and optional authenticated telemetry counters for staging verification).
+   - Expose exact deployed git `revision` and explicit disposable-only marker on `/health` (and optional authenticated telemetry counters for staging verification).
 2. **Board client opt-in wiring**:
    - Wire `createBoardTransportClient()` from `worker/src/transport/client.js` behind an explicit opt-in flag (`mode: "polling"` default preserved; `"auto"` falls back to `650 ms` polling; manual path without Pi/MCP preserved).
 3. **Worker test script & integration tests**:
    - Update `worker/package.json` test script to run both `test/*.test.js` and `test/transport/*.test.js`.
    - Add unified Worker + Durable Object integration tests exercising real HTTP upgrade, OAuth/session revocation, viewer role read-only, ephemeral drags, `sinceSeq: 0` reconnect, truncation snapshot fallback, and `650 ms` polling fallback end-to-end.
 4. **Staging deployment & verification** (with separate approval):
-   - Wire concrete WebSocket and HTTP polling drivers into `worker/test/transport/staging-benchmark.js`.
+   - Align §2's provisional routes with the final build. Verify ordinary sign-in, full mounted board behavior and the two browser drivers against that build locally first.
    - Deploy a disposable staging Worker at an exact commit SHA, execute the gated staging benchmark (confirming `observed_eviction_and_wake` and `droppedCount === 0`), and run the separate registered-phone Wi-Fi and cellular verification passes.
