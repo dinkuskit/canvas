@@ -27,7 +27,7 @@
       "boardUrl": {
         "type": "url",
         "label": "Board address (optional)",
-        "description": "Leave empty to work entirely in EmDash. With an address, editors can share one headline at a time and open it on that board.",
+        "description": "Leave empty to work entirely in EmDash. With an address, editors can share page headlines or variants and open them on that board.",
         "placeholder": "https://board.example.com/open"
       }
     },
