@@ -1,0 +1,57 @@
+name: Registry release checks
+
+# Repeatable non-publication verification for dinkus-canvas EmDash Registry
+# release automation. Runs offline release-gate, archive-validation, mock
+# partial-success/retry/failure tests, real local plugin bundle verification,
+# and a standalone clean EmDash site proof without any publish permissions.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: registry-release-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  registry-release-checks:
+    name: Verify EmDash Registry release prep & standalone plugin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Setup Node.js from .nvmrc
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Install plugin dependencies (ignore-scripts)
+        working-directory: plugin
+        run: npm ci --ignore-scripts
+
+      - name: Build and verify real dinkus-canvas Registry bundle (no publish)
+        run: |
+          set -euo pipefail
+          node plugin/scripts/bundle-and-verify.mjs \
+            --plugin-dir plugin \
+            --out-dir "${RUNNER_TEMP}/ci-plugin-bundle"
+
+      - name: Run offline release gate, archive, mock retry & failure tests
+        run: node --test plugin/test/release/registry-release.test.js
+
+      - name: Install Playwright Chromium for standalone EmDash proof
+        working-directory: plugin
+        run: node_modules/.bin/playwright install --with-deps chromium
+
+      - name: Run standalone disposable clean EmDash plugin test
+        run: node --test plugin/test/release/standalone-plugin.test.js
