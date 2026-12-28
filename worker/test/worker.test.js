@@ -237,9 +237,11 @@ test("full OAuth PKCE flow, scoped MCP board_open/board_propose, CSRF guard, CAS
   );
   assert.equal(replayRes.status, 403);
 
-  // 3. GET /board renders escaped shared headline via board_open without leaking tokens
+  // 3. GET /board renders escaped shared headline via board_open without leaking tokens,
+  //    and uses Referrer-Policy: same-origin so native POST forms still send a real Origin header.
   const boardRes = await worker.fetch(new Request(`${workerOrigin}/board`, { headers: { Cookie: cookie } }), mock.env);
   assert.equal(boardRes.status, 200);
+  assert.equal(boardRes.headers.get("referrer-policy"), "same-origin");
   const boardHtml = await boardRes.text();
   assert.ok(boardHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
   assert.equal(boardHtml.includes("tok_"), false);
