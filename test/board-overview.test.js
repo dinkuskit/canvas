@@ -233,6 +233,27 @@ test("multi-page overview grid, personal viewport isolation, compare any two, ke
   assert.ok(focusedBox && focusedBox.x >= 0 && focusedBox.x + focusedBox.width <= 391,
     `expected focused card centered in 390px viewport, got ${JSON.stringify(focusedBox)}`);
 
+  // Mobile: Jump to Contact or Overview while Chat is open reveals <main> before measuring
+  await mobile.locator('[data-tab="chat"]').tap();
+  await mobile.locator(".chat-drawer").waitFor({ state: "visible" });
+  await mobile.locator('[data-action="jump"]').tap();
+  await mobile.locator(".jump-search").fill("contact");
+  await mobile.keyboard.press("Enter");
+  await mobile.locator('article[data-id="contact-1"].focused-card').waitFor();
+  assert.equal(await mobile.locator(".chat-drawer").isHidden(), true);
+  const jumpFocusZoom = parseInt(await mobile.locator("output").textContent(), 10);
+  assert.ok(jumpFocusZoom >= 60, `expected real zoom after Jump from Chat, got ${jumpFocusZoom}%`);
+  const jumpBox = await mobile.locator('article[data-id="contact-1"]').boundingBox();
+  assert.ok(jumpBox && jumpBox.x >= 0 && jumpBox.x + jumpBox.width <= 391,
+    `expected jumped card centered in 390px viewport, got ${JSON.stringify(jumpBox)}`);
+  await mobile.locator('[data-tab="chat"]').tap();
+  await mobile.locator(".chat-drawer").waitFor({ state: "visible" });
+  await mobile.locator('[data-action="jump"]').tap();
+  await mobile.locator('.jump-menu [data-jump="__overview__"]').click();
+  assert.equal(await mobile.locator(".chat-drawer").isHidden(), true);
+  const jumpOverviewZoom = parseInt(await mobile.locator("output").textContent(), 10);
+  assert.ok(jumpOverviewZoom > 20, `expected real overview zoom after Jump to Overview from Chat, got ${jumpOverviewZoom}%`);
+
   await desktop.context().close();
   await mobile.context().close();
 });

@@ -8,6 +8,11 @@ const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const BOARD_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const PLACEMENT_ID_RE = /^[A-Za-z0-9_:-]{1,128}$/;
 const OPTION_ID_RE = /^[a-z0-9-]{1,64}$/;
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function validId(value, re) {
+  return typeof value === "string" && re.test(value) && !FORBIDDEN_KEYS.has(value);
+}
 
 export function boardStorageKey(boardId, placementId) {
   return JSON.stringify([boardId, placementId]);
@@ -47,11 +52,11 @@ function validateResourceRef(resource, storeId) {
 function normalizePlacement(raw, storeId, defaultSlot) {
   if (!raw || typeof raw !== "object") throw new Error("Invalid placement");
   const placementId = raw.placementId ?? raw.id;
-  if (typeof placementId !== "string" || !PLACEMENT_ID_RE.test(placementId)) {
+  if (!validId(placementId, PLACEMENT_ID_RE)) {
     throw new Error("Invalid placement");
   }
   const designId = raw.designId ?? raw.resource?.id ?? placementId;
-  if (typeof designId !== "string" || !BOARD_ID_RE.test(designId)) {
+  if (!validId(designId, BOARD_ID_RE)) {
     throw new Error("Invalid placement");
   }
   if (![raw.label, raw.by].every(s => typeof s === "string" && s.trim() && s.length <= 160)) {
@@ -178,7 +183,7 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
   const { resource, base, block: blockKey, field: pairField, options, boardId: pairBoardId } = structuredClone(pair);
   const { storeId, id: entryId, revision } = resource;
   const explicitBoardId = boardId ?? pairBoardId;
-  if (explicitBoardId !== undefined && (typeof explicitBoardId !== "string" || !BOARD_ID_RE.test(explicitBoardId))) {
+  if (explicitBoardId !== undefined && !validId(explicitBoardId, BOARD_ID_RE)) {
     throw new Error("Invalid comparison");
   }
   if (typeof base !== "string" || !base || !Array.isArray(options) || options.length > MAX_PLACEMENTS) {
@@ -190,9 +195,9 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
       options.some((o, i) => {
         const text = optionText(o);
         const pid = placementIds[i];
-        return typeof o.id !== "string" || !OPTION_ID_RE.test(o.id) ||
-          typeof pid !== "string" || !PLACEMENT_ID_RE.test(pid) ||
-          (o.designId !== undefined && (typeof o.designId !== "string" || !BOARD_ID_RE.test(o.designId))) ||
+        return !validId(o.id, OPTION_ID_RE) ||
+          !validId(pid, PLACEMENT_ID_RE) ||
+          (o.designId !== undefined && !validId(o.designId, BOARD_ID_RE)) ||
           typeof text !== "string" || !text.trim() || text.length > 320;
       })) {
     throw new Error("Invalid comparison");
@@ -306,9 +311,9 @@ export function board({
   validatePlacement,
   now = Date.now,
 }) {
-  if (typeof storeId !== "string" || !ID_RE.test(storeId) ||
-      typeof boardId !== "string" || !BOARD_ID_RE.test(boardId) ||
-      (projectId !== undefined && (typeof projectId !== "string" || !ID_RE.test(projectId))) ||
+  if (!validId(storeId, ID_RE) ||
+      !validId(boardId, BOARD_ID_RE) ||
+      (projectId !== undefined && !validId(projectId, ID_RE)) ||
       !Array.isArray(items) || items.length > MAX_PLACEMENTS) {
     throw new Error("Invalid board");
   }
@@ -430,7 +435,7 @@ export function board({
         const sourcePos = await positions.getVersioned(boardStorageKey(resolvedBoardId, source.placementId));
         if (sourcePos?.value.removed) throw new Error("Unknown placement");
         const newId = change.placementId;
-        if (typeof newId !== "string" || !PLACEMENT_ID_RE.test(newId)) throw new Error("Invalid placement");
+        if (!validId(newId, PLACEMENT_ID_RE)) throw new Error("Invalid placement");
         const newPos = await positions.getVersioned(boardStorageKey(resolvedBoardId, newId));
         if (placements.some(p => p.placementId === newId) || newPos?.value.removed) {
           throw new Error("Duplicate placement");

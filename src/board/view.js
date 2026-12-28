@@ -245,7 +245,16 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     syncChrome();
   }
 
+  function revealCanvas(nextTab) {
+    if (viewport.activeTab === "chat" || (viewport.panelOpen && main.clientWidth === 0)) {
+      viewport.panelOpen = false;
+      viewport.activeTab = nextTab;
+      syncChrome();
+    }
+  }
+
   function fitAll() {
+    revealCanvas("overview");
     viewport.mode = "overview";
     viewport.focusedCardId = null;
     viewport.activeTab = "overview";
@@ -291,6 +300,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   function focusCard(id, focusDom = false) {
     const card = cards.find(item => item.id === id);
     if (!card) return enterOverview();
+    revealCanvas("focus");
     viewport.mode = "focus";
     viewport.focusedCardId = card.id;
     viewport.activeTab = "focus";
@@ -364,6 +374,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
 
   function selectJump(id) {
     closeJump(false);
+    revealCanvas(id === "__overview__" ? "overview" : "focus");
     if (id === "__overview__") enterOverview(false);
     else focusCard(id, true);
   }

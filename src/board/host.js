@@ -57,7 +57,13 @@ export function boardHost(options) {
     db, storeId, boardId, projectId, title, items, resolveAccess, forkDesign, validatePlacement,
   });
   const active = { sync, member, preview, allowMutations: true, allowFork: typeof forkDesign === "function" };
-  return transport(origin, () => active);
+  const handle = transport(origin, () => active);
+  // Trusted server-only add operation; never accepts browser-supplied records over HTTP.
+  handle.add = (request, { boardVersion, item, x, y }) => sync(
+    conn => member(request, conn),
+    { op: "add", boardVersion, item, ...(x !== undefined && { x }), ...(y !== undefined && { y }) },
+  );
+  return handle;
 }
 
 // Save and option are trusted server operations, never browser-supplied data.

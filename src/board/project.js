@@ -27,7 +27,7 @@ function previewFor(previews, item) {
 
 function snapshot({ resource, block, base, field, boardId, options }, previews) {
   if (!Array.isArray(options)) throw new Error("Invalid comparison");
-  const documents = {};
+  const documentEntries = [];
   const choices = options.map(item => {
     const { id, headline, value, text, label, by, target, placementId, designId, revisionId, page, route, group, kind, forkedFrom } = item;
     const html = previewFor(previews, item);
@@ -52,7 +52,7 @@ function snapshot({ resource, block, base, field, boardId, options }, previews) 
         ...(Object.hasOwn(target, "blockVersion") && { blockVersion }),
       };
     }
-    documents[choice.placementId ?? choice.id] = html;
+    documentEntries.push([choice.placementId ?? choice.id, html]);
     return choice;
   });
   return {
@@ -65,7 +65,7 @@ function snapshot({ resource, block, base, field, boardId, options }, previews) 
       ...(boardId !== undefined && { boardId }),
       options: choices,
     },
-    documents,
+    documents: Object.fromEntries(documentEntries),
   };
 }
 

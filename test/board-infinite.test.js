@@ -595,4 +595,66 @@ test("review regressions: isolated coexisting legacy pairs, unsupported/unrender
   const review = await editor.reviewOption(view.base, pbState.cards[0].optionId);
   const savedDraft = await editor.save(review);
   assert.equal((await connect().open(savedDraft)).headline, "Made for the weekend");
+
+  // 6. Public boardHost.add() adds server-trusted items with auth + CAS + preview checks while HTTP rejects op:"add"
+  const hostWithAdd = boardHost({
+    origin, db, storeId: "demo", boardId: "public-add-board",
+    items: [{ placementId: "home-1", designId: "d-home", label: "Home", by: "Mira" }],
+    previews: { "d-home": "<h1>Home</h1>", "d-cart": "<h1>Cart</h1>" },
+    member: request => (request.headers.get("x-auth") === "ok" ? mira() : null),
+  });
+  const authedReq = (change, auth = "ok") => new Request(origin + "/board", {
+    method: "POST",
+    headers: { origin, "Content-Type": "application/json", "x-auth": auth },
+    body: JSON.stringify({ includePreviews: true, change }),
+  });
+  const beforeAdd = await (await hostWithAdd(authedReq())).json();
+  // Browser HTTP op:"add" remains blocked
+  assert.equal((await hostWithAdd(authedReq({ op: "add", boardVersion: beforeAdd.boardVersion, item: { placementId: "c", designId: "d-cart", label: "Cart", by: "Mira" } }))).status, 400);
+  // Server-trusted handle.add enforces auth and preview availability before persisting
+  await assert.rejects(
+    hostWithAdd.add(authedReq(undefined, "denied"), {
+      boardVersion: beforeAdd.boardVersion,
+      item: { placementId: "cart-1", designId: "d-cart", label: "Cart", by: "Mira" },
+    }),
+    /Access denied/,
+  );
+  await assert.rejects(
+    hostWithAdd.add(authedReq(), {
+      boardVersion: beforeAdd.boardVersion,
+      item: { placementId: "missing-1", designId: "d-missing", label: "Missing", by: "Mira" },
+    }),
+    /Invalid fork/,
+  );
+  const afterServerAdd = await hostWithAdd.add(authedReq(), {
+    boardVersion: beforeAdd.boardVersion,
+    item: { placementId: "cart-1", designId: "d-cart", label: "Cart", by: "Mira", page: "Cart", route: "/cart" },
+    x: 600,
+    y: 100,
+  });
+  assert.equal(afterServerAdd.conflict, false);
+  assert.equal(afterServerAdd.cards.length, 2);
+  const reopenedAdded = await (await hostWithAdd(authedReq())).json();
+  assert.equal(reopenedAdded.cards.length, 2);
+  assert.ok(reopenedAdded.cards.find(c => c.id === "cart-1").preview.includes("<h1>Cart</h1>"));
+
+  // 7. Prototype keys ("__proto__") are rejected as placementId / boardId / designId
+  const protoProject = await ws.create("Prototype key check");
+  const protoBoard = projectBoard({
+    origin, db, projectId: protoProject, resource: view.resource,
+    workspace: () => ws, member: () => mira(),
+  });
+  await assert.rejects(
+    protoBoard.save(req(), {
+      ...basePair,
+      resource: view.resource,
+      base: view.base,
+      options: [{ id: "opt-a", placementId: "__proto__", label: "Bad", by: "Mira", headline: "Test", target }],
+    }, { "__proto__": "<h1>Bad</h1>", "opt-a": "<h1>Bad</h1>" }),
+    /Invalid comparison/,
+  );
+  assert.throws(
+    () => board({ db, storeId: "demo", boardId: "__proto__", items: [] }),
+    /Invalid board/,
+  );
 });
