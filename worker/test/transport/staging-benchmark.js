@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 import { measureBoard } from "./browser-driver.js";
 
 const DEFAULT_POLL_INTERVAL_MS = 650;
+const DEFAULT_METADATA_REFRESH_INTERVAL_MS = 10_000;
 
 const HEX_SHA_40_RE = /^[0-9a-f]{40}$/i;
 const SYNTHETIC_BOARD_PREFIX = "bench-synthetic-";
@@ -225,6 +226,7 @@ export function modelBoardHourCost({
   const idleAssumptions = {
     peers: 2,
     pollIntervalMs: DEFAULT_POLL_INTERVAL_MS,
+    metadataRefreshIntervalMs: DEFAULT_METADATA_REFRESH_INTERVAL_MS, // connectBoard periodic authoritative /api/state refresh
     workerCpuMsPerPoll: 1.5,
     doActiveMsPerPoll: 8,
     sqliteReadsPerPoll: 4, // session + cards + presence
@@ -241,6 +243,7 @@ export function modelBoardHourCost({
   const activeAssumptions = {
     peers: 2,
     pollIntervalMs: DEFAULT_POLL_INTERVAL_MS,
+    metadataRefreshIntervalMs: DEFAULT_METADATA_REFRESH_INTERVAL_MS, // connectBoard periodic authoritative /api/state refresh
     movesPerMinute: 12, // committed card drops/edits per minute across peers
     ephemeralDragFramesPerMinute: 120, // live drag frames/min (0 SQLite writes on WS)
     workerCpuMsPerPoll: 1.5,
@@ -307,7 +310,10 @@ export function modelBoardHourCost({
 
   const idleWsUpgrades = idleAssumptions.wsUpgradesPerIdleHour + idleAssumptions.wsReconnectsPerIdleHour;
   const idleWsIncomingSyncs = idleAssumptions.wsReconnectsPerIdleHour;
-  const idleWsHibernation = computeBreakdown({
+  const idleMetadataRefreshesPerHour = idleAssumptions.metadataRefreshIntervalMs > 0
+    ? idleAssumptions.peers * (3_600_000 / idleAssumptions.metadataRefreshIntervalMs)
+    : 0;
+  const idleWsTransportOnly = computeBreakdown({
     workerRequests: idleWsUpgrades,
     workerCpuMs: idleWsUpgrades * 2,
     doBillableRequests: idleWsUpgrades + (idleWsIncomingSyncs / rates.wsIncomingBillingRatio),
@@ -315,11 +321,31 @@ export function modelBoardHourCost({
     sqliteRowsRead: idleWsUpgrades * idleAssumptions.wsReconnectSqliteReads,
     sqliteRowsWritten: idleWsUpgrades * idleAssumptions.wsReconnectSqliteWrites,
   });
+  const idleWsHibernation = computeBreakdown({
+    workerRequests: idleWsUpgrades + idleMetadataRefreshesPerHour,
+    workerCpuMs: idleWsUpgrades * 2 + idleMetadataRefreshesPerHour * idleAssumptions.workerCpuMsPerPoll,
+    doBillableRequests:
+      idleWsUpgrades +
+      (idleWsIncomingSyncs / rates.wsIncomingBillingRatio) +
+      idleMetadataRefreshesPerHour,
+    doActiveSeconds:
+      (idleWsUpgrades * idleAssumptions.wsReconnectActiveMs +
+        idleMetadataRefreshesPerHour * idleAssumptions.doActiveMsPerPoll) / 1000,
+    sqliteRowsRead:
+      idleWsUpgrades * idleAssumptions.wsReconnectSqliteReads +
+      idleMetadataRefreshesPerHour * idleAssumptions.sqliteReadsPerPoll,
+    sqliteRowsWritten:
+      idleWsUpgrades * idleAssumptions.wsReconnectSqliteWrites +
+      idleMetadataRefreshesPerHour * idleAssumptions.sqliteWritesPerPoll,
+  });
 
   // Active board-hour
   const activePollsPerHour = activeAssumptions.peers * (3_600_000 / activeAssumptions.pollIntervalMs);
   const activeMovesPerHour = activeAssumptions.movesPerMinute * 60;
   const activeDragsPerHour = activeAssumptions.ephemeralDragFramesPerMinute * 60;
+  const activeMetadataRefreshesPerHour = activeAssumptions.metadataRefreshIntervalMs > 0
+    ? activeAssumptions.peers * (3_600_000 / activeAssumptions.metadataRefreshIntervalMs)
+    : 0;
 
   const activePolling = computeBreakdown({
     workerRequests: activePollsPerHour + activeMovesPerHour,
@@ -331,13 +357,33 @@ export function modelBoardHourCost({
   });
 
   const activeWsIncomingMessages = activeMovesPerHour + activeDragsPerHour;
-  const activeWsHibernation = computeBreakdown({
+  const activeWsTransportOnly = computeBreakdown({
     workerRequests: activeAssumptions.wsUpgradesPerActiveHour,
     workerCpuMs: activeAssumptions.wsUpgradesPerActiveHour * 2,
     doBillableRequests: activeAssumptions.wsUpgradesPerActiveHour + (activeWsIncomingMessages / rates.wsIncomingBillingRatio),
     doActiveSeconds: (activeWsIncomingMessages * activeAssumptions.doActiveMsPerWsMessage) / 1000,
     sqliteRowsRead: activeMovesPerHour * activeAssumptions.sqliteReadsPerMove,
     sqliteRowsWritten: activeMovesPerHour * activeAssumptions.sqliteWritesPerMove + activeDragsPerHour * activeAssumptions.sqliteWritesPerDrag,
+  });
+  const activeWsHibernation = computeBreakdown({
+    workerRequests: activeAssumptions.wsUpgradesPerActiveHour + activeMetadataRefreshesPerHour,
+    workerCpuMs:
+      activeAssumptions.wsUpgradesPerActiveHour * 2 +
+      activeMetadataRefreshesPerHour * activeAssumptions.workerCpuMsPerPoll,
+    doBillableRequests:
+      activeAssumptions.wsUpgradesPerActiveHour +
+      (activeWsIncomingMessages / rates.wsIncomingBillingRatio) +
+      activeMetadataRefreshesPerHour,
+    doActiveSeconds:
+      (activeWsIncomingMessages * activeAssumptions.doActiveMsPerWsMessage +
+        activeMetadataRefreshesPerHour * activeAssumptions.doActiveMsPerPoll) / 1000,
+    sqliteRowsRead:
+      activeMovesPerHour * activeAssumptions.sqliteReadsPerMove +
+      activeMetadataRefreshesPerHour * activeAssumptions.sqliteReadsPerPoll,
+    sqliteRowsWritten:
+      activeMovesPerHour * activeAssumptions.sqliteWritesPerMove +
+      activeDragsPerHour * activeAssumptions.sqliteWritesPerDrag +
+      activeMetadataRefreshesPerHour * activeAssumptions.sqliteWritesPerPoll,
   });
 
   return {
@@ -347,16 +393,19 @@ export function modelBoardHourCost({
       "Outgoing WebSocket frames and setWebSocketAutoResponse('ping','pong') frames incur $0 DO compute and 0 GB-s duration per official docs.",
       "Incoming WebSocket frames are billed at 20:1 against DO compute requests per official docs.",
       "Ephemeral drag frames incur 0 SQLite writes on the WebSocket path.",
+      "websocketHibernation includes the shipped connectBoard periodic authoritative /api/state metadata refresh (default 10s per peer, including presence SQLite writes); websocketTransportOnly isolates the WebSocket transport layer without periodic metadata refreshes.",
     ],
     idleBoardHour: {
       assumptions: idleAssumptions,
       polling650ms: idlePolling,
       websocketHibernation: idleWsHibernation,
+      websocketTransportOnly: idleWsTransportOnly,
     },
     activeBoardHour: {
       assumptions: activeAssumptions,
       polling650ms: activePolling,
       websocketHibernation: activeWsHibernation,
+      websocketTransportOnly: activeWsTransportOnly,
     },
   };
 }
@@ -437,6 +486,11 @@ export async function runSyntheticStagingBenchmark({ env = process.env, local = 
     });
     return {
       ok: !websocket.droppedCount && !polling650ms.droppedCount && reconnectFromZero.ok && idleProbe.socketStayedConnected,
+      measurementScope: {
+        harness: "transport_client_only",
+        includesPeriodicMetadataRefresh: false,
+        note: "Aborts /assets/app.js and measures createBoardTransportClient directly; shipped-board periodic 10s /api/state metadata refresh is accounted for in costModel.*.websocketHibernation.",
+      },
       target: { local, origin: cfg.targetOrigin, revision: cfg.expectedRevision },
       sendTiming: schedule, websocket, polling650ms, costModel: modelBoardHourCost(),
     };

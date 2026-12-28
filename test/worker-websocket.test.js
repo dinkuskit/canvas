@@ -949,7 +949,12 @@ test("runnable staging benchmark executes end-to-end against actual built Worker
   assert.ok(result.websocket.serverTelemetry.sqliteRowsWritten < result.polling650ms.serverTelemetry.sqliteRowsWritten);
   // Local workerd run never claims real cloud eviction
   assert.equal(result.websocket.hibernationEvidence.realCloudEvictionProven, false);
+  assert.equal(result.measurementScope.harness, "transport_client_only");
+  assert.equal(result.measurementScope.includesPeriodicMetadataRefresh, false);
   assert.equal(result.costModel.pricingRates.wsIncomingBillingRatio, 20);
+  assert.ok(result.costModel.idleBoardHour.websocketHibernation.quantities.workerRequests >= 720);
+  assert.ok(result.costModel.idleBoardHour.websocketHibernation.quantities.sqliteRowsWritten >= 1_440);
+  assert.equal(result.costModel.idleBoardHour.websocketTransportOnly.quantities.sqliteRowsWritten, 0);
 });
 
 test("built Worker in workerd: presence reauthorizes recipients (4403), clears disconnected actor drags, and carries fresh metadata on replay", async t => {

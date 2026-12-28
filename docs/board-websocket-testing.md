@@ -73,7 +73,7 @@ node worker/test/transport/staging-benchmark.js
 
 - `GET /health` must not redirect and must return `{ ok: true, service: "dinkus-canvas-board", disposable: true, revision: "<exact 40-hex SHA>" }` before browser launch, after sign-in, and after measurement.
 - Both fresh Chromium contexts complete ordinary `/open` -> EmDash OAuth consent -> `/callback` -> `/board` sign-in manually. No imported profiles, magic auth headers, or credential inputs are accepted.
-- The benchmark runs `createBoardTransportClient` from `/assets/board.js` against `/api/ws` and `/api/state`, testing `sinceSeq: 0` offline replay, varied seeded send timing spanning the full `650 ms` polling phase, active and idle windows, observed vs unknown server telemetry counters (`doRequests`, `sqliteRowsRead`, `sqliteRowsWritten`), honest hibernation eviction classification, and separate modeled cost.
+- The benchmark runs `createBoardTransportClient` from `/assets/board.js` against `/api/ws` and `/api/state` (aborting `/assets/app.js` so live counts isolate the transport layer, recorded as `measurementScope.harness = "transport_client_only"`), testing `sinceSeq: 0` offline replay, varied seeded send timing spanning the full `650 ms` polling phase, active and idle windows, observed vs unknown server telemetry counters (`doRequests`, `sqliteRowsRead`, `sqliteRowsWritten`), honest hibernation eviction classification, and separate modeled cost.
 
 ## 3. Real Device Verification Plan (Separate Approval Required)
 
@@ -86,7 +86,7 @@ Run two separate passes on an actual registered phone against the verified dispo
 
 ## 4. Modeled Cost per Idle & Active Board-Hour
 
-`modelBoardHourCost({ pricing, idle, active })` in `worker/test/transport/staging-benchmark.js` reports marginal USD cost separately from observed runtime counters, using configurable Cloudflare Workers Paid Plan & Durable Objects SQLite rates (checked `2026-12-28`, excluding the `$5.00/mo` base subscription):
+`modelBoardHourCost({ pricing, idle, active })` in `worker/test/transport/staging-benchmark.js` reports marginal USD cost separately from observed transport-only runtime counters, using configurable Cloudflare Workers Paid Plan & Durable Objects SQLite rates (checked `2026-12-28`, excluding the `$5.00/mo` base subscription). `websocketHibernation` includes the shipped `connectBoard` periodic `10 s` authoritative `/api/state` metadata refresh (`720` HTTP/DO requests and `1,440` presence SQLite writes per board-hour for 2 peers), while `websocketTransportOnly` isolates the WebSocket transport layer without periodic metadata refreshes:
 
 | Metered Dimension | Paid Plan Default (Configurable) | Notes from Official Docs |
 | --- | --- | --- |

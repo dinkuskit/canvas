@@ -115,8 +115,13 @@ test("modeled idle/active cost remains configurable and separate from measured c
   const model = modelBoardHourCost();
   assert.equal(model.pricingRates.wsIncomingBillingRatio, 20);
   assert.ok(model.idleBoardHour.polling650ms.quantities.workerRequests > 11_000);
-  assert.equal(model.idleBoardHour.websocketHibernation.quantities.sqliteRowsWritten, 0);
-  for (const { polling650ms, websocketHibernation } of [model.idleBoardHour, model.activeBoardHour]) {
+  // Complete shipped-board WS idle model includes periodic 10s /api/state metadata refresh (720 req/hr, 1440 presence writes/hr for 2 peers)
+  assert.ok(model.idleBoardHour.websocketHibernation.quantities.workerRequests >= 720);
+  assert.ok(model.idleBoardHour.websocketHibernation.quantities.sqliteRowsWritten >= 1_440);
+  // Transport-only breakdown isolates the WebSocket layer without periodic metadata refreshes
+  assert.equal(model.idleBoardHour.websocketTransportOnly.quantities.sqliteRowsWritten, 0);
+  for (const { polling650ms, websocketHibernation, websocketTransportOnly } of [model.idleBoardHour, model.activeBoardHour]) {
+    assert.ok(websocketTransportOnly.quantities.sqliteRowsWritten < websocketHibernation.quantities.sqliteRowsWritten);
     assert.ok(websocketHibernation.quantities.sqliteRowsWritten < polling650ms.quantities.sqliteRowsWritten);
     assert.ok(websocketHibernation.usd.totalMarginalUsd < polling650ms.usd.totalMarginalUsd);
   }
