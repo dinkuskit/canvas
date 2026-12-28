@@ -7,9 +7,8 @@ import { parseAllowedOrigins, validateSiteOrigin } from "../src/auth.js";
 import { BOARD_VIEW_CSS, BOARD_VIEW_JS } from "../src/board-assets.js";
 import { CanvasBoardRoom, createWorkerHandler } from "../src/index.js";
 
-function createMockEnv(allowedOrigins) {
-  const db = new DatabaseSync(":memory:");
-  const sql = {
+function makeRoomSql(db) {
+  return {
     exec(query, ...params) {
       if (params.length === 0) {
         db.exec(query);
@@ -24,7 +23,11 @@ function createMockEnv(allowedOrigins) {
       return { toArray: () => [] };
     },
   };
-  const room = new CanvasBoardRoom({ storage: { sql } }, {});
+}
+
+function createMockEnv(allowedOrigins) {
+  const db = new DatabaseSync(":memory:");
+  const room = new CanvasBoardRoom({ storage: { sql: makeRoomSql(db) } }, {});
   return {
     env: {
       ALLOWED_EMDASH_ORIGINS: allowedOrigins,
@@ -159,6 +162,7 @@ function createFakeEmDash(siteOrigin, { crossOriginMeta = false, scopeOverride =
       codes.set(code, { challenge: u.searchParams.get("code_challenge"), scope: u.searchParams.get("scope"), share });
       return { code, state: u.searchParams.get("state") };
     },
+    seedToken(token, share) { tokens.set(token, { scope: "mcp:tools:dinkus-canvas", share }); },
     stopShare() { shareStopped = true; },
     revokeAll() { tokens.clear(); },
     revoked,
@@ -806,7 +810,7 @@ test("per-board DO sharding, multi-page designs, unknown placement rejection, JS
   assert.equal(okProp.status, 200);
   assert.equal((await okProp.json()).ok, true);
 
-  // Legacy unprefixed session cookie routes to board-v1 fallback room cleanly
+  // Legacy unprefixed session cookie shares one canonical board state owner with newly signed-in participants
   const legacyRoom = shardedEnv.BOARD_STATE.get(shardedEnv.BOARD_STATE.idFromName("board-v1"));
   await legacyRoom.fetch(new Request("https://board.internal/session/put", {
     method: "POST",
@@ -825,13 +829,145 @@ test("per-board DO sharding, multi-page designs, unknown placement rejection, JS
       expiresIn: 3600,
     }),
   }));
-  const legacyState = await worker.fetch(
+  const legacyMove = await worker.fetch(
     new Request(`${workerOrigin}/api/state`, {
       method: "POST",
       headers: { Cookie: "canvas_board_session=legacy_unprefixed_session", Origin: workerOrigin, "Content-Type": "application/json" },
-      body: JSON.stringify({ target }),
+      body: JSON.stringify({ target, change: { id: "plc_1", version: null, x: 410, y: 265 } }),
     }),
     shardedEnv,
   );
-  assert.equal(legacyState.status, 200);
+  assert.equal(legacyMove.status, 200);
+  const legacyMoveData = await legacyMove.json();
+  assert.equal(legacyMoveData.cards.find(c => c.id === "plc_1").x, 410);
+  assert.equal(legacyMoveData.cards.find(c => c.id === "plc_1").version, 1);
+
+  // Sharded participant sees the legacy participant's move and presence on the same board DO
+  const shardedSync = await (await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target }),
+    }),
+    shardedEnv,
+  )).json();
+  assert.equal(shardedSync.cards.find(c => c.id === "plc_1").x, 410);
+  assert.equal(shardedSync.cards.find(c => c.id === "plc_1").y, 265);
+  assert.equal(shardedSync.cards.find(c => c.id === "plc_1").version, 1);
+  assert.equal(shardedSync.people.length, 2);
+});
+
+test("pre-upgrade board-v1 shared-headline coordinates migrate once and stay synchronized across legacy and sharded cookies", async t => {
+  const siteOrigin = "https://events.example";
+  const workerOrigin = "https://board.example";
+  const share = randomUUID();
+  const target = { site: siteOrigin, plugin: "dinkus-canvas", share };
+  const fake = createFakeEmDash(siteOrigin);
+  const worker = createWorkerHandler({ fetchImpl: fake.fetchImpl });
+
+  const rooms = new Map();
+  const dbs = [];
+  const shardedEnv = {
+    ALLOWED_EMDASH_ORIGINS: siteOrigin,
+    BOARD_STATE: {
+      idFromName(name) { return name; },
+      get(name) {
+        if (!rooms.has(name)) {
+          const db = new DatabaseSync(":memory:");
+          dbs.push(db);
+          rooms.set(name, new CanvasBoardRoom({ storage: { sql: makeRoomSql(db) } }, {}));
+        }
+        return rooms.get(name);
+      },
+    },
+  };
+  t.after(() => { for (const db of dbs) db.close(); });
+
+  // Seed pre-upgrade board-v1 state: legacy unprefixed session + saved shared-headline card at (240, 185) v2
+  fake.seedToken("tok_legacy_upgrade", share);
+  const legacyRoom = shardedEnv.BOARD_STATE.get(shardedEnv.BOARD_STATE.idFromName("board-v1"));
+  await legacyRoom.fetch(new Request("https://board.internal/session/put", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sessionId: "legacy_preupgrade_cookie",
+      siteOrigin,
+      pluginId: "dinkus-canvas",
+      shareId: share,
+      accessToken: "tok_legacy_upgrade",
+      refreshToken: null,
+      tokenEndpoint: `${siteOrigin}/_emdash/api/oauth/token`,
+      revokeEndpoint: `${siteOrigin}/_emdash/api/oauth/token/revoke`,
+      clientId: "client-123",
+      scope: "mcp:tools:dinkus-canvas",
+      expiresIn: 3600,
+    }),
+  }));
+  await legacyRoom.fetch(new Request("https://board.internal/board/state", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      siteOrigin, pluginId: "dinkus-canvas", shareId: share,
+      sessionId: "legacy_preupgrade_cookie", label: "Legacy",
+      move: { id: "shared-headline", version: null, x: 100, y: 100 },
+    }),
+  }));
+  await legacyRoom.fetch(new Request("https://board.internal/board/state", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      siteOrigin, pluginId: "dinkus-canvas", shareId: share,
+      sessionId: "legacy_preupgrade_cookie", label: "Legacy",
+      move: { id: "shared-headline", version: 1, x: 240, y: 185 },
+    }),
+  }));
+
+  // Newly signed-in participant gets a prefixed board:<shard> cookie and inherits (240, 185, v2)
+  const flow = await signIn(worker, shardedEnv, fake, { workerOrigin, siteOrigin, share });
+  const cb = await worker.fetch(
+    new Request(`${workerOrigin}/callback?code=${flow.code}&state=${flow.state}`, { headers: { Cookie: flow.nonceCookie } }),
+    shardedEnv,
+  );
+  const shardedCookie = cookiePair(cb, "canvas_board_session").pair;
+
+  const newUserState = await (await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: shardedCookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, includePreviews: true }),
+    }),
+    shardedEnv,
+  )).json();
+  assert.equal(newUserState.cards.length, 1);
+  assert.equal(newUserState.cards[0].id, "shared-headline");
+  assert.equal(newUserState.cards[0].x, 240);
+  assert.equal(newUserState.cards[0].y, 185);
+  assert.equal(newUserState.cards[0].version, 2);
+  assert.equal("route" in newUserState.cards[0], false, "unknown route omitted instead of fabricated");
+
+  // Legacy cookie holder moves v2 -> v3 and new user sees v3 immediately
+  const legacyMove = await (await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: "canvas_board_session=legacy_preupgrade_cookie", Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, change: { id: "shared-headline", version: 2, x: 315, y: 210 } }),
+    }),
+    shardedEnv,
+  )).json();
+  assert.equal(legacyMove.conflict, false);
+  assert.equal(legacyMove.cards[0].version, 3);
+  assert.equal(legacyMove.cards[0].x, 315);
+
+  const newUserAfter = await (await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: shardedCookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target }),
+    }),
+    shardedEnv,
+  )).json();
+  assert.equal(newUserAfter.cards[0].version, 3);
+  assert.equal(newUserAfter.cards[0].x, 315);
+  assert.equal(newUserAfter.cards[0].y, 210);
+  assert.equal(newUserAfter.people.length, 2);
 });

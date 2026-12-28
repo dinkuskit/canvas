@@ -95,10 +95,41 @@ function getBoardRoom(env, shard) {
   return env.BOARD_STATE.get(env.BOARD_STATE.idFromName(`board:${shard}`));
 }
 
+function getLegacyRoom(env) {
+  return env.BOARD_STATE.get(env.BOARD_STATE.idFromName("board-v1"));
+}
+
 function getSessionRoom(env, sessionId) {
   const match = typeof sessionId === "string" ? SHARD_PREFIX_RE.exec(sessionId) : null;
   if (match) return getBoardRoom(env, match[1]);
-  return env.BOARD_STATE.get(env.BOARD_STATE.idFromName("board-v1"));
+  return getLegacyRoom(env);
+}
+
+/** Ensures pre-upgrade board-v1 card placements are migrated once into the canonical board shard. */
+async function resolveBoardRoom(env, session, migratedCache) {
+  const shard = await boardShardFor(session.siteOrigin, session.pluginId, session.shareId);
+  const boardRoom = getBoardRoom(env, shard);
+  const cacheKey = `${shard}:${boardKeyFor(session.siteOrigin, session.pluginId, session.shareId)}`;
+  if (migratedCache.has(cacheKey)) return boardRoom;
+  const target = {
+    siteOrigin: session.siteOrigin,
+    pluginId: session.pluginId,
+    shareId: session.shareId,
+  };
+  const status = await roomCall(boardRoom, "/board/migration-status", target);
+  if (!status.data?.migrated) {
+    const legacy = await roomCall(getLegacyRoom(env), "/board/export", target);
+    await roomCall(boardRoom, "/board/migrate", { ...target, cards: legacy.data?.cards ?? [] });
+  }
+  migratedCache.add(cacheKey);
+  return boardRoom;
+}
+
+async function deleteSessionAndPresence(sessionRoom, boardRoom, sessionId) {
+  await roomCall(sessionRoom, "/session/delete", { sessionId });
+  if (boardRoom && !SHARD_PREFIX_RE.test(sessionId)) {
+    await roomCall(boardRoom, "/presence/delete", { sessionId });
+  }
 }
 
 function requireSameOriginJson(request, url) {
@@ -164,7 +195,7 @@ function proposalErrorStatus(result) {
   return 400;
 }
 
-async function verifySessionAccess(session, sessionId, room, fetchImpl) {
+async function verifySessionAccess(session, sessionId, sessionRoom, boardRoom, fetchImpl) {
   let shared;
   try {
     shared = await callMcpTool({
@@ -180,7 +211,7 @@ async function verifySessionAccess(session, sessionId, room, fetchImpl) {
   }
   if (!shared.ok || shared.data?.error) {
     if (isAuthOrShareDenial(shared)) {
-      await roomCall(room, "/session/delete", { sessionId });
+      await deleteSessionAndPresence(sessionRoom, boardRoom, sessionId);
       return { ...shared, denied: true };
     }
     return { ...shared, retryable: true, status: 503 };
@@ -196,7 +227,7 @@ function normalizeDesigns(sharedData) {
       designId: String(d.designId),
       pageId: String(d.pageId),
       pageTitle: String(d.pageTitle || d.pageId),
-      route: String(d.route || "/"),
+      route: typeof d.route === "string" ? d.route : "",
       revisionId: String(d.revisionId || ""),
       label: String(d.label || "Headline"),
       before: typeof d.before === "string" ? d.before : String(d.text ?? ""),
@@ -211,7 +242,7 @@ function normalizeDesigns(sharedData) {
     designId: "shared-headline",
     pageId: "home",
     pageTitle: String(sharedData?.label || "Page"),
-    route: "/",
+    route: "",
     revisionId: "legacy",
     label: String(sharedData?.label || "Headline"),
     before: String(sharedData?.text ?? ""),
@@ -235,7 +266,7 @@ function renderCardPreview(design) {
     .before{margin:0;font-size:13px;color:#5f6d68}
     .before s{color:#7c8884}
   </style></head><body>
-    <div class="bar"><span>${escapeHtml(design.pageTitle)}</span><span class="route">${escapeHtml(design.route)}</span></div>
+    <div class="bar"><span>${escapeHtml(design.pageTitle)}</span>${design.route ? `<span class="route">${escapeHtml(design.route)}</span>` : ""}</div>
     <div class="kicker">${escapeHtml(design.label)}</div>
     <h1>${escapeHtml(design.text)}</h1>
     ${showBefore ? `<p class="before">Current: <s>${escapeHtml(design.before)}</s></p>` : ""}
@@ -256,7 +287,7 @@ function mergeBoardCards(designs, persistedCards, includePreviews) {
       pageId: d.pageId,
       revisionId: d.revisionId,
       page: d.pageTitle || d.pageId,
-      route: d.route || "/",
+      ...(d.route && { route: d.route }),
       group: d.pageId,
       kind: "page",
       label: d.label,
@@ -450,7 +481,7 @@ function renderBoardHtml(session, sharedData, boardState, notice) {
   const target = { site: session.siteOrigin, plugin: session.pluginId, share: session.shareId };
 
   const fallbackCards = cards.map(c =>
-    `<article data-id="${escapeHtml(c.id)}" data-design-id="${escapeHtml(c.designId)}" data-page-id="${escapeHtml(c.pageId)}" data-revision-id="${escapeHtml(c.revisionId)}" data-x="${Math.round(c.x)}" data-y="${Math.round(c.y)}"><h2>${escapeHtml(c.text)}</h2><p>${escapeHtml(c.page)} (${escapeHtml(c.route)}) · ${escapeHtml(c.label)}</p></article>`).join("");
+    `<article data-id="${escapeHtml(c.id)}" data-design-id="${escapeHtml(c.designId)}" data-page-id="${escapeHtml(c.pageId)}" data-revision-id="${escapeHtml(c.revisionId)}" data-x="${Math.round(c.x)}" data-y="${Math.round(c.y)}"><h2>${escapeHtml(c.text)}</h2><p>${escapeHtml(c.page)}${c.route ? ` (${escapeHtml(c.route)})` : ""} · ${escapeHtml(c.label)}</p></article>`).join("");
   const fallbackProposals = proposals.length
     ? `<ul>${proposals.map(p => `<li><strong>${escapeHtml(p.text)}</strong> (${escapeHtml(p.by)} · ${escapeHtml(p.status)})</li>`).join("")}</ul>`
     : `<p>No proposals sent from this board yet.</p>`;
@@ -489,6 +520,7 @@ function renderBoardHtml(session, sharedData, boardState, notice) {
 }
 
 export function createWorkerHandler({ fetchImpl = fetch } = {}) {
+  const migratedBoards = new Set();
   return {
     async fetch(request, env) {
       const url = new URL(request.url);
@@ -623,17 +655,18 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
       }
 
       const sessionId = parseCookie(request.headers.get("cookie"), COOKIE_NAME);
-      const room = sessionId ? getSessionRoom(env, sessionId) : null;
-      const session = sessionId && room
-        ? (await roomCall(room, "/session/get", { sessionId })).data?.session
+      const sessionRoom = sessionId ? getSessionRoom(env, sessionId) : null;
+      const session = sessionId && sessionRoom
+        ? (await roomCall(sessionRoom, "/session/get", { sessionId })).data?.session
         : null;
+      const boardRoom = session ? await resolveBoardRoom(env, session, migratedBoards) : null;
 
       if (url.pathname === "/board" && request.method === "GET") {
         if (!session) return html(401, `<div class="card"><h1>Not signed in</h1><p>Open the board link from EmDash to sign in.</p></div>`);
         if (!allowedOrigins.has(session.siteOrigin)) {
           return html(403, `<div class="card"><h1>Site not allowed</h1><p>Origin is no longer allowlisted.</p></div>`);
         }
-        const shared = await verifySessionAccess(session, sessionId, room, fetchImpl);
+        const shared = await verifySessionAccess(session, sessionId, sessionRoom, boardRoom, fetchImpl);
         if (shared.retryable) {
           return html(503, `<div class="card"><h1>Temporarily unavailable</h1><p>Could not reach EmDash to verify access. Please reload in a moment.</p></div>`);
         }
@@ -643,7 +676,7 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         if (shared.data?.error) {
           return html(404, `<div class="card"><h1>Share unavailable</h1><p>This share may have expired or been stopped in EmDash.</p></div>`);
         }
-        const boardRes = await roomCall(room, "/board/state", {
+        const boardRes = await roomCall(boardRoom, "/board/state", {
           siteOrigin: session.siteOrigin,
           pluginId: session.pluginId,
           shareId: session.shareId,
@@ -665,7 +698,7 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         if (!matchesSessionTarget(session, body?.target)) {
           return Response.json({ error: "BOARD_TARGET_MISMATCH" }, { status: 409, headers: securityHeaders(false) });
         }
-        const authCheck = await verifySessionAccess(session, sessionId, room, fetchImpl);
+        const authCheck = await verifySessionAccess(session, sessionId, sessionRoom, boardRoom, fetchImpl);
         if (authCheck.retryable) {
           return Response.json(
             { error: "UPSTREAM_UNAVAILABLE", retryable: true },
@@ -681,7 +714,7 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         const designs = normalizeDesigns(authCheck.data);
         const validCardIds = designs.map(d => d.placementId);
         const change = body?.change ?? body?.move ?? null;
-        const roomRes = await roomCall(room, "/board/state", {
+        const roomRes = await roomCall(boardRoom, "/board/state", {
           siteOrigin: session.siteOrigin,
           pluginId: session.pluginId,
           shareId: session.shareId,
@@ -781,7 +814,7 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
           const code = result.data?.error ?? (result.status >= 500 || result.status === 429 ? "UPSTREAM_UNAVAILABLE" : "SHARE_UNAVAILABLE");
           const status = proposalErrorStatus(result);
           if (status === 403 && isAuthOrShareDenial(result)) {
-            await roomCall(room, "/session/delete", { sessionId });
+            await deleteSessionAndPresence(sessionRoom, boardRoom, sessionId);
           }
           return respondError(status, code, {
             fallback: result.error,
@@ -816,7 +849,7 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
             token: session.accessToken,
             fetchImpl,
           });
-          await roomCall(room, "/session/delete", { sessionId });
+          await deleteSessionAndPresence(sessionRoom, boardRoom, sessionId);
         }
         return new Response(null, {
           status: 302,

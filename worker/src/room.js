@@ -68,6 +68,10 @@ export class CanvasBoardRoom {
         seen_at INTEGER NOT NULL,
         PRIMARY KEY (board_key, session_id)
       );
+      CREATE TABLE IF NOT EXISTS board_migrations (
+        board_key TEXT PRIMARY KEY,
+        migrated_at INTEGER NOT NULL
+      );
     `);
   }
 
@@ -161,6 +165,47 @@ export class CanvasBoardRoom {
     if (url.pathname === "/session/delete") {
       this.sql.exec("DELETE FROM sessions WHERE session_id = ?", body.sessionId);
       this.sql.exec("DELETE FROM presence WHERE session_id = ?", body.sessionId);
+      return Response.json({ ok: true });
+    }
+
+    if (url.pathname === "/presence/delete") {
+      this.sql.exec("DELETE FROM presence WHERE session_id = ?", body.sessionId);
+      return Response.json({ ok: true });
+    }
+
+    if (url.pathname === "/board/migration-status") {
+      const boardKey = boardKeyFor(body.siteOrigin, body.pluginId, body.shareId);
+      const rows = this.sql.exec("SELECT 1 FROM board_migrations WHERE board_key = ?", boardKey).toArray();
+      return Response.json({ migrated: rows.length > 0 });
+    }
+
+    if (url.pathname === "/board/export") {
+      const boardKey = boardKeyFor(body.siteOrigin, body.pluginId, body.shareId);
+      const cards = this.sql.exec(
+        "SELECT card_id, x, y, version FROM cards WHERE board_key = ? ORDER BY card_id",
+        boardKey,
+      ).toArray().map(r => ({ id: r.card_id, x: r.x, y: r.y, version: r.version }));
+      return Response.json({ cards });
+    }
+
+    if (url.pathname === "/board/migrate") {
+      const boardKey = boardKeyFor(body.siteOrigin, body.pluginId, body.shareId);
+      const done = this.sql.exec("SELECT 1 FROM board_migrations WHERE board_key = ?", boardKey).toArray();
+      if (!done.length) {
+        for (const card of Array.isArray(body.cards) ? body.cards : []) {
+          if (typeof card?.id === "string" && card.id && validCoord(card.x) && validCoord(card.y) &&
+              Number.isInteger(card.version) && card.version >= 1) {
+            this.sql.exec(
+              "INSERT OR IGNORE INTO cards (board_key, card_id, x, y, version, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+              boardKey, card.id, card.x, card.y, card.version, now,
+            );
+          }
+        }
+        this.sql.exec(
+          "INSERT OR IGNORE INTO board_migrations (board_key, migrated_at) VALUES (?, ?)",
+          boardKey, now,
+        );
+      }
       return Response.json({ ok: true });
     }
 

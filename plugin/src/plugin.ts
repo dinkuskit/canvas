@@ -69,10 +69,10 @@ function pageTitleOf(fields: Record<string, unknown>, entryId: string): string {
   return title ? title.slice(0, 160) : entryId;
 }
 
-function routeOf(fields: Record<string, unknown> | undefined, entryId: string): string {
+function routeOf(fields: Record<string, unknown> | undefined): string {
   const rawSlug = typeof fields?.slug === "string" ? fields.slug.trim().replace(/^\/+/, "") : "";
-  const slug = rawSlug || entryId;
-  return slug === "home" ? "/" : `/${slug}`;
+  if (!rawSlug) return "";
+  return rawSlug === "home" ? "/" : `/${rawSlug}`;
 }
 
 function revisionIdOf(baseRevision: unknown, createdAt: string, used: readonly string[]): string {
@@ -85,14 +85,15 @@ function designsOf(shareId: string, share: Share): SharedDesign[] {
   if (Array.isArray(share.designs) && share.designs.length) return share.designs;
   const pageId = share.entryId;
   const designId = `dsn_${shareId}`;
-  const placementId = `plc_${shareId}`;
+  // Legacy v1 Worker state persisted the single card under "shared-headline".
+  const placementId = "shared-headline";
   const revisionId = revisionIdOf(`rev_${share.createdAt}`, share.createdAt, [pageId, designId, placementId]);
   return [{
     placementId,
     designId,
     pageId,
     pageTitle: pageId,
-    route: routeOf(undefined, pageId),
+    route: "",
     revisionId,
     target: share.target,
     label: share.label,
@@ -165,7 +166,7 @@ async function upsertSharedDesign(
         createdAt,
       };
       current[matchIndex] = updated;
-      await shares(ctx).put(primary.id, shareRecord(current, primary.data.sharedBy, primary.data.createdAt, expiresAt));
+      await shares(ctx).put(primary.id, shareRecord(current, primary.data.sharedBy, primary.data.createdAt, primary.data.expiresAt));
       return { shareId: primary.id, design: updated };
     }
     if (current.length >= MAX_DESIGNS) return { error: "TOO_MANY_DESIGNS" };
@@ -187,7 +188,7 @@ async function upsertSharedDesign(
       createdAt,
     };
     current.push(added);
-    await shares(ctx).put(primary.id, shareRecord(current, primary.data.sharedBy, primary.data.createdAt, expiresAt));
+    await shares(ctx).put(primary.id, shareRecord(current, primary.data.sharedBy, primary.data.createdAt, primary.data.expiresAt));
     return { shareId: primary.id, design: added };
   }
 
@@ -395,7 +396,7 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
       const result = await upsertSharedDesign(ctx, {
         pageId: entry.id,
         pageTitle: pageTitleOf(draft.fields, entry.id),
-        route: routeOf(draft.fields, entry.id),
+        route: routeOf(draft.fields),
         baseRevision: draft.baseRevision,
         target: line.target,
         label: line.label,
@@ -427,7 +428,7 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
     const result = await upsertSharedDesign(ctx, {
       pageId: entry.id,
       pageTitle: pageTitleOf(draft.fields, entry.id),
-      route: routeOf(draft.fields, entry.id),
+      route: routeOf(draft.fields),
       baseRevision: draft.baseRevision,
       target: proposal.target,
       label: proposal.label,

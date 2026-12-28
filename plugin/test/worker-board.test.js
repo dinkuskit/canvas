@@ -267,6 +267,17 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
   const boardA = await approveOAuthAndOpenBoard(contextA, shareHref);
   assert.equal(await boardA.locator("article[data-id]").count(), 1);
   assert.equal(await boardA.locator('[data-action="remove"]:visible').count(), 0, "Worker board hides remove button");
+  const target = { site: site.url, plugin: "dinkus-canvas", share: shareId };
+  const initialStateSnap = await boardA.evaluate(async t => {
+    const res = await fetch("/api/state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: t }),
+    });
+    return res.json();
+  }, target);
+  const originalExpiresAt = initialStateSnap.expiresAt;
+  assert.ok(originalExpiresAt, "initial share has expiresAt");
 
   // 3. Share 2 designs on `events` (current headline + alternative variant) -> 2 pages, 3 designs total.
   await openCanvasPanel(eventsId);
@@ -285,8 +296,7 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
 
   await until(async () => (await boardA.locator("article[data-id]").count()) === 3, "3 cards appear on board A");
 
-  // Verify 4 distinct identity dimensions and zero leakage of unshared blocks/draft.
-  const target = { site: site.url, plugin: "dinkus-canvas", share: shareId };
+  // Verify 4 distinct identity dimensions, preserved share expiry, no fabricated entry-ID routes, and zero leakage.
   const stateSnap = await boardA.evaluate(async t => {
     const res = await fetch("/api/state", {
       method: "POST",
@@ -295,6 +305,7 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
     });
     return res.json();
   }, target);
+  assert.equal(stateSnap.expiresAt, originalExpiresAt, "adding designs preserves original 7-day share expiry");
   assert.equal(stateSnap.cards.length, 3);
   assert.equal(new Set(stateSnap.cards.map(c => c.pageId)).size, 2);
   assert.equal(new Set(stateSnap.cards.map(c => c.designId)).size, 3);
@@ -304,6 +315,7 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
     assert.notEqual(c.revisionId, c.pageId);
     assert.notEqual(c.revisionId, c.designId);
     assert.notEqual(c.revisionId, c.placementId);
+    assert.notEqual(c.route, `/${c.pageId}`, "never fabricate a route from an opaque entry ID");
   }
   const serializedState = JSON.stringify(stateSnap);
   for (const forbidden of ["Made to last", "Private backstage notes", "Secret internal draft"]) {
