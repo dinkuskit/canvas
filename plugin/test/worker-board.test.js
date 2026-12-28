@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -543,4 +545,263 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
   assert.equal(await boardA.locator("article[data-id]").count(), 0);
   assert.equal(await boardA.locator("iframe").count(), 0);
   assert.deepEqual(consoleErrors, [], `unexpected browser/CSP errors: ${consoleErrors.join("; ")}`);
+});
+
+test("real workerd Durable Object migrates pre-upgrade board-v1 storage into canonical board shard", { timeout: 120_000 }, async t => {
+  await mkdir(runs, { recursive: true });
+  const workerRoot = await mkdtemp(`${runs}worker-upgrade-do-`);
+  const shareId = randomUUID();
+  const legacyToken = "tok_legacy_workerd_upgrade";
+  const tokens = new Set([legacyToken]);
+  const proposals = [];
+
+  const mockSite = createServer(async (req, res) => {
+    const origin = `http://127.0.0.1:${mockSite.address().port}`;
+    const reqUrl = new URL(req.url, origin);
+    if (reqUrl.pathname === "/.well-known/oauth-protected-resource") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ resource: `${origin}/_emdash/api/mcp`, authorization_servers: [origin] }));
+      return;
+    }
+    if (reqUrl.pathname === "/.well-known/oauth-authorization-server") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        authorization_endpoint: `${origin}/oauth/authorize`,
+        token_endpoint: `${origin}/oauth/token`,
+        registration_endpoint: `${origin}/oauth/register`,
+        revocation_endpoint: `${origin}/oauth/revoke`,
+      }));
+      return;
+    }
+    if (reqUrl.pathname === "/oauth/register") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ client_id: "upgrade-client" }));
+      return;
+    }
+    if (reqUrl.pathname === "/oauth/token") {
+      const tok = `tok_new_${randomUUID()}`;
+      tokens.add(tok);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ access_token: tok, token_type: "Bearer", scope: "mcp:tools:dinkus-canvas", expires_in: 3600 }));
+      return;
+    }
+    if (reqUrl.pathname === "/_emdash/api/mcp") {
+      const auth = String(req.headers.authorization || "").replace(/^Bearer /, "");
+      if (!tokens.has(auth)) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { message: "UNAUTHORIZED" } }));
+        return;
+      }
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (rpc.params?.name === "dinkus-canvas__board_open") {
+        // Legacy v1 plugin response shape (no designs array)
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                label: "Store hero headline",
+                text: "Everyday essentials",
+                limit: 160,
+                expiresAt: "2027-01-04T00:00:00.000Z",
+                proposals,
+              }),
+            }],
+          },
+        }));
+        return;
+      }
+      if (rpc.params?.name === "dinkus-canvas__board_propose") {
+        // Strict v1 plugin rejects any key outside { share, text }
+        const extra = Object.keys(rpc.params.arguments || {}).filter(k => k !== "share" && k !== "text");
+        res.writeHead(200, { "content-type": "application/json" });
+        if (extra.length) {
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ error: "INVALID_INPUT" }) }] } }));
+          return;
+        }
+        proposals.push({ id: randomUUID(), text: rpc.params.arguments.text, by: "Collaborator", status: "open" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ id: proposals.at(-1).id, status: "open" }) }] } }));
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise(done => mockSite.listen(0, "127.0.0.1", done));
+  const siteOrigin = `http://127.0.0.1:${mockSite.address().port}`;
+  const workerPort = await freePort();
+
+  let worker = null;
+  t.after(async () => {
+    await worker?.stop();
+    await new Promise(done => mockSite.close(done));
+    await rm(workerRoot, { recursive: true, force: true });
+  });
+
+  // Step 1: Seed real pre-upgrade `board-v1` SQLite DO on disk via workerd (same uniqueKey + do-disk)
+  const wrangler = JSON.parse(await readFile(wranglerConfig, "utf8"));
+  const doBinding = wrangler.durable_objects.bindings[0];
+  const doDiskDir = join(workerRoot, "do-disk");
+  await mkdir(doDiskDir, { recursive: true });
+  const seedScript = join(workerRoot, "seed-legacy-v1.js");
+  await writeFile(seedScript, `
+export { CanvasBoardRoom } from "./room.js";
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/health") return new Response("ok");
+    const room = env.${doBinding.name}.get(env.${doBinding.name}.idFromName("board-v1"));
+    const body = await request.json();
+    const res = await room.fetch(new Request("https://board.internal" + url.pathname, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }));
+    return new Response(await res.text(), { status: res.status, headers: { "Content-Type": "application/json" } });
+  },
+};
+`);
+  const relRoom = relative(workerRoot, join(workerSrcDir, "room.js")).replaceAll("\\", "/");
+  const seedCapnp = join(workerRoot, "seed.capnp");
+  await writeFile(seedCapnp, `using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [
+    (name = "main", worker = .seedWorker),
+    (name = "do-disk", disk = (path = ${JSON.stringify(doDiskDir)}, writable = true)),
+  ],
+  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "main")],
+);
+const seedWorker :Workerd.Worker = (
+  modules = [
+    (name = "index.js", esModule = embed "seed-legacy-v1.js"),
+    (name = "room.js", esModule = embed ${JSON.stringify(relRoom)}),
+  ],
+  compatibilityDate = ${JSON.stringify(wrangler.compatibility_date)},
+  durableObjectStorage = (localDisk = "do-disk"),
+  durableObjectNamespaces = [
+    (className = ${JSON.stringify(doBinding.class_name)}, uniqueKey = "canvas-board-room", enableSql = true),
+  ],
+  bindings = [
+    (name = ${JSON.stringify(doBinding.name)}, durableObjectNamespace = ${JSON.stringify(doBinding.class_name)}),
+  ],
+);`);
+
+  const seedChild = spawn(workerdBin, ["serve", seedCapnp, "-s", `http=127.0.0.1:${workerPort}`], {
+    env: process.env,
+    cwd: workerRoot,
+  });
+  const seedClosed = new Promise(done => seedChild.on("close", done));
+  const seedOrigin = `http://127.0.0.1:${workerPort}`;
+  await until(() => fetch(`${seedOrigin}/health`).then(r => r.ok, () => false), "legacy seed workerd ready");
+
+  const legacyCookieValue = "legacy_preupgrade_workerd_session";
+  const seedPost = (path, payload) => fetch(`${seedOrigin}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  }).then(r => r.json());
+
+  await seedPost("/session/put", {
+    sessionId: legacyCookieValue,
+    siteOrigin,
+    pluginId: "dinkus-canvas",
+    shareId,
+    accessToken: legacyToken,
+    refreshToken: null,
+    tokenEndpoint: `${siteOrigin}/oauth/token`,
+    revokeEndpoint: `${siteOrigin}/oauth/revoke`,
+    clientId: "upgrade-client",
+    scope: "mcp:tools:dinkus-canvas",
+    expiresIn: 3600,
+  });
+  await seedPost("/board/state", {
+    siteOrigin, pluginId: "dinkus-canvas", shareId,
+    sessionId: legacyCookieValue, label: "Legacy",
+    move: { id: "shared-headline", version: null, x: 120, y: 80 },
+  });
+  await seedPost("/board/state", {
+    siteOrigin, pluginId: "dinkus-canvas", shareId,
+    sessionId: legacyCookieValue, label: "Legacy",
+    move: { id: "shared-headline", version: 1, x: 245, y: 190 },
+  });
+  seedChild.kill("SIGTERM");
+  await seedClosed;
+
+  // Step 2: Boot REAL upgraded Worker on the exact same persisted `do-disk` directory
+  worker = await startWorker({ port: workerPort, rootDir: workerRoot, allowedOrigins: siteOrigin });
+  const target = { site: siteOrigin, plugin: "dinkus-canvas", share: shareId };
+
+  // Sign in a fresh participant via OAuth -> creates a prefixed board:<shard> session cookie
+  const openRes = await fetch(
+    `${worker.origin}/open?site=${encodeURIComponent(siteOrigin)}&plugin=dinkus-canvas&share=${shareId}`,
+    { redirect: "manual" },
+  );
+  assert.equal(openRes.status, 302);
+  const nonceCookie = openRes.headers.getSetCookie().find(c => c.startsWith("canvas_oauth_nonce=")).split(";")[0];
+  const stateParam = new URL(openRes.headers.get("location")).searchParams.get("state");
+  const cbRes = await fetch(`${worker.origin}/callback?code=code_upgrade&state=${encodeURIComponent(stateParam)}`, {
+    headers: { Cookie: nonceCookie },
+    redirect: "manual",
+  });
+  assert.equal(cbRes.status, 302);
+  const shardedCookie = cbRes.headers.getSetCookie().find(c => c.startsWith("canvas_board_session=")).split(";")[0];
+
+  // Fresh sharded participant inherits migrated (245, 190, v2) from real board-v1 disk DO
+  const shardedState = await (await fetch(`${worker.origin}/api/state`, {
+    method: "POST",
+    headers: { Cookie: shardedCookie, Origin: worker.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ target }),
+  })).json();
+  assert.equal(shardedState.cards[0].id, "shared-headline");
+  assert.equal(shardedState.cards[0].x, 245);
+  assert.equal(shardedState.cards[0].y, 190);
+  assert.equal(shardedState.cards[0].version, 2);
+  assert.equal("designId" in shardedState.cards[0], false);
+  assert.equal("revisionId" in shardedState.cards[0], false);
+
+  // Legacy unprefixed cookie holder moves v2 -> v3 on the same canonical shard; fresh participant sees v3 + both peers
+  const legacyMove = await (await fetch(`${worker.origin}/api/state`, {
+    method: "POST",
+    headers: { Cookie: `canvas_board_session=${legacyCookieValue}`, Origin: worker.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ target, change: { id: "shared-headline", version: 2, x: 330, y: 215 } }),
+  })).json();
+  assert.equal(legacyMove.conflict, false);
+  assert.equal(legacyMove.cards[0].version, 3);
+  assert.equal(legacyMove.cards[0].x, 330);
+
+  const syncedState = await (await fetch(`${worker.origin}/api/state`, {
+    method: "POST",
+    headers: { Cookie: shardedCookie, Origin: worker.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ target }),
+  })).json();
+  assert.equal(syncedState.cards[0].version, 3);
+  assert.equal(syncedState.cards[0].x, 330);
+  assert.equal(syncedState.cards[0].y, 215);
+  assert.equal(syncedState.people.length, 2);
+
+  // Proposal against strict legacy v1 plugin succeeds without synthetic designId/revisionId
+  const propRes = await fetch(`${worker.origin}/api/propose`, {
+    method: "POST",
+    headers: { Cookie: shardedCookie, Origin: worker.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ target, text: "Spring Showcase" }),
+  });
+  assert.equal(propRes.status, 200);
+  assert.equal((await propRes.json()).ok, true);
+
+  // Step 3: Restart upgraded workerd on same disk -> v3 survives without re-migration overwrite
+  await worker.stop();
+  worker = await startWorker({ port: workerPort, rootDir: workerRoot, allowedOrigins: siteOrigin });
+  const postRestart = await (await fetch(`${worker.origin}/api/state`, {
+    method: "POST",
+    headers: { Cookie: shardedCookie, Origin: worker.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ target }),
+  })).json();
+  assert.equal(postRestart.cards[0].version, 3);
+  assert.equal(postRestart.cards[0].x, 330);
+  assert.equal(postRestart.cards[0].y, 215);
 });
