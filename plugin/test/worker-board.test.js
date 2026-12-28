@@ -547,6 +547,18 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
   assert.equal(staleLegacyPropose.status, 400);
   assert.equal(staleLegacyPropose.body.error, "DESIGN_UNAVAILABLE");
 
+  // Also verify via direct MCP board_open that legacy top-level label/text/limit were NOT retargeted to Events.
+  const remainingState = await boardA.evaluate(async t => {
+    const res = await fetch("/api/state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: t }),
+    });
+    return res.json();
+  }, target);
+  assert.equal(remainingState.cards.length, 2);
+  assert.equal(remainingState.cards.some(c => c.id === "shared-headline"), false, "unshared primary design does not bind to Events");
+
   await adminPage.goto(`${site.url}/_emdash/admin/plugins-manager`);
   await adminPage.getByRole("button", { name: "Expand details" }).click();
   await adminPage.getByRole("switch", { name: "Disable plugin MCP tools" }).click();

@@ -561,7 +561,8 @@ async function boardOpen(route: SandboxedRouteContext, ctx: PluginContext) {
   const share = await findShare(ctx, input.data.share);
   if (!share) return unavailable;
   const designs = designsOf(input.data.share, share);
-  const first = designs[0]!;
+  const primaryDesignId = share.primaryDesignId ?? designs[0]?.designId;
+  const primary = designs.find(d => d.designId === primaryDesignId);
   const designIds = new Set(designs.map(d => d.designId));
   const pageIds = [...new Set(designs.map(d => d.pageId))];
   const allProposals: Array<{ id: string; data: Proposal }> = [];
@@ -581,9 +582,8 @@ async function boardOpen(route: SandboxedRouteContext, ctx: PluginContext) {
   return {
     boardId: input.data.share,
     title: "Canvas Board",
-    label: first.label,
-    text: first.text,
-    limit: first.limit,
+    // Keep legacy top-level projection bound strictly to primaryDesignId; never retarget to another design.
+    ...(primary && { label: primary.label, text: primary.text, limit: primary.limit }),
     expiresAt: share.expiresAt,
     designs: designs.map(d => ({
       placementId: d.placementId,
