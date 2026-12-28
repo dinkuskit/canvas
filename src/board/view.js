@@ -1,5 +1,7 @@
 const CARD_W = 480;
 const CARD_H = 408;
+const MIN_PREVIEW_WIDTH = 64;
+const PREVIEW_OVERSCAN = 240;
 
 function compatKey(card) {
   return card.group ?? card.page ?? card.resource?.id ?? null;
@@ -126,9 +128,51 @@ export function mountBoard(root, sync, onPreview, options = {}) {
 
   const nodes = new Map();
   const waiting = [];
+  let comparePairIds = new Set();
   let drag, busy, stopped, initialized, conflict, saved;
   let cards = [];
   let jumpIndex = 0;
+
+  function shouldMountPreview(card) {
+    if (!card.preview) return false;
+    if (viewport.mode === "compare") return comparePairIds.has(card.id);
+    if (viewport.mode === "focus" && viewport.focusedCardId === card.id) return true;
+    const vw = main.clientWidth;
+    const vh = main.clientHeight;
+    if (vw <= 0 || vh <= 0 || viewport.scale * CARD_W < MIN_PREVIEW_WIDTH) return false;
+    const left = card.x * viewport.scale + viewport.left;
+    const top = card.y * viewport.scale + viewport.top;
+    const right = left + CARD_W * viewport.scale;
+    const bottom = top + CARD_H * viewport.scale;
+    const overscan = viewport.mode === "focus" ? 0 : PREVIEW_OVERSCAN;
+    return right >= -overscan && left <= vw + overscan &&
+      bottom >= -overscan && top <= vh + overscan;
+  }
+
+  function syncPreviews() {
+    for (const card of cards) {
+      const node = nodes.get(card.id);
+      if (!node) continue;
+      const slot = node.querySelector(".preview-slot");
+      if (!slot) continue;
+      const existing = slot.firstElementChild;
+      if (shouldMountPreview(card)) {
+        if (!existing) {
+          const frame = document.createElement("iframe");
+          frame.setAttribute("sandbox", "");
+          frame.inert = true;
+          frame.title = card.label;
+          frame.srcdoc = card.preview;
+          slot.append(frame);
+        } else if (existing.srcdoc !== card.preview) {
+          existing.title = card.label;
+          existing.srcdoc = card.preview;
+        }
+      } else if (existing) {
+        existing.remove();
+      }
+    }
+  }
 
   function place(node, card) {
     node.style.transform = `translate(${card.x}px,${card.y}px)`;
@@ -140,6 +184,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     plane.style.transform = `translate(${viewport.left}px,${viewport.top}px) scale(${viewport.scale})`;
     main.style.backgroundPosition = `${viewport.left}px ${viewport.top}px`;
     output.textContent = Math.round(viewport.scale * 100) + "%";
+    syncPreviews();
   }
 
   function zoom(amount, x = main.clientWidth / 2, y = main.clientHeight / 2, dx = 0, dy = 0) {
@@ -210,19 +255,20 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     }
   }
 
-  function layout() {
+  function layout(sync = true) {
     const stacked = main.clientWidth < 760;
     const comparing = viewport.mode === "compare";
     if (comparing) {
       const pair = resolveComparePair();
       if (pair.length < 2) {
         viewport.mode = "overview";
+        comparePairIds = new Set();
       } else {
-        const pairIds = new Set(pair.map(c => c.id));
+        comparePairIds = new Set(pair.map(c => c.id));
         for (const card of cards) {
           const node = nodes.get(card.id);
           if (!node) continue;
-          node.hidden = !pairIds.has(card.id);
+          node.hidden = !comparePairIds.has(card.id);
         }
         for (const [i, card] of pair.entries()) {
           place(nodes.get(card.id), { x: stacked ? 0 : i * 520, y: stacked ? i * 432 : 0 });
@@ -237,6 +283,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
         return;
       }
     }
+    comparePairIds = new Set();
     for (const card of cards) {
       const node = nodes.get(card.id);
       if (!node) continue;
@@ -244,6 +291,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       place(node, card);
     }
     syncChrome();
+    if (sync) syncPreviews();
   }
 
   function revealCanvas(nextTab) {
@@ -263,7 +311,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       viewport.scale = 1;
       viewport.left = 0;
       viewport.top = 0;
-      layout();
+      layout(false);
       camera();
       return;
     }
@@ -280,7 +328,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     viewport.scale = Math.min(1, availW / spanW, availH / spanH);
     viewport.left = (main.clientWidth - spanW * viewport.scale) / 2 - minX * viewport.scale;
     viewport.top = (main.clientHeight - spanH * viewport.scale) / 2 - minY * viewport.scale;
-    layout();
+    layout(false);
     camera();
   }
 
@@ -296,7 +344,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     viewport.scale = Math.min(1, (main.clientWidth - 36) / width);
     viewport.left = (main.clientWidth - width * viewport.scale) / 2 - first.x * viewport.scale;
     viewport.top = (main.clientHeight - CARD_H * viewport.scale) / 2 - first.y * viewport.scale;
-    layout();
+    layout(false);
     camera();
   }
 
@@ -311,7 +359,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     viewport.scale = Math.max(.25, Math.min(1.25, (main.clientWidth - pad) / CARD_W, (main.clientHeight - pad) / CARD_H));
     viewport.left = (main.clientWidth - CARD_W * viewport.scale) / 2 - card.x * viewport.scale;
     viewport.top = (main.clientHeight - CARD_H * viewport.scale) / 2 - card.y * viewport.scale;
-    layout();
+    layout(false);
     camera();
     if (focusDom) nodes.get(card.id)?.focus();
   }
@@ -489,7 +537,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
         <button type="button" data-action="focus" aria-pressed="false" hidden>Focus</button>
         <button type="button" data-action="remove">Remove card</button>
       </div>
-      <iframe sandbox inert></iframe>
+      <div class="preview-slot"></div>
       <p><small></small><s></s></p>`;
     const badge = node.querySelector(".page-badge");
     if (card.page || card.route) {
@@ -498,9 +546,6 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     }
     node.querySelector("strong").textContent = card.label;
     node.querySelector("span").textContent = card.by;
-    const frame = node.querySelector("iframe");
-    frame.title = card.label;
-    frame.srcdoc = card.preview;
     const cardOriginal = card.original ?? original;
     const footerSmall = node.querySelector("p small");
     const footerStrike = node.querySelector("p s");

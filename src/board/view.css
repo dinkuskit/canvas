@@ -69,6 +69,7 @@
 .board article [data-action="focus"]:not([hidden]) ~ [data-action="remove"] { margin-left:0 }
 .board article [data-action="focus"]:not([hidden]) { margin-left:auto }
 .board article [data-action="select"]:not([hidden]) ~ [data-action="focus"]:not([hidden]) { margin-left:0 }
+.board .preview-slot { width:480px; height:250px; background:#f4f4ef; overflow:hidden }
 .board iframe { width:960px; height:500px; display:block; margin-bottom:-250px; border:0; transform:scale(.5); transform-origin:0 0; pointer-events:none }
 .board .mobile-tabs { display:none; gap:6px; padding:6px 10px; border-top:1px solid #dedfd8; background:#fffefb }
 .board .mobile-tabs[hidden] { display:none }
