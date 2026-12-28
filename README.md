@@ -135,6 +135,34 @@ return board.handle(request);
 - Workspace links the Design first. A failure before the comparison is stored can leave a plain Design link. Retry with identical inputs. Canvas checks the stored bytes before confirming. Concurrent different first saves cannot replace each other. Use another project or Design revision for a different pair. Each project starts with its own placements. Unlinking hides the board and preserves the source. Reopening never reattaches a removed link.
 - The [browser test](test/resume.test.js) uses two Chromium contexts, the pinned Workspace picker, the real StoreHero renderer and a new process on the same SQLite file. Its [loopback host](test/board/project-host.js) is a synthetic example with one Design per project. The [storage tests](test/board/project-cases.js) run on SQLite and local D1. The bounded [project model](docs/tla/Project.tla) exercises competing saves, lost replies, unlinking and restart under atomic storage operations. Permission checks are per request. The model does not simulate revocation in the middle of a database operation.
 
+## EmDash plugin
+
+[`plugin/`](plugin) is a separate sandboxed plugin for EmDash 1.8.0. It needs no other app, assistant, hosted service or npm library host. It adds a **Canvas** panel to the editor for `pages` and proposes one line at a time, either the page title or the main text of a supported version-one block in `layout`.
+
+1. **Suggest wording** stores a proposal in the plugin's own storage. **Approve** records a decision there. Neither changes the page.
+2. **Review in editor** asks EmDash to show its **Review proposed changes** dialog. **Cancel** writes nothing. If the text has changed since the proposal, Canvas refuses.
+3. **Apply changes** is the consent to write. It updates the open form and EmDash autosaves that as a draft about two seconds later. There is no further Save step.
+4. **Publish changes** in EmDash is the only way to publish. The plugin has no content, publish or network capability.
+
+EmDash's dialog shows the whole `layout` value as JSON, with the one changed line inside it. Title changes are shown as plain text. Turning off or removing the plugin leaves pages, drafts and Edit mode as they were.
+
+### Optional board
+
+Sharing is off until an administrator sets **Board address** in the plugin settings and turns on **Enable plugin MCP tools** in EmDash's plugin manager. An editor can then share one line for up to seven days. **Open board** passes the site address, plugin ID and share ID, never a token. The board signs the person in through EmDash's OAuth consent page with only the `mcp:tools:<plugin id>` scope, and uses EmDash's MCP endpoint to read that line and send proposals back. It cannot approve, save or publish.
+
+Any of these ends access: **Stop sharing**, turning off the MCP tools, the board revoking its token, or the person losing their EmDash role. A connected board needs its own server, because EmDash's MCP endpoint sends no cross-origin headers. The consent page identifies the board by a client ID, not a name. [`plugin/test/board.js`](plugin/test/board.js) is a minimal example, not a product.
+
+### Build and test
+
+```sh
+cd plugin
+npm ci --ignore-scripts
+npx playwright install chromium
+npm test
+```
+
+The test builds a **local bundle** and checks it against the Registry's 128 KiB limit. It then runs the plugin in a disposable EmDash site with a real browser, OAuth consent and the MCP endpoint, including a production build. The plugin is not published, and installing it from the Registry is untested. To try it, build it and add the default export of `plugin/dist/index.mjs` to `sandboxed` in your EmDash config, with `sandboxRunner` set as in [`plugin/test/site/astro.config.mjs`](plugin/test/site/astro.config.mjs).
+
 ## Try the npm package locally
 
 Use Node from `.nvmrc` and run `npm pack` in this checkout. From your EmDash 1.8.0 host project, install the resulting tarball.
