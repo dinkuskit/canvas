@@ -1,18 +1,17 @@
-import {
-  BOARD_ROLES,
-  callMcpTool,
-  isAuthOrShareDenial,
-  mergeBoardCards,
-  normalizeDesigns,
-  parseAllowedOrigins,
-  resolveSessionRole,
-  sha256Hex,
-} from "./auth.js";
+// Self-contained SQLite Durable Object with Cloudflare WebSocket Hibernation API.
+// Zero module imports so standalone DO harnesses (such as legacy migration tests)
+// can embed room.js directly without additional module bindings.
 
 const PENDING_TTL_MS = 10 * 60 * 1000;
 const PRESENCE_TTL_MS = 15 * 1000;
 const SHARD_PREFIX_RE = /^([0-9a-f]{32})\./;
+const SHARE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CLIENT_OP_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+export const BOARD_ROLES = Object.freeze({
+  EDITOR: "editor",
+  VIEWER: "viewer",
+});
 
 export const MAX_COORD = 1e6;
 export const MAX_WS_PAYLOAD_BYTES = 16_384;
@@ -46,6 +45,165 @@ const NON_SENDABLE_CLOSE_CODES = new Set([1004, 1005, 1006, 1015]);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+function isLoopback(hostname) {
+  return hostname === "localhost" || hostname === "127.0.0.1";
+}
+
+function normalizeOrigin(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("*")) return null;
+  let url;
+  try { url = new URL(trimmed); } catch { return null; }
+  if (url.username || url.password || url.search || url.hash || url.pathname !== "/") return null;
+  const allowedProto = url.protocol === "https:" || (url.protocol === "http:" && isLoopback(url.hostname));
+  return allowedProto ? url.origin : null;
+}
+
+function parseAllowedOrigins(raw) {
+  const set = new Set();
+  if (typeof raw !== "string") return set;
+  for (const part of raw.split(",")) {
+    const normalized = normalizeOrigin(part);
+    if (normalized) set.add(normalized);
+  }
+  return set;
+}
+
+function isReadOnlyByEnv(env, shareId) {
+  if (env?.BOARD_ROLE_MODE === "viewer" || env?.BOARD_ROLE_MODE === "read-only") return true;
+  if (typeof env?.BOARD_READ_ONLY_SHARES !== "string") return false;
+  for (const part of env.BOARD_READ_ONLY_SHARES.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if (trimmed === "*") return true;
+    if (SHARE_ID_RE.test(trimmed) && typeof shareId === "string" && trimmed.toLowerCase() === shareId.toLowerCase()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveSessionRole(session, sharedData, env) {
+  if (isReadOnlyByEnv(env, session?.shareId)) return BOARD_ROLES.VIEWER;
+  if (sharedData?.role === BOARD_ROLES.VIEWER || sharedData?.readOnly === true) {
+    return BOARD_ROLES.VIEWER;
+  }
+  return BOARD_ROLES.EDITOR;
+}
+
+function isAuthOrShareDenial(result) {
+  if (result.status === 401 || result.status === 403) return true;
+  if (result.data?.error === "SHARE_UNAVAILABLE" || result.data?.error === "INVALID_INPUT") return true;
+  if (result.status === 200 && result.ok === false && result.error !== "INVALID_MCP_RESPONSE") return true;
+  return false;
+}
+
+async function sha256Hex(value) {
+  const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(String(value)));
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function callMcpTool({ siteOrigin, accessToken, pluginId, toolName, args, fetchImpl = fetch }) {
+  if (toolName !== "board_open") throw new Error("DISALLOWED_TOOL");
+  const response = await fetchImpl(`${siteOrigin}/_emdash/api/mcp`, {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: `${pluginId}__${toolName}`, arguments: args },
+    }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+    return { ok: false, status: 502, error: "REDIRECT_REJECTED" };
+  }
+  const text = await response.text();
+  const payloadLine = text.startsWith("{")
+    ? text
+    : text.split("\n").find(line => line.startsWith("data:"))?.slice(5);
+  let body = null;
+  try { body = payloadLine ? JSON.parse(payloadLine) : null; } catch { body = null; }
+  const contentText = body?.result?.content?.[0]?.text;
+  if (!response.ok || !body?.result || body.result.isError) {
+    return { ok: false, status: response.status, error: contentText ?? body?.error?.message ?? "MCP_DENIED" };
+  }
+  try {
+    return { ok: true, status: response.status, data: JSON.parse(contentText) };
+  } catch {
+    return { ok: false, status: 502, error: "INVALID_MCP_RESPONSE" };
+  }
+}
+
+function normalizeDesigns(sharedData) {
+  if (Array.isArray(sharedData?.designs)) {
+    return sharedData.designs.map(d => ({
+      placementId: String(d.placementId),
+      designId: String(d.designId),
+      pageId: String(d.pageId),
+      pageTitle: String(d.pageTitle || d.pageId),
+      route: typeof d.route === "string" ? d.route : "",
+      revisionId: String(d.revisionId || ""),
+      label: String(d.label || "Headline"),
+      before: typeof d.before === "string" ? d.before : String(d.text ?? ""),
+      text: String(d.text ?? ""),
+      limit: typeof d.limit === "number" ? d.limit : 160,
+      by: String(d.by || "Editor"),
+      createdAt: String(d.createdAt || ""),
+    }));
+  }
+  return [{
+    placementId: "shared-headline",
+    designId: "",
+    pageId: "home",
+    pageTitle: String(sharedData?.label || "Page"),
+    route: "",
+    revisionId: "",
+    label: String(sharedData?.label || "Headline"),
+    before: String(sharedData?.text ?? ""),
+    text: String(sharedData?.text ?? ""),
+    limit: typeof sharedData?.limit === "number" ? sharedData.limit : 160,
+    by: "Editor",
+    createdAt: "",
+  }];
+}
+
+function mergeBoardCards(designs, persistedCards) {
+  const savedById = new Map((persistedCards ?? []).map(c => [c.id, c]));
+  return designs.map((d, i) => {
+    const saved = savedById.get(d.placementId);
+    const x = saved ? saved.x : (i % 3) * 520;
+    const y = saved ? saved.y : Math.floor(i / 3) * 448;
+    const version = saved ? saved.version : null;
+    return {
+      id: d.placementId,
+      placementId: d.placementId,
+      ...(d.designId && { designId: d.designId }),
+      pageId: d.pageId,
+      ...(d.revisionId && { revisionId: d.revisionId }),
+      page: d.pageTitle || d.pageId,
+      ...(d.route && { route: d.route }),
+      group: d.pageId,
+      kind: "page",
+      label: d.label,
+      by: d.by || "Editor",
+      original: d.before || undefined,
+      text: d.text,
+      limit: d.limit ?? 160,
+      x,
+      y,
+      version,
+    };
+  });
+}
 
 function validCoord(v) {
   return typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= MAX_COORD;
