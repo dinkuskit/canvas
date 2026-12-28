@@ -1,0 +1,443 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { PluginStorageRepository } from "emdash";
+import { board, boardStorageKey, comparison } from "../src/board/session.js";
+import { boardHost, projectBoard } from "../src/board/host.js";
+import { alternatives } from "./board/http.js";
+import { projects } from "./board/projects.js";
+import { store } from "./helpers/store.js";
+
+test("comparison supports safe empty state (0 designs) and 1..N without moving existing cards", async t => {
+  const { db, connect, user, page } = await store(t);
+  const basePair = await alternatives(connect, page);
+  const mira = () => ({ ...user, name: "Mira" });
+
+  // Safe empty state: 0 designs
+  const emptySync = comparison({ db, pair: { ...basePair, options: [] } });
+  const emptyState = await emptySync(mira);
+  assert.deepEqual(emptyState.cards, []);
+  assert.equal(emptyState.conflict, false);
+  assert.equal(emptyState.current, true);
+  assert.deepEqual(emptyState.people, ["Mira"]);
+  await assert.rejects(emptySync(mira, { id: "weekend", version: null, x: 10, y: 20 }), /Unknown placement/);
+
+  // 2 options A and B; move A to (120, 80) and B to (640, 140)
+  const pairAB = {
+    ...basePair,
+    options: [
+      { id: "opt-a", label: "Home A", by: "Mira", headline: "Midnight Sale — 20% off camp mugs" },
+      { id: "opt-b", label: "Home B", by: "Jon", headline: "Black Friday field gear, ready now" },
+    ],
+  };
+  const syncAB = comparison({ db, pair: pairAB });
+  const movedA = await syncAB(mira, { id: "opt-a", version: null, x: 120, y: 80 });
+  assert.equal(movedA.conflict, false);
+  const movedB = await syncAB(mira, { id: "opt-b", version: null, x: 640, y: 140 });
+  assert.equal(movedB.conflict, false);
+  const cardA = movedB.cards.find(c => c.id === "opt-a");
+  const cardB = movedB.cards.find(c => c.id === "opt-b");
+  assert.equal(cardA.x, 120);
+  assert.equal(cardA.y, 80);
+  assert.equal(cardB.x, 640);
+  assert.equal(cardB.y, 140);
+
+  // Verify placement coordinates are stored under [boardId, placementId] (NOT ordered pair keys)
+  const storage = new PluginStorageRepository(db, "dinkus-canvas", "placements", []);
+  const storedRows = (await storage.query({ limit: 50 })).items;
+  assert.equal(storedRows.length, 2);
+  for (const row of storedRows) {
+    const parsed = JSON.parse(row.id);
+    assert.equal(parsed.length, 2);
+    assert.ok(Array.isArray(parsed[0]));
+    assert.ok(["opt-a", "opt-b"].includes(parsed[1]));
+    assert.equal(parsed[0].includes("opt-a"), false);
+    assert.equal(parsed[0].includes("opt-b"), false);
+  }
+
+  // Add 3rd homepage variant C without moving A (120, 80) or B (640, 140)
+  const pairABC = {
+    ...pairAB,
+    options: [
+      ...pairAB.options,
+      { id: "opt-c", label: "Home C", by: "Sora", headline: "Weekend packs built for winter trails" },
+    ],
+  };
+  const syncABC = comparison({ db, pair: pairABC });
+  const stateABC = await syncABC(mira);
+  assert.equal(stateABC.cards.length, 3);
+  assert.deepEqual(
+    stateABC.cards.map(({ id, x, y, version }) => ({ id, x, y, version })),
+    [
+      { id: "opt-a", x: 120, y: 80, version: cardA.version },
+      { id: "opt-b", x: 640, y: 140, version: cardB.version },
+      { id: "opt-c", x: 1040, y: 0, version: null },
+    ],
+  );
+
+  // Saved projectComparison supports 0 and 3 options cleanly
+  const ws = projects(db, () => true, async ref => !!(await connect().open(ref)));
+  const emptyProject = await ws.create("Empty board project");
+  const threeProject = await ws.create("Three variant project");
+  const origin = "https://board.example";
+  const req = change => new Request(origin, {
+    method: "POST",
+    headers: { origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ includePreviews: true, change }),
+  });
+
+  const emptyBoard = projectBoard({
+    origin, db, projectId: emptyProject, resource: basePair.resource,
+    workspace: () => ws, member: () => mira(),
+  });
+  await emptyBoard.save(req(), { ...basePair, options: [] }, {});
+  const reopenedEmpty = await (await emptyBoard.handle(req())).json();
+  assert.deepEqual(reopenedEmpty.cards, []);
+
+  const threeBoard = projectBoard({
+    origin, db, projectId: threeProject, resource: basePair.resource,
+    workspace: () => ws, member: () => mira(),
+  });
+  await threeBoard.save(req(), pairABC, {
+    "opt-a": "<h1>Home A</h1>",
+    "opt-b": "<h1>Home B</h1>",
+    "opt-c": "<h1>Home C</h1>",
+  });
+  const reopenedThree = await (await threeBoard.handle(req())).json();
+  assert.equal(reopenedThree.cards.length, 3);
+  assert.equal((await threeBoard.option(req(), "opt-c")).headline, "Weekend packs built for winter trails");
+});
+
+test("legacy AB placement key fallback reopens exact (120, 80) across AB, BA, AC, and ABC", async t => {
+  const { db, connect, user, page } = await store(t);
+  const basePair = await alternatives(connect, page);
+  const mira = () => ({ ...user, name: "Mira" });
+  const jon = () => ({ ...user, id: "other-editor", name: "Jon" });
+
+  // Seed legacy ordered-pair key [...placementScope, "a", "b", "a"] directly in storage
+  const storage = new PluginStorageRepository(db, "dinkus-canvas", "placements", []);
+  const legacyScope = ["demo", page.id, basePair.resource.revision];
+  const legacyKeyA = JSON.stringify([...legacyScope, "a", "b", "a"]);
+  const legacyKeyB = JSON.stringify([...legacyScope, "a", "b", "b"]);
+  await storage.put(legacyKeyA, { x: 120, y: 80 });
+  await storage.put(legacyKeyB, { x: 580, y: 40 });
+  const legacyRevA = (await storage.getVersioned(legacyKeyA)).revision;
+
+  const optA = { id: "a", label: "Variant A", by: "Mira", headline: "Midnight Sale — Camp Essentials" };
+  const optB = { id: "b", label: "Variant B", by: "Jon", headline: "Black Friday Trail Drop" };
+  const optC = { id: "c", label: "Variant C", by: "Sora", headline: "Winter Layers — Save 20%" };
+
+  for (const [label, options] of [
+    ["AB", [optA, optB]],
+    ["BA", [optB, optA]],
+    ["AC", [optA, optC]],
+    ["ABC", [optA, optB, optC]],
+  ]) {
+    const sync = comparison({ db, pair: { ...basePair, options } });
+    const state = await sync(mira);
+    const cardA = state.cards.find(c => c.id === "a");
+    assert.equal(cardA.x, 120, `${label}: A.x must match 120`);
+    assert.equal(cardA.y, 80, `${label}: A.y must match 80`);
+    assert.equal(cardA.version, legacyRevA, `${label}: A.version must bind legacy revision`);
+  }
+
+  // Stale write with version: null must conflict against legacy row
+  const syncAC = comparison({ db, pair: { ...basePair, options: [optA, optC] } });
+  const stale = await syncAC(mira, { id: "a", version: null, x: 999, y: 999 });
+  assert.equal(stale.conflict, true);
+  assert.equal(stale.cards.find(c => c.id === "a").x, 120);
+  assert.equal(stale.cards.find(c => c.id === "a").y, 80);
+
+  // Concurrent fresh writers migrating legacy A to canonical [boardId, "a"]: exactly one wins
+  const race = await Promise.all([
+    syncAC(mira, { id: "a", version: legacyRevA, x: 240, y: 110 }),
+    syncAC(jon, { id: "a", version: legacyRevA, x: 310, y: 150 }),
+  ]);
+  assert.equal(race.filter(r => !r.conflict).length, 1);
+  assert.equal(race.filter(r => r.conflict).length, 1);
+  const winner = race.find(r => !r.conflict).cards.find(c => c.id === "a");
+  const canonicalKey = boardStorageKey(legacyScope, "a");
+  const canonicalRow = await storage.getVersioned(canonicalKey);
+  assert.deepEqual(canonicalRow.value, { x: winner.x, y: winner.y });
+});
+
+test("infinite board: empty state, add, reorder, duplicate designId, fork new designId, unlink, CAS conflicts, and revocation", async t => {
+  const { db, user } = await store(t);
+  let time = 1000;
+  let accessAllowed = true;
+  const mira = () => ({ ...user, name: "Mira" });
+  const jon = () => ({ ...user, id: "other-editor", name: "Jon" });
+  let forkSeq = 0;
+
+  const session = board({
+    db,
+    storeId: "demo",
+    boardId: "black-friday-overview",
+    projectId: "proj-bf",
+    title: "Black Friday Storefront",
+    items: [],
+    resolveAccess: () => accessAllowed,
+    forkDesign: async ({ source }) => {
+      forkSeq++;
+      return {
+        designId: `${source.designId}-fork-${forkSeq}`,
+        revisionId: `rev-fork-${forkSeq}`,
+        label: `${source.label} · Fork ${forkSeq}`,
+      };
+    },
+    now: () => time,
+  });
+
+  // 1. Safe empty state (0 designs)
+  const empty = await session(mira);
+  assert.deepEqual(empty.cards, []);
+  assert.equal(empty.boardVersion, null);
+  assert.equal(empty.conflict, false);
+
+  // 2. Add A (Home) and B (Products)
+  const addedA = await session(mira, {
+    op: "add",
+    boardVersion: empty.boardVersion,
+    item: {
+      placementId: "place-home-a",
+      designId: "design-home-v1",
+      revisionId: "rev-home-1",
+      label: "Home · Midnight Sale A",
+      by: "Mira",
+      page: "Home",
+      route: "/",
+      group: "home",
+      kind: "page",
+      resource: { v: 1, storeId: "demo", owner: "canvas", kind: "design", id: "design-home-v1", revision: "rev-home-1" },
+    },
+    x: 120,
+    y: 80,
+  });
+  assert.equal(addedA.conflict, false);
+  assert.equal(addedA.cards.length, 1);
+  assert.equal(addedA.cards[0].x, 120);
+  assert.equal(addedA.cards[0].y, 80);
+
+  const addedB = await session(mira, {
+    op: "add",
+    boardVersion: addedA.boardVersion,
+    item: {
+      placementId: "place-products",
+      designId: "design-products-v1",
+      revisionId: "rev-products-1",
+      label: "Products · Camp Gear",
+      by: "Jon",
+      page: "Products",
+      route: "/products",
+      group: "products",
+      kind: "page",
+    },
+    x: 640,
+    y: 80,
+  });
+  assert.equal(addedB.conflict, false);
+  assert.equal(addedB.cards.length, 2);
+
+  // Add 3rd card C without moving A (120, 80) or B (640, 80)
+  const verA = addedB.cards[0].version;
+  const verB = addedB.cards[1].version;
+  const addedC = await session(jon, {
+    op: "add",
+    boardVersion: addedB.boardVersion,
+    item: {
+      placementId: "place-home-c",
+      designId: "design-home-v3",
+      revisionId: "rev-home-3",
+      label: "Home · Midnight Sale C",
+      by: "Jon",
+      page: "Home",
+      route: "/",
+      group: "home",
+      kind: "page",
+    },
+  });
+  assert.equal(addedC.conflict, false);
+  assert.equal(addedC.cards.length, 3);
+  assert.equal(addedC.cards[0].x, 120);
+  assert.equal(addedC.cards[0].y, 80);
+  assert.equal(addedC.cards[0].version, verA);
+  assert.equal(addedC.cards[1].x, 640);
+  assert.equal(addedC.cards[1].y, 80);
+  assert.equal(addedC.cards[1].version, verB);
+
+  // 3. Reorder [C, A, B] without rewriting or moving coordinates
+  const reordered = await session(mira, {
+    op: "reorder",
+    boardVersion: addedC.boardVersion,
+    order: ["place-home-c", "place-home-a", "place-products"],
+  });
+  assert.equal(reordered.conflict, false);
+  assert.deepEqual(reordered.cards.map(c => c.placementId), ["place-home-c", "place-home-a", "place-products"]);
+  const homeAfterReorder = reordered.cards.find(c => c.placementId === "place-home-a");
+  assert.equal(homeAfterReorder.x, 120);
+  assert.equal(homeAfterReorder.y, 80);
+  assert.equal(homeAfterReorder.version, verA);
+
+  // Invalid reorder rejected
+  await assert.rejects(
+    session(mira, { op: "reorder", boardVersion: reordered.boardVersion, order: ["place-home-c"] }),
+    /Invalid order/,
+  );
+
+  // 4. Duplicate reference: two placements point to the SAME designId
+  const duplicated = await session(mira, {
+    op: "duplicate",
+    boardVersion: reordered.boardVersion,
+    sourceId: "place-home-a",
+    placementId: "place-home-a-dup",
+    label: "Home · Midnight Sale A (Ref)",
+    x: 120,
+    y: 520,
+  });
+  assert.equal(duplicated.conflict, false);
+  const origA = duplicated.cards.find(c => c.placementId === "place-home-a");
+  const dupA = duplicated.cards.find(c => c.placementId === "place-home-a-dup");
+  assert.equal(dupA.designId, origA.designId);
+  assert.equal(dupA.revisionId, origA.revisionId);
+  assert.notEqual(dupA.placementId, origA.placementId);
+  assert.equal(dupA.x, 120);
+  assert.equal(dupA.y, 520);
+
+  // 5. Fork creates a NEW designId without altering original or duplicate placements
+  const forked = await session(jon, {
+    op: "fork",
+    boardVersion: duplicated.boardVersion,
+    sourceId: "place-home-a",
+    placementId: "place-home-a-fork",
+    x: 640,
+    y: 520,
+  });
+  assert.equal(forked.conflict, false);
+  const forkCard = forked.cards.find(c => c.placementId === "place-home-a-fork");
+  assert.equal(forkCard.designId, "design-home-v1-fork-1");
+  assert.notEqual(forkCard.designId, origA.designId);
+  assert.equal(forkCard.revisionId, "rev-fork-1");
+  assert.deepEqual(forkCard.forkedFrom, {
+    placementId: "place-home-a",
+    designId: "design-home-v1",
+    revisionId: "rev-home-1",
+  });
+  assert.equal(forked.cards.find(c => c.placementId === "place-home-a").designId, "design-home-v1");
+  assert.equal(forked.cards.find(c => c.placementId === "place-home-a-dup").designId, "design-home-v1");
+
+  // 6. Conflicting CAS saves:
+  // (a) Concurrent moves on the SAME placement -> 1 win, 1 conflict
+  const moveRace = await Promise.all([
+    session(mira, { id: "place-products", version: verB, x: 700, y: 90 }),
+    session(jon, { id: "place-products", version: verB, x: 750, y: 110 }),
+  ]);
+  assert.equal(moveRace.filter(r => !r.conflict).length, 1);
+  assert.equal(moveRace.filter(r => r.conflict).length, 1);
+
+  // (b) Concurrent moves on DIFFERENT placements -> BOTH succeed
+  const cur = await session(mira);
+  const vDup = cur.cards.find(c => c.placementId === "place-home-a-dup").version;
+  const vFork = cur.cards.find(c => c.placementId === "place-home-a-fork").version;
+  const independentMoves = await Promise.all([
+    session(mira, { id: "place-home-a-dup", version: vDup, x: 160, y: 540 }),
+    session(jon, { id: "place-home-a-fork", version: vFork, x: 680, y: 560 }),
+  ]);
+  assert.equal(independentMoves.every(r => !r.conflict), true);
+
+  // (c) Concurrent structural edits on the SAME boardVersion -> 1 win, 1 conflict
+  const latest = await session(mira);
+  const structRace = await Promise.all([
+    session(mira, {
+      op: "add",
+      boardVersion: latest.boardVersion,
+      item: { placementId: "place-cart", designId: "design-cart", label: "Cart", by: "Mira", page: "Cart", route: "/cart" },
+    }),
+    session(jon, {
+      op: "add",
+      boardVersion: latest.boardVersion,
+      item: { placementId: "place-contact", designId: "design-contact", label: "Contact", by: "Jon", page: "Contact", route: "/contact" },
+    }),
+  ]);
+  assert.equal(structRace.filter(r => !r.conflict).length, 1);
+  assert.equal(structRace.filter(r => r.conflict).length, 1);
+
+  // 7. Unlink/remove one placement pointing to shared designId leaves duplicate intact & blocks resurrection
+  const beforeUnlink = await session(mira);
+  const targetA = beforeUnlink.cards.find(c => c.placementId === "place-home-a");
+  const unlinked = await session(mira, { id: "place-home-a", version: targetA.version, remove: true });
+  assert.equal(unlinked.conflict, false);
+  assert.equal(unlinked.cards.some(c => c.placementId === "place-home-a"), false);
+  assert.equal(unlinked.cards.some(c => c.placementId === "place-home-a-dup"), true);
+  // Stale move cannot resurrect unlinked placement
+  const staleResurrect = await session(jon, { id: "place-home-a", version: targetA.version, x: 1, y: 1 });
+  assert.equal(staleResurrect.conflict, true);
+  assert.equal(staleResurrect.cards.some(c => c.placementId === "place-home-a"), false);
+  // Re-adding the same tombstoned placementId is rejected
+  await assert.rejects(
+    session(mira, {
+      op: "add",
+      boardVersion: unlinked.boardVersion,
+      item: { placementId: "place-home-a", designId: "design-other", label: "Reuse", by: "Mira" },
+    }),
+    /Duplicate placement/,
+  );
+  // Reordering visible cards after an unlink succeeds while preserving tombstones
+  const visibleIds = unlinked.cards.map(c => c.placementId).reverse();
+  const reorderedAfterUnlink = await session(mira, {
+    op: "reorder",
+    boardVersion: unlinked.boardVersion,
+    order: visibleIds,
+  });
+  assert.equal(reorderedAfterUnlink.conflict, false);
+  assert.deepEqual(reorderedAfterUnlink.cards.map(c => c.placementId), visibleIds);
+
+  // 8. Access revocation blocks all reads and mutations
+  accessAllowed = false;
+  await assert.rejects(session(mira), /Access denied/);
+  await assert.rejects(session(mira, { op: "reorder", boardVersion: unlinked.boardVersion, order: [] }), /Access denied/);
+  accessAllowed = true;
+  await assert.rejects(session(() => null), /Access denied/);
+  await assert.rejects(session(() => ({ ...user, storeId: "other-store" })), /Access denied/);
+  await assert.rejects(session(() => ({ ...user, role: 0 })), /Access denied/);
+
+  // 9. boardHost HTTP transport enforces allowlist, fork/duplicate/reorder, and 403 revocation
+  const origin = "https://board.example";
+  let httpAllowed = true;
+  const host = boardHost({
+    origin,
+    db,
+    storeId: "demo",
+    boardId: "http-multi",
+    title: "Holiday Storefront",
+    items: [
+      { placementId: "home-1", designId: "d-home", label: "Home", by: "Mira", page: "Home", route: "/", group: "home" },
+      { placementId: "cart-1", designId: "d-cart", label: "Cart", by: "Jon", page: "Cart", route: "/cart", group: "cart" },
+    ],
+    previews: card => `<!doctype html><h1>${card.label} (${card.designId})</h1>`,
+    member: () => (httpAllowed ? mira() : null),
+    forkDesign: ({ source }) => ({ designId: `${source.designId}-v2`, label: `${source.label} v2` }),
+  });
+  const post = change => host(new Request(origin + "/board", {
+    method: "POST",
+    headers: { origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ includePreviews: true, change }),
+  }));
+  const initRes = await (await post()).json();
+  assert.equal(initRes.cards.length, 2);
+  // Untrusted browser `op: "add"` with arbitrary HTML is rejected with 400
+  assert.equal((await post({ op: "add", boardVersion: initRes.boardVersion, item: { id: "x" } })).status, 400);
+  // Server-backed fork through HTTP creates new designId and renders trusted server preview
+  const forkRes = await (await post({
+    op: "fork",
+    boardVersion: initRes.boardVersion,
+    sourceId: "home-1",
+    placementId: "home-2",
+  })).json();
+  assert.equal(forkRes.conflict, false);
+  assert.equal(forkRes.cards.length, 3);
+  const httpFork = forkRes.cards.find(c => c.placementId === "home-2");
+  assert.equal(httpFork.designId, "d-home-v2");
+  assert.ok(httpFork.preview.includes("d-home-v2"));
+  // Revocation yields 403
+  httpAllowed = false;
+  assert.equal((await post()).status, 403);
+});

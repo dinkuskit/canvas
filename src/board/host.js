@@ -1,16 +1,54 @@
 import { projectComparison } from "./project.js";
-import { comparison } from "./session.js";
+import { board, comparison } from "./session.js";
 
-// One immutable comparison per URL. Mount inside the merchant's authenticated
-// host. Only the host has access to the Design, renderer and proposal records.
-export function boardHost({ origin, db, pair, member, previews }) {
-  const sync = comparison({ db, pair });
-  const documents = new Map(pair.options.map(({ id }) => [id, previews[id]]));
-  if ([...documents.values()].some(doc => typeof doc !== "string" || !doc)) {
-    throw new Error("Missing preview");
+function makePreviewLookup(previews, requiredKeys = []) {
+  if (typeof previews === "function") {
+    return card => {
+      const doc = previews(card);
+      if (typeof doc !== "string" || !doc) throw new Error("Missing preview");
+      return doc;
+    };
   }
-  const board = { sync, member, preview: id => documents.get(id) };
-  return transport(origin, () => board);
+  const map = previews instanceof Map
+    ? new Map(previews)
+    : new Map(Object.entries(previews ?? {}));
+  for (const key of requiredKeys) {
+    const doc = map.get(key);
+    if (typeof doc !== "string" || !doc) throw new Error("Missing preview");
+  }
+  return card => {
+    const candidates = typeof card === "string"
+      ? [card]
+      : [card.previewKey, card.placementId, card.id, card.designId].filter(k => typeof k === "string");
+    for (const key of candidates) {
+      const doc = map.get(key);
+      if (typeof doc === "string" && doc) return doc;
+    }
+    throw new Error("Missing preview");
+  };
+}
+
+// Mount inside the merchant's authenticated host. Supports both pinned
+// comparison boards (0..N options) and multi-page infinite storefront boards.
+// Only the host has access to Designs, renderers and proposal records.
+export function boardHost(options) {
+  const { origin, db, pair, member, previews, boardId, projectId, storeId, title, items, resolveAccess, forkDesign } = options;
+  if (pair !== undefined) {
+    const sync = comparison({ db, pair, projectId, boardId });
+    const requiredKeys = Array.isArray(pair.options)
+      ? pair.options.map(option => option.previewKey ?? option.placementId ?? option.id)
+      : [];
+    const preview = makePreviewLookup(previews, requiredKeys);
+    const active = { sync, member, preview, allowMutations: false };
+    return transport(origin, () => active);
+  }
+  const sync = board({ db, storeId, boardId, projectId, title, items, resolveAccess, forkDesign });
+  const requiredKeys = Array.isArray(items)
+    ? items.map(item => item.previewKey ?? item.designId ?? item.placementId ?? item.id)
+    : [];
+  const preview = makePreviewLookup(previews, requiredKeys);
+  const active = { sync, member, preview, allowMutations: true };
+  return transport(origin, () => active);
 }
 
 // Save and option are trusted server operations, never browser-supplied data.
@@ -25,6 +63,56 @@ const deniedErrors = new Set([
   "Project unavailable",
   "Comparison unavailable",
 ]);
+
+const badRequestErrors = new Set([
+  "Invalid position",
+  "Unknown placement",
+  "Invalid placement",
+  "Invalid change",
+  "Invalid order",
+  "Duplicate placement",
+  "Invalid fork",
+]);
+
+function validChange(change, allowMutations) {
+  if (change === undefined) return true;
+  if (!change || typeof change !== "object") return false;
+  if (Object.hasOwn(change, "op")) {
+    if (!allowMutations) return false;
+    const { op } = change;
+    if (op === "reorder") {
+      return Object.hasOwn(change, "boardVersion") && Array.isArray(change.order) &&
+        change.order.every(id => typeof id === "string") &&
+        Object.keys(change).every(key => ["op", "boardVersion", "order"].includes(key));
+    }
+    if (op === "duplicate" || op === "fork") {
+      return Object.hasOwn(change, "boardVersion") &&
+        typeof change.sourceId === "string" && typeof change.placementId === "string" &&
+        (change.label === undefined || typeof change.label === "string") &&
+        Object.keys(change).every(key => ["op", "boardVersion", "sourceId", "placementId", "label", "x", "y"].includes(key));
+    }
+    return false;
+  }
+  return typeof change.id === "string" && Object.hasOwn(change, "version") &&
+    Object.keys(change).every(key => ["id", "version", "x", "y", "remove"].includes(key));
+}
+
+function projectCard(card, includePreviews, preview) {
+  // Never spread option records into the browser response.
+  const projected = {
+    id: card.placementId ?? card.id,
+    by: card.by,
+    label: card.label,
+    version: card.version,
+    x: card.x,
+    y: card.y,
+    preview: includePreviews ? preview(card) : undefined,
+  };
+  for (const field of ["placementId", "designId", "revisionId", "page", "route", "group", "kind", "resource", "forkedFrom", "original"]) {
+    if (card[field] !== undefined) projected[field] = card[field];
+  }
+  return projected;
+}
 
 function transport(origin, resolve) {
   const headers = { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" };
@@ -41,22 +129,16 @@ function transport(origin, resolve) {
       return deny(400);
     }
     const { change, includePreviews } = body ?? {};
-    if (typeof includePreviews !== "boolean" || (change !== undefined &&
-        (!change || typeof change.id !== "string" || !Object.hasOwn(change, "version") ||
-          Object.keys(change).some(key => !["id", "version", "x", "y", "remove"].includes(key))))) {
-      return deny(400);
-    }
+    if (typeof includePreviews !== "boolean") return deny(400);
     try {
-      const { sync, member, preview } = await resolve(request);
-      const state = await sync(db => member(request, db), change);
-      // Never spread option records into the browser response.
-      const cards = state.cards.map(({ id, by, label, version, x, y }) => ({
-        id, by, label, version, x, y, preview: includePreviews ? preview(id) : undefined,
-      }));
+      const resolved = await resolve(request);
+      if (!validChange(change, Boolean(resolved.allowMutations))) return deny(400);
+      const state = await resolved.sync(db => resolved.member(request, db), change);
+      const cards = state.cards.map(card => projectCard(card, includePreviews, resolved.preview));
       return Response.json({ ...state, cards }, { headers });
     } catch (error) {
       if (deniedErrors.has(error?.message)) return deny(403);
-      if (error?.message === "Invalid position" || error?.message === "Unknown placement") return deny(400);
+      if (badRequestErrors.has(error?.message)) return deny(400);
       return deny(503);
     }
   };

@@ -1,25 +1,134 @@
-// The host supplies trusted, sandboxed preview documents keyed by option ID.
-// No content writes or proposal approvals are exposed on this surface.
-export function mountBoard(root, sync, onPreview) {
+const CARD_W = 480;
+const CARD_H = 408;
+
+function compatKey(card) {
+  return card.group ?? card.page ?? card.resource?.id ?? null;
+}
+
+function isCompatible(a, b) {
+  if (!a || !b || a.id === b.id) return false;
+  const ka = compatKey(a);
+  const kb = compatKey(b);
+  return ka === null || kb === null || ka === kb;
+}
+
+function isMultiPageSet(cards, options) {
+  return Boolean(options?.chat) || cards.length > 2 ||
+    cards.some(card => Boolean(card.page || card.route || card.kind === "page" || card.resource));
+}
+
+// The host supplies trusted, sandboxed preview documents keyed by placement or
+// design ID. No content writes or proposal approvals are exposed on this surface.
+export function mountBoard(root, sync, onPreview, options = {}) {
   root.classList.add("board");
   root.innerHTML = `
-    <header><strong>Canvas</strong><span>Home / Headline</span><aside></aside></header>
-    <section><b></b><button aria-pressed="false">Compare</button></section>
-    <main><div class="plane"></div></main>
+    <header>
+      <strong>Canvas</strong>
+      <span class="board-title"></span>
+      <div class="nav-controls">
+        <button type="button" data-action="overview" hidden>Overview</button>
+        <div class="jump-wrap">
+          <button type="button" data-action="jump" aria-haspopup="listbox" aria-expanded="false">Jump to</button>
+          <div class="jump-menu" hidden>
+            <input type="search" class="jump-search" placeholder="Jump to page or design…" aria-label="Jump to page or design">
+            <ul role="listbox" aria-label="Board destinations"></ul>
+          </div>
+        </div>
+        <button type="button" data-action="chat" aria-pressed="false" hidden>Chat</button>
+      </div>
+      <aside></aside>
+    </header>
+    <section>
+      <b></b>
+      <div class="section-actions">
+        <button type="button" data-action="pan" aria-pressed="false" title="Pan canvas (Space + drag)">Pan</button>
+        <button type="button" data-action="compare" aria-pressed="false">Compare</button>
+      </div>
+    </section>
+    <div class="workspace-shell">
+      <aside class="chat-drawer" aria-label="Board chat" hidden></aside>
+      <main>
+        <div class="empty-state" role="region" aria-label="Empty board" hidden>
+          <strong>No designs on this board yet</strong>
+          <p>Add a storefront page or variant from your host to start arranging.</p>
+        </div>
+        <div class="plane"></div>
+      </main>
+    </div>
+    <nav class="mobile-tabs" aria-label="Board views" hidden>
+      <button type="button" data-tab="overview" aria-pressed="true">Overview</button>
+      <button type="button" data-tab="focus" aria-pressed="false">Focus</button>
+      <button type="button" data-tab="chat" aria-pressed="false" hidden>Chat</button>
+    </nav>
     <footer>
-      <button aria-label="Zoom out">−</button><output></output><button aria-label="Zoom in">+</button>
-      <button>Center</button>
+      <button type="button" data-action="zoom-out" aria-label="Zoom out">−</button>
+      <output></output>
+      <button type="button" data-action="zoom-in" aria-label="Zoom in">+</button>
+      <button type="button" data-action="fit">Fit all</button>
+      <button type="button" data-action="center">Center</button>
       <span role="status">Connecting…</span>
     </footer>`;
+
+  const titleEl = root.querySelector(".board-title");
+  titleEl.textContent = options.title ?? "Home / Headline";
+  const presenceEl = root.querySelector("header aside");
+  const summaryEl = root.querySelector("section b");
   const main = root.querySelector("main");
   const plane = root.querySelector(".plane");
+  const emptyState = root.querySelector(".empty-state");
   const status = root.querySelector("[role=status]");
-  const [compare, minus, plus, center] = root.querySelectorAll("button");
+  const output = root.querySelector("output");
+  const overviewBtn = root.querySelector('[data-action="overview"]');
+  const jumpBtn = root.querySelector('[data-action="jump"]');
+  const jumpMenu = root.querySelector(".jump-menu");
+  const jumpSearch = root.querySelector(".jump-search");
+  const jumpList = root.querySelector(".jump-menu ul");
+  const chatBtn = root.querySelector('[data-action="chat"]');
+  const chatDrawer = root.querySelector(".chat-drawer");
+  const panBtn = root.querySelector('[data-action="pan"]');
+  const compareBtn = root.querySelector('[data-action="compare"]');
+  const minusBtn = root.querySelector('[data-action="zoom-out"]');
+  const plusBtn = root.querySelector('[data-action="zoom-in"]');
+  const fitBtn = root.querySelector('[data-action="fit"]');
+  const centerBtn = root.querySelector('[data-action="center"]');
+  const mobileTabs = root.querySelector(".mobile-tabs");
+  const tabOverview = root.querySelector('[data-tab="overview"]');
+  const tabFocus = root.querySelector('[data-tab="focus"]');
+  const tabChat = root.querySelector('[data-tab="chat"]');
+
+  if (options.chat) {
+    chatBtn.hidden = false;
+    tabChat.hidden = false;
+    if (options.chat instanceof HTMLElement) {
+      chatDrawer.append(options.chat);
+    } else {
+      const heading = document.createElement("strong");
+      heading.textContent = options.chat.title ?? "Assistant";
+      const note = document.createElement("p");
+      note.textContent = options.chat.emptyText ?? "Draft proposals stay separate from live storefront publishing.";
+      chatDrawer.append(heading, note);
+    }
+  }
+
+  // Personal viewport state is strictly client-local and never synced.
+  const viewport = {
+    mode: "overview", // "overview" | "focus" | "compare"
+    focusedCardId: null,
+    compareIds: [],
+    scale: 1,
+    left: 0,
+    top: 0,
+    panMode: false,
+    spacePan: false,
+    panelOpen: Boolean(options.chat?.defaultOpen),
+    activeTab: "overview",
+  };
+
   const nodes = new Map();
-  let scale = 1, left = 0, top = 0;
   const waiting = [];
   let drag, busy, stopped, initialized, conflict, saved;
   let cards = [];
+  let jumpIndex = 0;
 
   function place(node, card) {
     node.style.transform = `translate(${card.x}px,${card.y}px)`;
@@ -28,75 +137,388 @@ export function mountBoard(root, sync, onPreview) {
   }
 
   function camera() {
-    plane.style.transform = `translate(${left}px,${top}px) scale(${scale})`;
-    main.style.backgroundPosition = `${left}px ${top}px`;
-    root.querySelector("output").textContent = Math.round(scale * 100) + "%";
+    plane.style.transform = `translate(${viewport.left}px,${viewport.top}px) scale(${viewport.scale})`;
+    main.style.backgroundPosition = `${viewport.left}px ${viewport.top}px`;
+    output.textContent = Math.round(viewport.scale * 100) + "%";
   }
 
   function zoom(amount, x = main.clientWidth / 2, y = main.clientHeight / 2, dx = 0, dy = 0) {
-    const next = Math.max(.25, Math.min(2, scale * amount));
-    left = x + dx - (x - left) * next / scale;
-    top = y + dy - (y - top) * next / scale;
-    scale = next;
+    const next = Math.max(.2, Math.min(2, viewport.scale * amount));
+    viewport.left = x + dx - (x - viewport.left) * next / viewport.scale;
+    viewport.top = y + dy - (y - viewport.top) * next / viewport.scale;
+    viewport.scale = next;
     camera();
+  }
+
+  function resolveComparePair() {
+    const selected = viewport.compareIds
+      .map(id => cards.find(card => card.id === id))
+      .filter(Boolean);
+    if (selected.length === 2 && isCompatible(selected[0], selected[1])) {
+      return selected;
+    }
+    if (viewport.focusedCardId) {
+      const focused = cards.find(card => card.id === viewport.focusedCardId);
+      const partner = focused && cards.find(card => isCompatible(focused, card));
+      if (focused && partner) return [focused, partner];
+    }
+    for (let i = 0; i < cards.length; i++) {
+      for (let j = i + 1; j < cards.length; j++) {
+        if (isCompatible(cards[i], cards[j])) return [cards[i], cards[j]];
+      }
+    }
+    return [];
+  }
+
+  function syncChrome() {
+    const multi = isMultiPageSet(cards, options);
+    root.classList.toggle("multipage", multi);
+    root.classList.toggle("comparing", viewport.mode === "compare");
+    root.classList.toggle("focused", viewport.mode === "focus");
+    root.classList.toggle("panning", viewport.panMode || viewport.spacePan);
+    root.classList.toggle("chat-open", Boolean(options.chat) && viewport.panelOpen);
+    chatDrawer.hidden = !(Boolean(options.chat) && (viewport.panelOpen || viewport.activeTab === "chat"));
+    chatBtn.ariaPressed = String(viewport.panelOpen);
+    panBtn.ariaPressed = String(viewport.panMode);
+    overviewBtn.hidden = viewport.mode === "overview";
+    compareBtn.ariaPressed = String(viewport.mode === "compare");
+    compareBtn.textContent = viewport.mode === "compare" ? "Arrange" : "Compare";
+    compareBtn.disabled = resolveComparePair().length < 2;
+    emptyState.hidden = !(initialized && !stopped && cards.length === 0);
+    mobileTabs.hidden = !multi;
+    tabOverview.ariaPressed = String(viewport.activeTab === "overview");
+    tabFocus.ariaPressed = String(viewport.activeTab === "focus");
+    tabChat.ariaPressed = String(viewport.activeTab === "chat");
+    tabFocus.disabled = cards.length === 0;
+    for (const card of cards) {
+      const node = nodes.get(card.id);
+      if (!node) continue;
+      node.classList.toggle("focused-card", viewport.mode === "focus" && viewport.focusedCardId === card.id);
+      const selectBtn = node.querySelector('[data-action="select"]');
+      if (selectBtn) {
+        selectBtn.hidden = cards.length <= 2;
+        const selected = viewport.compareIds.includes(card.id);
+        selectBtn.ariaPressed = String(selected);
+        selectBtn.textContent = selected ? "Selected" : "Select";
+      }
+      const focusBtn = node.querySelector('[data-action="focus"]');
+      if (focusBtn) {
+        focusBtn.hidden = !multi;
+        focusBtn.ariaPressed = String(viewport.mode === "focus" && viewport.focusedCardId === card.id);
+      }
+    }
   }
 
   function layout() {
     const stacked = main.clientWidth < 760;
-    const comparing = compare.ariaPressed === "true";
-    for (const [i, card] of cards.entries()) {
-      place(nodes.get(card.id), comparing ? { x: stacked ? 0 : i * 520, y: stacked ? i * 432 : 0 } : card);
+    const comparing = viewport.mode === "compare";
+    if (comparing) {
+      const pair = resolveComparePair();
+      if (pair.length < 2) {
+        viewport.mode = "overview";
+      } else {
+        const pairIds = new Set(pair.map(c => c.id));
+        for (const card of cards) {
+          const node = nodes.get(card.id);
+          if (!node) continue;
+          node.hidden = !pairIds.has(card.id);
+        }
+        for (const [i, card] of pair.entries()) {
+          place(nodes.get(card.id), { x: stacked ? 0 : i * 520, y: stacked ? i * 432 : 0 });
+        }
+        const width = stacked ? CARD_W : 1000;
+        const height = stacked ? 840 : CARD_H;
+        viewport.scale = Math.min(1, (main.clientWidth - 24) / width, (main.clientHeight - 24) / height);
+        viewport.left = (main.clientWidth - width * viewport.scale) / 2;
+        viewport.top = (main.clientHeight - height * viewport.scale) / 2;
+        syncChrome();
+        camera();
+        return;
+      }
     }
-    if (!comparing) return;
-    const width = stacked || cards.length < 2 ? 480 : 1000;
-    const height = stacked && cards.length === 2 ? 840 : 408;
-    scale = Math.min(1, (main.clientWidth - 24) / width, (main.clientHeight - 24) / height);
-    left = (main.clientWidth - width * scale) / 2;
-    top = (main.clientHeight - height * scale) / 2;
+    for (const card of cards) {
+      const node = nodes.get(card.id);
+      if (!node) continue;
+      node.hidden = false;
+      place(node, card);
+    }
+    syncChrome();
+  }
+
+  function fitAll() {
+    viewport.mode = "overview";
+    viewport.focusedCardId = null;
+    viewport.activeTab = "overview";
+    if (!cards.length) {
+      viewport.scale = 1;
+      viewport.left = 0;
+      viewport.top = 0;
+      layout();
+      camera();
+      return;
+    }
+    const minX = Math.min(...cards.map(c => c.x));
+    const minY = Math.min(...cards.map(c => c.y));
+    const maxX = Math.max(...cards.map(c => c.x + CARD_W));
+    const maxY = Math.max(...cards.map(c => c.y + CARD_H));
+    const spanW = Math.max(CARD_W, maxX - minX);
+    const spanH = Math.max(CARD_H, maxY - minY);
+    const padX = Math.min(36, main.clientWidth * 0.08);
+    const padY = Math.min(36, main.clientHeight * 0.08);
+    viewport.scale = Math.max(.2, Math.min(1, (main.clientWidth - padX) / spanW, (main.clientHeight - padY) / spanH));
+    viewport.left = (main.clientWidth - spanW * viewport.scale) / 2 - minX * viewport.scale;
+    viewport.top = (main.clientHeight - spanH * viewport.scale) / 2 - minY * viewport.scale;
+    layout();
     camera();
   }
 
   function reset() {
-    compare.ariaPressed = "false";
-    compare.textContent = "Compare";
-    root.classList.remove("comparing");
+    viewport.mode = "overview";
+    viewport.focusedCardId = null;
+    viewport.activeTab = "overview";
+    if (isMultiPageSet(cards, options) && cards.length > 2) {
+      return fitAll();
+    }
     const first = cards[0] ?? { x: 0, y: 0 };
-    const width = main.clientWidth < 760 || cards.length === 1 ? 480 : 1000;
-    scale = Math.min(1, (main.clientWidth - 36) / width);
-    left = (main.clientWidth - width * scale) / 2 - first.x * scale;
-    top = (main.clientHeight - 408 * scale) / 2 - first.y * scale;
+    const width = main.clientWidth < 760 || cards.length <= 1 ? CARD_W : 1000;
+    viewport.scale = Math.min(1, (main.clientWidth - 36) / width);
+    viewport.left = (main.clientWidth - width * viewport.scale) / 2 - first.x * viewport.scale;
+    viewport.top = (main.clientHeight - CARD_H * viewport.scale) / 2 - first.y * viewport.scale;
     layout();
     camera();
   }
-  center.onclick = reset;
-  minus.onclick = () => zoom(.8);
-  plus.onclick = () => zoom(1.25);
-  compare.onclick = () => {
-    if (compare.ariaPressed === "true") return reset();
-    compare.ariaPressed = "true";
-    compare.textContent = "Arrange";
-    root.classList.add("comparing");
+
+  function focusCard(id, focusDom = false) {
+    const card = cards.find(item => item.id === id);
+    if (!card) return enterOverview();
+    viewport.mode = "focus";
+    viewport.focusedCardId = card.id;
+    viewport.activeTab = "focus";
+    const pad = main.clientWidth < 760 ? 20 : 48;
+    viewport.scale = Math.max(.25, Math.min(1.25, (main.clientWidth - pad) / CARD_W, (main.clientHeight - pad) / CARD_H));
+    viewport.left = (main.clientWidth - CARD_W * viewport.scale) / 2 - card.x * viewport.scale;
+    viewport.top = (main.clientHeight - CARD_H * viewport.scale) / 2 - card.y * viewport.scale;
+    layout();
+    camera();
+    if (focusDom) nodes.get(card.id)?.focus();
+  }
+
+  function enterOverview(focusButton = false) {
+    if (isMultiPageSet(cards, options)) fitAll();
+    else reset();
+    if (focusButton) jumpBtn.focus();
+  }
+
+  function renderJumpOptions() {
+    const query = jumpSearch.value.trim().toLowerCase();
+    const entries = [{ id: "__overview__", label: "Overview", meta: `${cards.length} design${cards.length === 1 ? "" : "s"}` }];
+    for (const card of cards) {
+      const hay = [card.label, card.page, card.route, card.by, card.designId, card.id]
+        .filter(Boolean).join(" ").toLowerCase();
+      if (!query || hay.includes(query)) {
+        entries.push({
+          id: card.id,
+          label: card.label,
+          meta: card.route ?? card.page ?? card.by,
+        });
+      }
+    }
+    if (query && !"overview all".includes(query) && entries.length > 1) {
+      entries.shift();
+    }
+    jumpIndex = Math.max(0, Math.min(jumpIndex, entries.length - 1));
+    jumpList.replaceChildren();
+    for (const [i, entry] of entries.entries()) {
+      const li = document.createElement("li");
+      li.role = "option";
+      li.dataset.jump = entry.id;
+      li.ariaSelected = String(i === jumpIndex);
+      const label = document.createElement("strong");
+      label.textContent = entry.label;
+      const meta = document.createElement("small");
+      meta.textContent = entry.meta;
+      li.append(label, meta);
+      li.onmousedown = event => {
+        event.preventDefault();
+        selectJump(entry.id);
+      };
+      jumpList.append(li);
+    }
+  }
+
+  function openJump() {
+    jumpMenu.hidden = false;
+    jumpBtn.ariaExpanded = "true";
+    jumpSearch.value = "";
+    jumpIndex = 0;
+    renderJumpOptions();
+    jumpSearch.focus();
+  }
+
+  function closeJump(restoreFocus = false) {
+    if (jumpMenu.hidden) return;
+    jumpMenu.hidden = true;
+    jumpBtn.ariaExpanded = "false";
+    if (restoreFocus) jumpBtn.focus();
+  }
+
+  function selectJump(id) {
+    closeJump(false);
+    if (id === "__overview__") enterOverview(false);
+    else focusCard(id, true);
+  }
+
+  jumpBtn.onclick = () => {
+    if (jumpMenu.hidden) openJump();
+    else closeJump(true);
+  };
+  jumpSearch.oninput = () => {
+    jumpIndex = 0;
+    renderJumpOptions();
+  };
+  jumpSearch.onkeydown = event => {
+    const items = [...jumpList.querySelectorAll('[role="option"]')];
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (items.length) {
+        jumpIndex = (jumpIndex + 1) % items.length;
+        renderJumpOptions();
+      }
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (items.length) {
+        jumpIndex = (jumpIndex - 1 + items.length) % items.length;
+        renderJumpOptions();
+      }
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const target = items[jumpIndex]?.dataset.jump;
+      if (target) selectJump(target);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeJump(true);
+    }
+  };
+  overviewBtn.onclick = () => enterOverview(false);
+  fitBtn.onclick = fitAll;
+  centerBtn.onclick = reset;
+  minusBtn.onclick = () => zoom(.8);
+  plusBtn.onclick = () => zoom(1.25);
+  panBtn.onclick = () => {
+    viewport.panMode = !viewport.panMode;
+    syncChrome();
+  };
+  chatBtn.onclick = () => {
+    viewport.panelOpen = !viewport.panelOpen;
+    if (viewport.panelOpen && main.clientWidth < 760) viewport.activeTab = "chat";
+    else if (!viewport.panelOpen && viewport.activeTab === "chat") viewport.activeTab = "overview";
+    syncChrome();
+  };
+  tabOverview.onclick = () => {
+    viewport.panelOpen = false;
+    enterOverview(false);
+  };
+  tabFocus.onclick = () => {
+    viewport.panelOpen = false;
+    const targetId = viewport.focusedCardId ?? cards[0]?.id;
+    if (targetId) focusCard(targetId, false);
+  };
+  tabChat.onclick = () => {
+    viewport.panelOpen = true;
+    viewport.activeTab = "chat";
+    syncChrome();
+  };
+  compareBtn.onclick = () => {
+    if (viewport.mode === "compare") return reset();
+    const pair = resolveComparePair();
+    if (pair.length < 2) return;
+    viewport.compareIds = pair.map(card => card.id);
+    viewport.mode = "compare";
     layout();
   };
 
+  function toggleCompareSelection(card) {
+    const idx = viewport.compareIds.indexOf(card.id);
+    if (idx !== -1) {
+      viewport.compareIds.splice(idx, 1);
+    } else {
+      const existing = viewport.compareIds
+        .map(id => cards.find(item => item.id === id))
+        .filter(Boolean);
+      if (existing.length && !isCompatible(existing[0], card)) {
+        viewport.compareIds = [card.id];
+      } else {
+        viewport.compareIds = [...existing.slice(-1).map(c => c.id), card.id];
+      }
+    }
+    syncChrome();
+  }
+
   function create(card, original) {
     const node = document.createElement("article");
-    node.innerHTML = `<div><strong></strong><span></span><button>Remove card</button></div>
-      <iframe sandbox inert></iframe><p><small>Original headline</small><s></s></p>`;
+    node.tabIndex = 0;
+    node.dataset.id = card.id;
+    if (card.placementId) node.dataset.placementId = card.placementId;
+    if (card.designId) node.dataset.designId = card.designId;
+    if (card.page) node.dataset.page = card.page;
+    if (card.route) node.dataset.route = card.route;
+    node.innerHTML = `<div class="card-head">
+        <em class="page-badge" hidden></em>
+        <strong></strong>
+        <span></span>
+        <button type="button" data-action="select" aria-pressed="false" hidden>Select</button>
+        <button type="button" data-action="focus" aria-pressed="false" hidden>Focus</button>
+        <button type="button" data-action="remove">Remove card</button>
+      </div>
+      <iframe sandbox inert></iframe>
+      <p><small></small><s></s></p>`;
+    const badge = node.querySelector(".page-badge");
+    if (card.page || card.route) {
+      badge.textContent = card.page ?? card.route;
+      badge.hidden = false;
+    }
     node.querySelector("strong").textContent = card.label;
     node.querySelector("span").textContent = card.by;
     const frame = node.querySelector("iframe");
     frame.title = card.label;
     frame.srcdoc = card.preview;
-    node.querySelector("s").textContent = original;
-    const remove = node.querySelector("button");
+    const cardOriginal = card.original ?? original;
+    const footerSmall = node.querySelector("p small");
+    const footerStrike = node.querySelector("p s");
+    if (cardOriginal) {
+      footerSmall.textContent = "Original headline";
+      footerStrike.textContent = cardOriginal;
+    } else {
+      footerSmall.textContent = [card.route ?? card.page ?? card.kind ?? "Design", card.designId].filter(Boolean).join(" · ");
+      footerStrike.hidden = true;
+    }
+    const selectBtn = node.querySelector('[data-action="select"]');
+    selectBtn.setAttribute("aria-label", "Select " + card.label + " for comparison");
+    selectBtn.onclick = () => toggleCompareSelection(card);
+    const focusBtn = node.querySelector('[data-action="focus"]');
+    focusBtn.setAttribute("aria-label", "Focus " + card.label);
+    focusBtn.onclick = () => focusCard(card.id, true);
+    const remove = node.querySelector('[data-action="remove"]');
     remove.onclick = () => {
       remove.disabled = true;
-      const { version } = cards.find(item => item.id === card.id);
-      submit({ id: card.id, version, remove: true });
+      const latest = cards.find(item => item.id === card.id);
+      if (latest) submit({ id: card.id, version: latest.version, remove: true });
+    };
+    node.ondblclick = event => {
+      if (event.target.closest("button")) return;
+      focusCard(card.id, true);
+    };
+    node.onkeydown = event => {
+      if (event.target !== node) return;
+      if (event.key === "Enter") {
+        event.preventDefault();
+        focusCard(card.id, true);
+      }
     };
     if (onPreview) {
       const preview = document.createElement("button");
+      preview.type = "button";
       preview.className = "preview-option";
       preview.textContent = "Preview";
       preview.setAttribute("aria-label", "Preview " + card.label);
@@ -110,7 +532,7 @@ export function mountBoard(root, sync, onPreview) {
           preview.disabled = false;
         }
       };
-      node.querySelector("div").append(preview);
+      node.querySelector(".card-head").append(preview);
     }
     nodes.set(card.id, node);
     plane.append(node);
@@ -133,22 +555,36 @@ export function mountBoard(root, sync, onPreview) {
       const changed = !initialized || cards.length !== state.cards.length || !nodes.size;
       cards = state.cards;
       saved = state.saved;
+      if (state.title && !options.title) titleEl.textContent = state.title;
       for (const [id, node] of nodes) {
         if (cards.some(card => card.id === id)) {
-          node.querySelector("button").disabled = false;
+          node.querySelector('[data-action="remove"]').disabled = false;
         } else {
           node.remove();
           nodes.delete(id);
         }
       }
+      if (viewport.focusedCardId && !cards.some(card => card.id === viewport.focusedCardId)) {
+        viewport.focusedCardId = null;
+        if (viewport.mode === "focus") viewport.mode = "overview";
+      }
+      viewport.compareIds = viewport.compareIds.filter(id => cards.some(card => card.id === id));
       for (const card of cards) {
         if (!nodes.has(card.id)) create(card, state.original);
-        if (onPreview) nodes.get(card.id).querySelector(".preview-option").hidden = !state.current;
+        if (onPreview) {
+          const previewBtn = nodes.get(card.id).querySelector(".preview-option");
+          if (previewBtn) previewBtn.hidden = state.current === false;
+        }
       }
-      root.querySelector("aside").textContent = state.people.join(" · ");
-      root.querySelector("b").textContent = `Base ${state.revision.slice(-7)} · ${state.current ? "Unpublished options" : "Earlier options"}`;
+      presenceEl.textContent = state.people.join(" · ");
+      if (state.revision) {
+        summaryEl.textContent = `Base ${state.revision.slice(-7)} · ${state.current ? "Unpublished options" : "Earlier options"}`;
+      } else {
+        summaryEl.textContent = `${cards.length} design${cards.length === 1 ? "" : "s"} · Draft board`;
+      }
+      if (!jumpMenu.hidden) renderJumpOptions();
       if (!initialized) reset();
-      else if (changed || change || !root.classList.contains("comparing")) layout();
+      else if (changed || change || viewport.mode !== "compare") layout();
       initialized = true;
       if (!cards.length) status.textContent = "No cards · originals kept";
       else if (conflict) status.textContent = "Moved elsewhere · synced";
@@ -165,8 +601,10 @@ export function mountBoard(root, sync, onPreview) {
       cards = [];
       plane.replaceChildren();
       nodes.clear();
-      root.querySelector("aside").textContent = "";
-      root.querySelector("b").textContent = "";
+      presenceEl.textContent = "";
+      summaryEl.textContent = "";
+      emptyState.hidden = true;
+      closeJump(false);
       if (denied) {
         stopped = true;
         clearInterval(timer);
@@ -179,6 +617,58 @@ export function mountBoard(root, sync, onPreview) {
       if (waiting.length) refresh(waiting.shift());
     }
   }
+
+  const onDocumentKeyDown = event => {
+    if (stopped) return;
+    const tag = event.target?.tagName;
+    const typing = tag === "INPUT" || tag === "TEXTAREA" || event.target?.isContentEditable;
+    if ((event.key === "k" || event.key === "K") && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      openJump();
+      return;
+    }
+    if (!typing && event.key === "/") {
+      event.preventDefault();
+      openJump();
+      return;
+    }
+    if (event.key === "Escape") {
+      if (!jumpMenu.hidden) {
+        event.preventDefault();
+        closeJump(true);
+      } else if (viewport.mode === "focus" || viewport.mode === "compare") {
+        event.preventDefault();
+        enterOverview(false);
+      }
+      return;
+    }
+    if (!typing && event.code === "Space" && !event.repeat && tag !== "BUTTON") {
+      event.preventDefault();
+      viewport.spacePan = true;
+      syncChrome();
+    }
+  };
+  const onDocumentKeyUp = event => {
+    if (event.code === "Space" && viewport.spacePan) {
+      viewport.spacePan = false;
+      syncChrome();
+    }
+  };
+  const onDocumentPointerDown = event => {
+    if (!jumpMenu.hidden && !event.target.closest(".jump-wrap")) {
+      closeJump(false);
+    }
+  };
+  const onWindowBlur = () => {
+    if (viewport.spacePan) {
+      viewport.spacePan = false;
+      syncChrome();
+    }
+  };
+  document.addEventListener("keydown", onDocumentKeyDown);
+  document.addEventListener("keyup", onDocumentKeyUp);
+  document.addEventListener("pointerdown", onDocumentPointerDown);
+  window.addEventListener("blur", onWindowBlur);
 
   const pointers = new Map();
   function cancelGesture() {
@@ -208,13 +698,14 @@ export function mountBoard(root, sync, onPreview) {
     main.setPointerCapture(event.pointerId);
     if (pointers.size === 2) {
       // A second finger takes over the camera. Never commit the tentative drag.
-      if (drag.card) place(drag.node, drag.card);
+      if (drag?.card) place(drag.node, drag.card);
       drag = { pinch: span() };
       return;
     }
     const node = event.target.closest("article");
-    const card = !root.classList.contains("comparing") && cards.find(item => nodes.get(item.id) === node);
-    drag = { node, card, x: event.clientX, y: event.clientY, left, top };
+    const panning = viewport.panMode || viewport.spacePan || viewport.mode === "compare";
+    const card = !panning && cards.find(item => nodes.get(item.id) === node);
+    drag = { node, card, x: event.clientX, y: event.clientY, left: viewport.left, top: viewport.top };
   };
   main.onpointermove = event => {
     if (!pointers.has(event.pointerId)) return;
@@ -228,12 +719,12 @@ export function mountBoard(root, sync, onPreview) {
     const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
     if (Math.hypot(dx, dy) < 5 && !drag.change && drag.card) return;
     if (!drag.card) {
-      left = drag.left + dx;
-      top = drag.top + dy;
+      viewport.left = drag.left + dx;
+      viewport.top = drag.top + dy;
       camera();
     } else {
       const { id, version, x, y } = drag.card;
-      drag.change = { id, version, x: x + dx / scale, y: y + dy / scale };
+      drag.change = { id, version, x: x + dx / viewport.scale, y: y + dy / viewport.scale };
       place(drag.node, drag.change);
     }
   };
@@ -244,7 +735,7 @@ export function mountBoard(root, sync, onPreview) {
     if (!pointers.delete(event.pointerId)) return;
     if (pointers.size) {
       const [remaining] = pointers.values();
-      drag = { x: remaining.clientX, y: remaining.clientY, left, top };
+      drag = { x: remaining.clientX, y: remaining.clientY, left: viewport.left, top: viewport.top };
       return;
     }
     const { change } = drag;
@@ -252,7 +743,7 @@ export function mountBoard(root, sync, onPreview) {
     if (change) submit(change);
   };
   const resize = new ResizeObserver(() => {
-    if (initialized && !drag && root.classList.contains("comparing")) layout();
+    if (initialized && !drag && viewport.mode === "compare") layout();
   });
   resize.observe(main);
   const timer = setInterval(() => refresh(), 650);
@@ -262,23 +753,35 @@ export function mountBoard(root, sync, onPreview) {
     waiting.length = 0;
     resize.disconnect();
     clearInterval(timer);
+    document.removeEventListener("keydown", onDocumentKeyDown);
+    document.removeEventListener("keyup", onDocumentKeyUp);
+    document.removeEventListener("pointerdown", onDocumentPointerDown);
+    window.removeEventListener("blur", onWindowBlur);
     root.replaceChildren();
   };
 }
 
-// The endpoint and its option documents are immutable for this mount.
+// Fetch board state and hydrate preview documents for initial and newly added cards.
 export function connectBoard(endpoint) {
   const documents = new Map();
+  async function requestState(change, includePreviews) {
+    const response = await fetch(endpoint, {
+      method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ change, includePreviews }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) throw Object.assign(new Error("Board unavailable"), { status: response.status });
+    return response.json();
+  }
   return async change => {
     try {
-      const response = await fetch(endpoint, {
-        method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ change, includePreviews: !documents.size }),
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!response.ok) throw Object.assign(new Error("Board unavailable"), { status: response.status });
-      const state = await response.json();
+      const initialInclude = documents.size === 0;
+      let state = await requestState(change, initialInclude);
+      const missing = state.cards.some(card => !card.preview && !documents.has(card.id));
+      if (missing && !initialInclude) {
+        state = await requestState(undefined, true);
+      }
       for (const card of state.cards) {
         if (card.preview) documents.set(card.id, card.preview);
         card.preview = documents.get(card.id);

@@ -14,13 +14,34 @@ async function checksum(value) {
   return btoa(String.fromCharCode(...new Uint8Array(digest)));
 }
 
-function snapshot({ resource, block, base, field, options }, previews) {
-  const choices = options.map(({ id, headline, value, text, label, by, target }) => {
+function previewFor(previews, item) {
+  const candidates = [item.previewKey, item.id, item.designId].filter(k => typeof k === "string");
+  for (const key of candidates) {
+    if (Object.hasOwn(previews, key) && typeof previews[key] === "string" && previews[key].trim()) {
+      return previews[key];
+    }
+  }
+  return undefined;
+}
+
+function snapshot({ resource, block, base, field, boardId, options }, previews) {
+  if (!Array.isArray(options)) throw new Error("Invalid comparison");
+  const choices = options.map(item => {
+    const { id, headline, value, text, label, by, target, placementId, designId, revisionId, page, route, group, kind, forkedFrom } = item;
+    const html = previewFor(previews, item);
     if (![by, label].every(s => typeof s === "string" && s.trim() && s.length <= 160) ||
-        typeof previews[id] !== "string" || !previews[id].trim()) throw new Error("Missing preview");
+        typeof html !== "string" || !html.trim()) throw new Error("Missing preview");
     const choice = { id, ...(headline !== undefined && { headline }), label, by };
     if (value !== undefined) choice.value = value;
     if (text !== undefined) choice.text = text;
+    if (placementId !== undefined) choice.placementId = placementId;
+    if (designId !== undefined) choice.designId = designId;
+    if (revisionId !== undefined) choice.revisionId = revisionId;
+    if (page !== undefined) choice.page = page;
+    if (route !== undefined) choice.route = route;
+    if (group !== undefined) choice.group = group;
+    if (kind !== undefined) choice.kind = kind;
+    if (forkedFrom !== undefined) choice.forkedFrom = forkedFrom;
     if (target !== undefined) {
       const { design, base, before, blockKey, blockType, blockVersion, field } = target;
       choice.target = {
@@ -31,14 +52,28 @@ function snapshot({ resource, block, base, field, options }, previews) {
     }
     return choice;
   });
-  const documents = Object.fromEntries(choices.map(({ id }) => [id, previews[id]]));
-  return { v: 1, pair: { resource, block, base, ...(field !== undefined && { field }), options: choices }, documents };
+  const documents = Object.fromEntries(choices.map(item => {
+    const key = item.placementId ?? item.id;
+    return [key, previewFor(previews, item)];
+  }));
+  return {
+    v: 1,
+    pair: {
+      resource,
+      block,
+      base,
+      ...(field !== undefined && { field }),
+      ...(boardId !== undefined && { boardId }),
+      options: choices,
+    },
+    documents,
+  };
 }
 
 // One immutable comparison per project and exact Design. The host binds
-// both, provides a request-scoped Workspace and verifies access to both
+// both, provides a request-scoped Workspace and verifies access to all
 // options and project editing on every request.
-export function projectComparison({ db, projectId, resource, workspace, member }) {
+export function projectComparison({ db, projectId, resource, workspace, member, boardId }) {
   const ref = structuredClone(resource);
   const key = JSON.stringify([ref.storeId, projectId, ref.id, ref.revision]);
   const storage = new PluginStorageRepository(db, "dinkus-canvas", "comparisons", []);
@@ -56,7 +91,7 @@ export function projectComparison({ db, projectId, resource, workspace, member }
     if (!bound(ref, pair.resource)) throw new Error("Design changed");
     const data = structuredClone(snapshot(pair, previews));
     const digest = await checksum([key, data]);
-    const sync = comparison({ db, pair: data.pair, projectId });
+    const sync = comparison({ db, pair: data.pair, projectId, boardId });
     const check = async () => {
       if (!(await sync(() => editor(request, data.pair))).current) throw new Error("Design changed");
     };
@@ -83,8 +118,8 @@ export function projectComparison({ db, projectId, resource, workspace, member }
       db, storeId: ref.storeId, entryId: ref.id, blockKey: pair.block,
       field: pair.field, actor: () => user,
     }).open(ref);
-    if (typeof id !== "string" || !/^[a-z0-9-]{1,64}$/.test(id)) return null;
-    const choice = pair.options.find(item => item.id === id);
+    if (typeof id !== "string" || !/^[A-Za-z0-9_:-]{1,128}$/.test(id)) return null;
+    const choice = pair.options.find(item => (item.placementId ?? item.id) === id || item.id === id);
     if (!choice) return null;
     const text = optionText(choice);
     const limit = fieldLimit(view.blockType, view.field);
@@ -98,18 +133,23 @@ export function projectComparison({ db, projectId, resource, workspace, member }
     return structuredClone(choice);
   }
 
-  let board;
+  let activeBoard;
   async function resolve(request) {
     await workspace(request).open(projectId, ref);
-    if (!board) {
+    if (!activeBoard) {
       const { data: { pair, documents } } = await read();
-      board ??= {
-        sync: comparison({ db, pair, projectId }),
+      activeBoard ??= {
+        sync: comparison({ db, pair, projectId, boardId }),
         member: req => editor(req, pair),
-        preview: id => policy + documents[id].replace(/^<!doctype html>/i, ""),
+        preview: card => {
+          const id = typeof card === "string" ? card : (card.placementId ?? card.id);
+          const doc = Object.hasOwn(documents, id) ? documents[id] : documents[card?.id];
+          if (typeof doc !== "string" || !doc.trim()) throw new Error("Comparison unavailable");
+          return policy + doc.replace(/^<!doctype html>/i, "");
+        },
       };
     }
-    return board;
+    return activeBoard;
   }
   return { save, resolve, option };
 }
