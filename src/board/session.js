@@ -28,6 +28,13 @@ function generationMismatch(writerGeneration, receivedGeneration) {
   });
 }
 
+function tombstoneResurrectionForbidden(placementId) {
+  return Object.assign(new Error("TOMBSTONED_CARD_RESURRECTION_FORBIDDEN"), {
+    code: "TOMBSTONED_CARD_RESURRECTION_FORBIDDEN",
+    placementId,
+  });
+}
+
 function createGenerationStore(db, resolvedBoardId, now) {
   const generations = new PluginStorageRepository(db, "dinkus-canvas", "generations", []);
   const generationKey = JSON.stringify(resolvedBoardId);
@@ -449,31 +456,42 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
         restoredById.set(entry.id, entry.value);
       }
     }
-    // Validate existing generation record and resolve authoritative storage keys
-    // (including coexisting isolated legacy AB/AC rows) BEFORE any write.
+    // Validate existing generation record, resolve authoritative storage keys
+    // (including coexisting isolated legacy AB/AC rows), and reject any attempt
+    // to resurrect an existing tombstone BEFORE any write.
     await generationStore.read();
     const legacyCache = { index: null };
     const targetKeys = new Map();
+    const tombstonedIds = new Set();
     for (const [index, option] of options.entries()) {
       const pid = placementIds[index];
       const canonicalKey = boardStorageKey(resolvedBoardId, pid);
-      let isolatedKey = null;
+      const canonicalRow = await positions.getVersioned(canonicalKey);
+      let legacy = { isolatedKey: null, row: null };
       if (explicitBoardId === undefined) {
-        const canonicalRow = await positions.getVersioned(canonicalKey);
         if (canonicalRow === null || ids.length === 2) {
-          const legacy = await inspectLegacyPlacement(positions, placementScope, ids, option.id, legacyCache);
-          isolatedKey = legacy.isolatedKey;
+          legacy = await inspectLegacyPlacement(positions, placementScope, ids, option.id, legacyCache);
         }
       }
-      targetKeys.set(pid, isolatedKey ?? canonicalKey);
+      const targetKey = legacy.isolatedKey ?? canonicalKey;
+      const effectiveRow = legacy.isolatedKey ? legacy.row : (canonicalRow ?? legacy.row);
+      targetKeys.set(pid, targetKey);
+      if (effectiveRow?.value?.removed === true) {
+        tombstonedIds.add(pid);
+        if (restoredById.has(pid) && restoredById.get(pid).removed !== true) {
+          throw tombstoneResurrectionForbidden(pid);
+        }
+      }
     }
 
     if (restored !== null) {
       for (const pid of placementIds) {
         const key = targetKeys.get(pid);
         if (restoredById.has(pid)) {
-          await positions.put(key, restoredById.get(pid));
-        } else if (restoreOptions.clearUnspecified === true) {
+          if (!tombstonedIds.has(pid)) {
+            await positions.put(key, restoredById.get(pid));
+          }
+        } else if (restoreOptions.clearUnspecified === true && !tombstonedIds.has(pid)) {
           await positions.delete(key);
         }
       }
@@ -945,6 +963,28 @@ export function board({
       }
     }
     const restoredPlacements = normalizeRestorePlacements(restoreOptions.placements);
+    // Reject any attempt to resurrect an existing tombstone via `items` or `placements`
+    // BEFORE mutating manifest, placements, or writerGeneration.
+    if (restoredItems !== null) {
+      for (const item of restoredItems) {
+        const existingPos = await positions.getVersioned(boardStorageKey(resolvedBoardId, item.placementId));
+        if (existingPos?.value?.removed === true) {
+          throw tombstoneResurrectionForbidden(item.placementId);
+        }
+      }
+    }
+    const existingTombstones = new Set();
+    if (restoredPlacements !== null) {
+      for (const entry of restoredPlacements) {
+        const existingPos = await positions.getVersioned(boardStorageKey(resolvedBoardId, entry.id));
+        if (existingPos?.value?.removed === true) {
+          if (entry.value.removed !== true) {
+            throw tombstoneResurrectionForbidden(entry.id);
+          }
+          existingTombstones.add(entry.id);
+        }
+      }
+    }
     await readBoardState();
 
     // Atomically advance the manifest CAS record with the next writerGeneration so any
@@ -968,6 +1008,7 @@ export function board({
 
     if (restoredPlacements !== null) {
       for (const entry of restoredPlacements) {
+        if (existingTombstones.has(entry.id)) continue;
         await positions.put(boardStorageKey(resolvedBoardId, entry.id), entry.value);
       }
     }

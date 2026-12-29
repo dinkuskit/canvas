@@ -2392,3 +2392,168 @@ test("structural validation-pause fencing, atomic upfront restore validation, an
   assert.equal(acAfterRestore.cards.find(c => c.id === "a").x, 300, "AC independent legacy layout must stay untouched");
   assert.equal(acAfterRestore.cards.find(c => c.id === "a").y, 200);
 });
+
+// ============================================================================
+// Test 7: Library restore preserves existing tombstones in both board.restore
+// and comparison.restore (including clearUnspecified: true) and rejects any
+// attempt to resurrect a removed placement upfront with zero storage writes.
+// ============================================================================
+test("board.restore and comparison.restore preserve existing tombstones and reject resurrection upfront with zero mutations", async t => {
+  const workDir = await mkdtemp(path.join(tmpdir(), "canvas-tombstone-restore-"));
+  t.after(() => rm(workDir, { recursive: true, force: true }));
+
+  const db = openSqlite(path.join(workDir, "tombstones.sqlite"));
+  t.after(() => db.destroy());
+  const { page } = await seedStore(db, {
+    storeId: "northline",
+    users: [{ id: "mira" }, { id: "jon" }],
+  });
+  const miraActor = () => ({ id: "mira", storeId: "northline", role: Role.EDITOR, name: "Mira" });
+
+  // --- (a) board.restore tombstone preservation & resurrection rejection ---
+  const session = board({
+    db,
+    storeId: "northline",
+    boardId: "tombstone-board",
+    items: [
+      { placementId: "p-live", designId: "d-live", label: "Live Card", by: "Mira" },
+      { placementId: "p-drop", designId: "d-drop", label: "Dropped Card", by: "Jon" },
+    ],
+  });
+  let bState = await session(miraActor);
+  const liveInit = bState.cards.find(c => c.id === "p-live");
+  const dropInit = bState.cards.find(c => c.id === "p-drop");
+  bState = await session(miraActor, { id: "p-live", version: liveInit.version, x: 150, y: 75 });
+  assert.equal(bState.conflict, false);
+  bState = await session(miraActor, { id: "p-drop", version: dropInit.version, remove: true });
+  assert.equal(bState.conflict, false);
+  assert.deepEqual(bState.cards.map(c => c.id), ["p-live"]);
+  assert.equal(bState.writerGeneration, 1);
+
+  // Attempting to restore coordinates onto removed p-drop (before manifest compaction) must reject upfront with zero writes.
+  await assert.rejects(
+    session.restore(miraActor, {
+      placements: [
+        { id: "p-live", x: 999, y: 999 },
+        { id: "p-drop", x: 10, y: 20 },
+      ],
+    }),
+    err => err.code === "TOMBSTONED_CARD_RESURRECTION_FORBIDDEN" && err.placementId === "p-drop",
+  );
+  // Attempting to include removed p-drop in restored `items` must also reject upfront with zero writes.
+  await assert.rejects(
+    session.restore(miraActor, {
+      items: [
+        { placementId: "p-live", designId: "d-live", label: "Mutated Live", by: "Mira" },
+        { placementId: "p-drop", designId: "d-drop", label: "Resurrected", by: "Jon" },
+      ],
+    }),
+    err => err.code === "TOMBSTONED_CARD_RESURRECTION_FORBIDDEN" && err.placementId === "p-drop",
+  );
+
+  // Confirm zero mutations occurred after both rejected restores.
+  const bAfterRejects = await session(miraActor);
+  assert.equal(bAfterRejects.writerGeneration, 1);
+  assert.deepEqual(bAfterRejects.cards.map(c => c.id), ["p-live"]);
+  assert.equal(bAfterRejects.cards[0].x, 150);
+  assert.equal(bAfterRejects.cards[0].y, 75);
+  assert.equal(bAfterRejects.cards[0].label, "Live Card");
+
+  // Restoring live cards only succeeds, advances writerGeneration, and keeps p-drop tombstoned!
+  const bRestored = await session.restore(miraActor, {
+    placements: [{ id: "p-live", x: 90, y: 45 }],
+    reason: "restore_live_only",
+  });
+  assert.equal(bRestored.writerGeneration, 2);
+  const bAfterLiveRestore = await session(miraActor);
+  assert.equal(bAfterLiveRestore.writerGeneration, 2);
+  assert.deepEqual(bAfterLiveRestore.cards.map(c => c.id), ["p-live"]);
+  assert.equal(bAfterLiveRestore.cards[0].x, 90);
+  assert.equal(bAfterLiveRestore.cards[0].y, 45);
+  await assert.rejects(
+    session(miraActor, {
+      op: "add",
+      boardVersion: bAfterLiveRestore.boardVersion,
+      writerGeneration: 2,
+      item: { placementId: "p-drop", designId: "d-new", label: "Reuse Drop", by: "Mira" },
+    }),
+    /Duplicate placement/,
+  );
+
+  // --- (b) comparison.restore tombstone preservation (including clearUnspecified: true) ---
+  const editor = canvas({
+    db,
+    storeId: "northline",
+    entryId: page.id,
+    blockKey: "northline-hero-primary",
+    coEditing: false,
+    actor: miraActor,
+  });
+  const view = await editor.open();
+  const target = {
+    design: view.resource,
+    base: view.base,
+    blockKey: view.blockKey,
+    blockType: view.blockType,
+    blockVersion: view.blockVersion,
+    field: "headline",
+    before: view.headline,
+  };
+  const comp = comparison({
+    db,
+    boardId: "tombstone-comp",
+    pair: {
+      resource: view.resource,
+      block: view.blockKey,
+      base: view.base,
+      options: [
+        { id: "opt-a", headline: "Option A", label: "Option A", by: "Mira", target },
+        { id: "opt-b", headline: "Option B", label: "Option B", by: "Jon", target },
+        { id: "opt-c", headline: "Option C", label: "Option C", by: "Mira", target },
+      ],
+    },
+  });
+
+  // Move opt-a and opt-c, and remove opt-b (persisting tombstone { removed: true }).
+  await comp(miraActor, { id: "opt-a", version: null, x: 140, y: 60 });
+  await comp(miraActor, { id: "opt-c", version: null, x: 700, y: 220 });
+  const afterRemoveB = await comp(miraActor, { id: "opt-b", version: null, remove: true });
+  assert.deepEqual(afterRemoveB.cards.map(c => c.id), ["opt-a", "opt-c"]);
+  assert.equal(afterRemoveB.writerGeneration, 1);
+
+  // Attempting to overwrite tombstoned opt-b with coordinates rejects upfront with zero mutations.
+  await assert.rejects(
+    comp.restore(miraActor, {
+      placements: [
+        { id: "opt-a", x: 999, y: 999 },
+        { id: "opt-b", x: 10, y: 20 },
+      ],
+    }),
+    err => err.code === "TOMBSTONED_CARD_RESURRECTION_FORBIDDEN" && err.placementId === "opt-b",
+  );
+  const compAfterReject = await comp(miraActor);
+  assert.equal(compAfterReject.writerGeneration, 1);
+  assert.deepEqual(compAfterReject.cards.map(c => c.id), ["opt-a", "opt-c"]);
+  assert.equal(compAfterReject.cards.find(c => c.id === "opt-a").x, 140);
+  assert.equal(compAfterReject.cards.find(c => c.id === "opt-c").x, 700);
+
+  // Restoring opt-a with clearUnspecified: true clears non-tombstoned opt-c back to default
+  // while preserving opt-b's { removed: true } tombstone intact (never resurrecting opt-b!).
+  const compRestored = await comp.restore(miraActor, {
+    placements: [{ id: "opt-a", x: 75, y: 35 }],
+    clearUnspecified: true,
+    reason: "restore_clear_unspecified_preserve_tombstone",
+  });
+  assert.equal(compRestored.writerGeneration, 2);
+
+  const compAfterRestore = await comp(miraActor);
+  assert.equal(compAfterRestore.writerGeneration, 2);
+  assert.deepEqual(compAfterRestore.cards.map(c => c.id), ["opt-a", "opt-c"]);
+  assert.equal(compAfterRestore.cards.find(c => c.id === "opt-a").x, 75);
+  assert.equal(compAfterRestore.cards.find(c => c.id === "opt-a").y, 35);
+  assert.equal(compAfterRestore.cards.find(c => c.id === "opt-c").version, null);
+  // Stale move under gen 2 cannot resurrect opt-b either.
+  const tryResurrectB = await comp(miraActor, { id: "opt-b", version: null, x: 1, y: 1, writerGeneration: 2 });
+  assert.equal(tryResurrectB.conflict, true);
+  assert.deepEqual(tryResurrectB.cards.map(c => c.id), ["opt-a", "opt-c"]);
+});
