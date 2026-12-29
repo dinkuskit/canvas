@@ -1,9 +1,16 @@
 import {
+  BOARD_ROLES,
   beginOAuth,
   callMcpTool,
   finishOAuth,
+  isAuthOrShareDenial,
+  isDisposableTarget,
+  isWsEnabled,
+  mergeBoardCards,
+  normalizeDesigns,
   parseAllowedOrigins,
   randomToken,
+  resolveSessionRole,
   revokeToken,
   sha256Hex,
   validatePluginId,
@@ -18,6 +25,7 @@ export { CanvasBoardRoom, boardKeyFor } from "./room.js";
 const COOKIE_NAME = "canvas_board_session";
 const OAUTH_NONCE_COOKIE = "canvas_oauth_nonce";
 const SHARD_PREFIX_RE = /^([0-9a-f]{32})\./;
+const MAX_CONNECT_HEADER_BYTES = 8_192;
 const BOARD_CSP = "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-src 'self'; child-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const SIMPLE_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -35,6 +43,12 @@ function safeJson(value) {
     .replaceAll("<", "\\u003c")
     .replaceAll(">", "\\u003e")
     .replaceAll("&", "\\u0026");
+}
+
+function asciiJson(value) {
+  return JSON.stringify(value).replace(/[\u0080-\uffff]/g, ch =>
+    `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
 }
 
 function parseCookie(header, name) {
@@ -129,6 +143,7 @@ async function deleteSessionAndPresence(sessionRoom, boardRoom, sessionId) {
   await roomCall(sessionRoom, "/session/delete", { sessionId });
   if (boardRoom && !SHARD_PREFIX_RE.test(sessionId)) {
     await roomCall(boardRoom, "/presence/delete", { sessionId });
+    await roomCall(boardRoom, "/ws/revoke", { sessionId });
   }
 }
 
@@ -147,15 +162,10 @@ function matchesSessionTarget(session, target) {
   );
 }
 
-function isAuthOrShareDenial(result) {
-  if (result.status === 401 || result.status === 403) return true;
-  if (result.data?.error === "SHARE_UNAVAILABLE" || result.data?.error === "INVALID_INPUT") return true;
-  // EmDash MCP tool denial returns HTTP 200 with isError=true (string message from EmDash).
-  if (result.status === 200 && result.ok === false && result.error !== "INVALID_MCP_RESPONSE") return true;
-  return false;
-}
-
 function proposalErrorMessage(code, fallback) {
+  if (code === "FORBIDDEN_READ_ONLY") {
+    return "You have view-only access to this board.";
+  }
   if (code === "INVALID_TEXT") {
     return "Enter new wording that differs from the current shared headline and stays within the character limit.";
   }
@@ -183,7 +193,7 @@ function proposalErrorMessage(code, fallback) {
 function proposalErrorStatus(result) {
   const code = result.data?.error;
   if (code === "STALE_REVISION" || code === "BOARD_TARGET_MISMATCH") return 409;
-  if (code === "SHARE_UNAVAILABLE") return 403;
+  if (code === "SHARE_UNAVAILABLE" || code === "FORBIDDEN_READ_ONLY") return 403;
   if (code === "DESIGN_UNAVAILABLE" || code === "INVALID_TEXT" || code === "TOO_MANY_PROPOSALS" || code === "INVALID_INPUT") {
     return 400;
   }
@@ -219,40 +229,6 @@ async function verifySessionAccess(session, sessionId, sessionRoom, boardRoom, f
   return shared;
 }
 
-/** Normalizes authorized designs from board_open, synthesizing 1 fallback card only for legacy v1 mocks. */
-function normalizeDesigns(sharedData) {
-  if (Array.isArray(sharedData?.designs)) {
-    return sharedData.designs.map(d => ({
-      placementId: String(d.placementId),
-      designId: String(d.designId),
-      pageId: String(d.pageId),
-      pageTitle: String(d.pageTitle || d.pageId),
-      route: typeof d.route === "string" ? d.route : "",
-      revisionId: String(d.revisionId || ""),
-      label: String(d.label || "Headline"),
-      before: typeof d.before === "string" ? d.before : String(d.text ?? ""),
-      text: String(d.text ?? ""),
-      limit: typeof d.limit === "number" ? d.limit : 160,
-      by: String(d.by || "Editor"),
-      createdAt: String(d.createdAt || ""),
-    }));
-  }
-  return [{
-    placementId: "shared-headline",
-    designId: "",
-    pageId: "home",
-    pageTitle: String(sharedData?.label || "Page"),
-    route: "",
-    revisionId: "",
-    label: String(sharedData?.label || "Headline"),
-    before: String(sharedData?.text ?? ""),
-    text: String(sharedData?.text ?? ""),
-    limit: typeof sharedData?.limit === "number" ? sharedData.limit : 160,
-    by: "Editor",
-    createdAt: "",
-  }];
-}
-
 /** Escaped preview document containing strictly authorized shared design fields. */
 function renderCardPreview(design) {
   const showBefore = design.before && design.before !== design.text;
@@ -271,36 +247,6 @@ function renderCardPreview(design) {
     <h1>${escapeHtml(design.text)}</h1>
     ${showBefore ? `<p class="before">Current: <s>${escapeHtml(design.before)}</s></p>` : ""}
   </body></html>`;
-}
-
-function mergeBoardCards(designs, persistedCards, includePreviews) {
-  const savedById = new Map((persistedCards ?? []).map(c => [c.id, c]));
-  return designs.map((d, i) => {
-    const saved = savedById.get(d.placementId);
-    const x = saved ? saved.x : (i % 3) * 520;
-    const y = saved ? saved.y : Math.floor(i / 3) * 448;
-    const version = saved ? saved.version : null;
-    return {
-      id: d.placementId,
-      placementId: d.placementId,
-      ...(d.designId && { designId: d.designId }),
-      pageId: d.pageId,
-      ...(d.revisionId && { revisionId: d.revisionId }),
-      page: d.pageTitle || d.pageId,
-      ...(d.route && { route: d.route }),
-      group: d.pageId,
-      kind: "page",
-      label: d.label,
-      by: d.by || "Editor",
-      original: d.before || undefined,
-      text: d.text,
-      limit: d.limit ?? 160,
-      x,
-      y,
-      version,
-      ...(includePreviews && { preview: renderCardPreview(d) }),
-    };
-  });
 }
 
 const BOARD_APP_JS = `import { connectBoard, mountBoard } from "/assets/board.js";
@@ -361,6 +307,19 @@ if (bootstrapEl && root) {
 
   let latestCards = Array.isArray(bootstrap.cards) ? bootstrap.cards : [];
   let latestProposals = Array.isArray(bootstrap.proposals) ? bootstrap.proposals : [];
+  let currentRole = bootstrap.role === "viewer" ? "viewer" : "editor";
+  let ended = false;
+
+  function applyRoleUi(role) {
+    currentRole = role === "viewer" ? "viewer" : "editor";
+    const readOnly = ended || currentRole === "viewer";
+    textInput.disabled = readOnly;
+    designSelect.disabled = readOnly;
+    submitBtn.disabled = readOnly || latestCards.length === 0;
+    if (!ended && currentRole === "viewer" && !drawerStatus.textContent) {
+      drawerStatus.textContent = "View-only access";
+    }
+  }
 
   function syncDesignOptions(cards) {
     latestCards = cards;
@@ -384,7 +343,7 @@ if (bootstrapEl && root) {
     }
     const chosen = cards.find(c => (c.designId || "") === designSelect.value) || cards[0];
     textInput.maxLength = chosen?.limit || 160;
-    submitBtn.disabled = cards.length === 0;
+    applyRoleUi(currentRole);
   }
 
   function renderProposals(list) {
@@ -410,15 +369,31 @@ if (bootstrapEl && root) {
 
   syncDesignOptions(latestCards);
   renderProposals(latestProposals);
+  applyRoleUi(currentRole);
 
   designSelect.addEventListener("change", () => {
     const chosen = latestCards.find(c => (c.designId || "") === designSelect.value);
     if (chosen?.limit) textInput.maxLength = chosen.limit;
   });
 
+  const transportMode = bootstrap.transport?.mode === "auto" || bootstrap.transport?.mode === "websocket"
+    ? bootstrap.transport.mode
+    : "polling";
+  let wsUrl = null;
+  if (transportMode !== "polling") {
+    const u = new URL("/api/ws", location.href);
+    u.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    u.search = new URLSearchParams(target).toString();
+    wsUrl = u.href;
+  }
+
   const sync = connectBoard("/api/state", {
     target,
+    transport: transportMode,
+    wsUrl,
+    pollIntervalMs: 650,
     onState(state) {
+      if (state.role) applyRoleUi(state.role);
       if (Array.isArray(state.cards)) syncDesignOptions(state.cards);
       if (Array.isArray(state.proposals)) renderProposals(state.proposals);
     },
@@ -426,6 +401,7 @@ if (bootstrapEl && root) {
 
   proposeForm.addEventListener("submit", async event => {
     event.preventDefault();
+    if (ended || currentRole === "viewer") return;
     const chosen = latestCards.find(c => (c.designId || "") === designSelect.value) || latestCards[0];
     const text = textInput.value.trim();
     if (!chosen || !text) return;
@@ -451,7 +427,7 @@ if (bootstrapEl && root) {
     } catch {
       drawerStatus.textContent = "Could not reach board server. Try again.";
     } finally {
-      submitBtn.disabled = latestCards.length === 0;
+      applyRoleUi(currentRole);
     }
   });
 
@@ -459,12 +435,16 @@ if (bootstrapEl && root) {
     title: bootstrap.title || "Canvas Board",
     allowRemove: false,
     pollIntervalMs: 650,
+    readOnly: currentRole === "viewer",
     chat: drawer,
     onAccessEnded(status) {
-      submitBtn.disabled = true;
-      textInput.disabled = true;
-      designSelect.disabled = true;
-      drawerStatus.textContent = status === 409
+      ended = true;
+      latestCards = [];
+      latestProposals = [];
+      proposalList.replaceChildren();
+      designSelect.replaceChildren();
+      applyRoleUi("viewer");
+      drawerStatus.textContent = status === 409 || status === 4409
         ? "Board changed in another tab · reopen from EmDash"
         : "Access removed · check project permissions";
     },
@@ -472,9 +452,9 @@ if (bootstrapEl && root) {
 }
 `;
 
-function renderBoardHtml(session, sharedData, boardState, notice) {
+function renderBoardHtml(session, sharedData, boardState, notice, { role, transport }) {
   const designs = normalizeDesigns(sharedData);
-  const cards = mergeBoardCards(designs, boardState.cards, false);
+  const cards = mergeBoardCards(designs, boardState.cards, null);
   const proposals = Array.isArray(sharedData?.proposals) ? sharedData.proposals : [];
   const title = sharedData?.title || "Canvas Board";
   const target = { site: session.siteOrigin, plugin: session.pluginId, share: session.shareId };
@@ -488,6 +468,8 @@ function renderBoardHtml(session, sharedData, boardState, notice) {
   const bootstrap = safeJson({
     target,
     title,
+    role,
+    transport,
     expiresAt: sharedData?.expiresAt ?? null,
     cards,
     proposals,
@@ -527,8 +509,18 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
       const secureAttr = url.protocol === "https:" ? "; Secure" : "";
 
       if (url.pathname === "/health" && request.method === "GET") {
+        const rawRevision = typeof env.BOARD_BUILD_REVISION === "string" ? env.BOARD_BUILD_REVISION.trim() : "";
+        const revision = /^[0-9a-f]{40}$/i.test(rawRevision) ? rawRevision.toLowerCase() : null;
+        const disposable = isDisposableTarget(env);
         return Response.json(
-          { ok: true, service: "dinkus-canvas-board", originsConfigured: allowedOrigins.size > 0 },
+          {
+            ok: true,
+            service: "dinkus-canvas-board",
+            originsConfigured: allowedOrigins.size > 0,
+            wsEnabled: isWsEnabled(env),
+            ...(revision && { revision }),
+            ...(disposable && { disposable: true }),
+          },
           { headers: securityHeaders(false) },
         );
       }
@@ -611,7 +603,6 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         const oauthRoom = getOAuthRoom(env, state);
         let consumed = await roomCall(oauthRoom, "/pending/consume", { state, browserNonce });
         if (!consumed.data?.flow && !consumed.data?.error) {
-          // Preserve in-flight pre-upgrade OAuth flows stored in legacy board-v1.
           consumed = await roomCall(getLegacyRoom(env), "/pending/consume", { state, browserNonce });
         }
         const flow = consumed.data?.flow;
@@ -664,6 +655,84 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         : null;
       const boardRoom = session ? await resolveBoardRoom(env, session, migratedBoards) : null;
 
+      if (url.pathname === "/api/ws" && request.method === "GET") {
+        if (!isWsEnabled(env)) {
+          return Response.json({ error: "WEBSOCKET_DISABLED" }, { status: 404, headers: securityHeaders(false) });
+        }
+        if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+          return Response.json({ error: "UPGRADE_REQUIRED" }, { status: 426, headers: securityHeaders(false) });
+        }
+        if (request.headers.get("origin") !== url.origin) {
+          return Response.json({ error: "FORBIDDEN" }, { status: 403, headers: securityHeaders(false) });
+        }
+        if (!session) {
+          return Response.json({ error: "UNAUTHORIZED" }, { status: 401, headers: securityHeaders(false) });
+        }
+        if (!allowedOrigins.has(session.siteOrigin)) {
+          await deleteSessionAndPresence(sessionRoom, boardRoom, sessionId);
+          return Response.json({ error: "ACCESS_REVOKED" }, { status: 403, headers: securityHeaders(false) });
+        }
+        const target = {
+          site: url.searchParams.get("site") ?? "",
+          plugin: url.searchParams.get("plugin") ?? "",
+          share: url.searchParams.get("share") ?? "",
+        };
+        if (!matchesSessionTarget(session, target)) {
+          return Response.json({ error: "BOARD_TARGET_MISMATCH" }, { status: 409, headers: securityHeaders(false) });
+        }
+        const reconnect = url.searchParams.get("reconnect") === "1";
+        let sinceSeq;
+        if (url.searchParams.has("sinceSeq")) {
+          const parsedSeq = Number(url.searchParams.get("sinceSeq"));
+          if (!Number.isInteger(parsedSeq) || parsedSeq < 0) {
+            return Response.json({ error: "INVALID_SINCE_SEQ" }, { status: 400, headers: securityHeaders(false) });
+          }
+          sinceSeq = parsedSeq;
+        }
+        const authCheck = await verifySessionAccess(session, sessionId, sessionRoom, boardRoom, fetchImpl);
+        if (authCheck.retryable) {
+          return Response.json(
+            { error: "UPSTREAM_UNAVAILABLE", retryable: true },
+            { status: 503, headers: securityHeaders(false) },
+          );
+        }
+        if (!authCheck.ok || authCheck.data?.error) {
+          return Response.json(
+            { error: authCheck.data?.error ?? authCheck.error ?? "ACCESS_REVOKED" },
+            { status: 403, headers: securityHeaders(false) },
+          );
+        }
+
+        const role = resolveSessionRole(session, authCheck.data, env);
+        const actorId = (await sha256Hex(sessionId)).slice(0, 16);
+        const designs = normalizeDesigns(authCheck.data);
+        const proposals = Array.isArray(authCheck.data.proposals) ? authCheck.data.proposals : [];
+        const baseMeta = {
+          siteOrigin: session.siteOrigin,
+          pluginId: session.pluginId,
+          shareId: session.shareId,
+          sessionId,
+          actorId,
+          label: `Collaborator ${sessionId.slice(-4)}`,
+          role,
+          expiresAt: Number.isFinite(session.expiresAt) ? session.expiresAt : Date.now() + 3600_000,
+          reconnect,
+          ...(sinceSeq !== undefined && { sinceSeq }),
+        };
+        const fullHeader = asciiJson({ ...baseMeta, designs, proposals });
+        const connectHeader = fullHeader.length <= MAX_CONNECT_HEADER_BYTES
+          ? fullHeader
+          : asciiJson(baseMeta);
+
+        return boardRoom.fetch(new Request("https://board.internal/ws/connect", {
+          method: "GET",
+          headers: {
+            Upgrade: "websocket",
+            "X-Board-Connect": connectHeader,
+          },
+        }));
+      }
+
       if (url.pathname === "/board" && request.method === "GET") {
         if (!session) return html(401, `<div class="card"><h1>Not signed in</h1><p>Open the board link from EmDash to sign in.</p></div>`);
         if (!allowedOrigins.has(session.siteOrigin)) {
@@ -679,6 +748,13 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         if (shared.data?.error) {
           return html(404, `<div class="card"><h1>Share unavailable</h1><p>This share may have expired or been stopped in EmDash.</p></div>`);
         }
+        const role = resolveSessionRole(session, shared.data, env);
+        const wsEnabled = isWsEnabled(env);
+        const forcePolling = url.searchParams.get("transport") === "polling";
+        const transport = {
+          mode: wsEnabled && !forcePolling ? "auto" : "polling",
+          wsEnabled,
+        };
         const boardRes = await roomCall(boardRoom, "/board/state", {
           siteOrigin: session.siteOrigin,
           pluginId: session.pluginId,
@@ -687,7 +763,7 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
           label: `Collaborator ${sessionId.slice(-4)}`,
         });
         const notice = url.searchParams.get("sent") === "1" ? "Proposal sent for approval in EmDash." : null;
-        return renderBoardHtml(session, shared.data, boardRes.data, notice);
+        return renderBoardHtml(session, shared.data, boardRes.data, notice, { role, transport });
       }
 
       if (url.pathname === "/api/state" && request.method === "POST") {
@@ -714,9 +790,17 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
             { status: 403, headers: securityHeaders(false) },
           );
         }
+        const role = resolveSessionRole(session, authCheck.data, env);
+        const change = body?.change ?? body?.move ?? null;
+        if (change && role !== BOARD_ROLES.EDITOR) {
+          return Response.json(
+            { error: "FORBIDDEN_READ_ONLY" },
+            { status: 403, headers: securityHeaders(false) },
+          );
+        }
         const designs = normalizeDesigns(authCheck.data);
         const validCardIds = designs.map(d => d.placementId);
-        const change = body?.change ?? body?.move ?? null;
+        const actorId = change ? (await sha256Hex(sessionId)).slice(0, 16) : undefined;
         const roomRes = await roomCall(boardRoom, "/board/state", {
           siteOrigin: session.siteOrigin,
           pluginId: session.pluginId,
@@ -724,22 +808,26 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
           sessionId,
           label: `Collaborator ${sessionId.slice(-4)}`,
           validCardIds,
+          ...(actorId && { actorId }),
           ...(change && { change }),
         });
         if (roomRes.status !== 200) {
           return Response.json(roomRes.data, { status: roomRes.status, headers: securityHeaders(false) });
         }
-        const cards = mergeBoardCards(designs, roomRes.data.cards, Boolean(body?.includePreviews));
+        const cards = mergeBoardCards(designs, roomRes.data.cards, body?.includePreviews ? renderCardPreview : null);
         return Response.json({
           boardId: authCheck.data.boardId ?? session.shareId,
           title: authCheck.data.title ?? "Canvas Board",
           expiresAt: authCheck.data.expiresAt,
+          role,
+          seq: roomRes.data.seq ?? 0,
           cards,
           proposals: Array.isArray(authCheck.data.proposals) ? authCheck.data.proposals : [],
           people: roomRes.data.people,
           conflict: roomRes.data.conflict,
           saved: true,
           current: true,
+          ...(isDisposableTarget(env) && roomRes.data.telemetry && { telemetry: roomRes.data.telemetry }),
         }, { status: 200, headers: securityHeaders(false) });
       }
 
@@ -791,8 +879,39 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         if (!matchesSessionTarget(session, target)) {
           return respondError(409, "BOARD_TARGET_MISMATCH");
         }
+        if (resolveSessionRole(session, null, env) !== BOARD_ROLES.EDITOR) {
+          return respondError(403, "FORBIDDEN_READ_ONLY");
+        }
         if (!text) {
           return respondError(400, "INVALID_TEXT");
+        }
+
+        // Recheck current access and server-enforced viewer role via EmDash board_open before proposing.
+        let openCheck;
+        try {
+          openCheck = await callMcpTool({
+            siteOrigin: session.siteOrigin,
+            accessToken: session.accessToken,
+            pluginId: session.pluginId,
+            toolName: "board_open",
+            args: { share: session.shareId },
+            fetchImpl,
+          });
+        } catch {
+          return respondError(503, "UPSTREAM_UNAVAILABLE");
+        }
+        if (!openCheck.ok || openCheck.data?.error) {
+          const openErr = openCheck.data?.error;
+          if (isAuthOrShareDenial(openCheck)) {
+            await deleteSessionAndPresence(sessionRoom, boardRoom, sessionId);
+            return respondError(403, openErr ?? "SHARE_UNAVAILABLE", { fallback: openCheck.error });
+          }
+          if (openErr !== "INVALID_TEXT" && openErr !== "TOO_MANY_PROPOSALS" &&
+              openErr !== "STALE_REVISION" && openErr !== "DESIGN_UNAVAILABLE") {
+            return respondError(503, "UPSTREAM_UNAVAILABLE");
+          }
+        } else if (resolveSessionRole(session, openCheck.data, env) !== BOARD_ROLES.EDITOR) {
+          return respondError(403, "FORBIDDEN_READ_ONLY");
         }
 
         let result;

@@ -4,6 +4,44 @@ const MIN_PREVIEW_WIDTH = 64;
 const PREVIEW_OVERSCAN = 240;
 const NEIGHBOR_DELAY = 50;
 const MAX_SPARE_PREVIEWS = 8;
+const MAX_WS_PAYLOAD_BYTES = 16_384;
+const DRAG_BROADCAST_INTERVAL_MS = 40;
+const REMOTE_DRAG_TTL_MS = 5_000;
+const FORBIDDEN_PREVIEW_KEYS = new Set(["preview", "previews", "srcdoc", "previewhtml"]);
+const REVOCATION_CLOSE_CODES = new Set([4401, 4403, 4409]);
+
+export const DEFAULT_POLL_INTERVAL_MS = 650;
+const DEFAULT_METADATA_REFRESH_INTERVAL_MS = 10_000;
+const DEFAULT_KEEPALIVE_INTERVAL_MS = 25_000;
+const DEFAULT_RECONNECT_BASE_MS = 250;
+const DEFAULT_RECONNECT_MAX_MS = 10_000;
+
+const textEncoder = new TextEncoder();
+
+function hasPreviewKey(value, depth = 0) {
+  if (!value || typeof value !== "object") return false;
+  if (depth > 12) return true;
+  if (Array.isArray(value)) return value.some(item => hasPreviewKey(item, depth + 1));
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_PREVIEW_KEYS.has(key.toLowerCase())) return true;
+    if (hasPreviewKey(value[key], depth + 1)) return true;
+  }
+  return false;
+}
+
+function computeBackoffDelay(attempt, baseMs, maxMs, random) {
+  const safe = Math.max(0, Math.min(20, Number.isFinite(attempt) ? Math.floor(attempt) : 0));
+  const capped = Math.min(maxMs, baseMs * (2 ** safe));
+  const r = Math.max(0, Math.min(1, Number(random())));
+  return Math.round(capped * (0.5 + 0.5 * r));
+}
+
+function buildWebSocketUrl(baseUrl, reconnect) {
+  const url = new URL(baseUrl);
+  if (reconnect) url.searchParams.set("reconnect", "1");
+  else url.searchParams.delete("reconnect");
+  return url.toString();
+}
 
 function compatKey(card) {
   return card.group ?? card.page ?? card.resource?.id ?? null;
@@ -129,9 +167,15 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   };
 
   const nodes = new Map();
+  const remoteDrags = new Map();
   const waiting = [];
   let comparePairIds = new Set();
   let drag, busy, stopped, initialized, conflict, saved;
+  let readOnly = Boolean(options.readOnly);
+  let lastDragSentAt = 0;
+  let remoteDragTimer = null;
+  let live = null;
+  let timer = null;
   let cards = [];
   let jumpIndex = 0;
   let size = null;
@@ -708,9 +752,179 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   }
 
   function submit(change) {
+    if (readOnly) {
+      layout();
+      status.textContent = "View-only access";
+      return;
+    }
     if (saved) status.textContent = "Saving…";
     if (busy) waiting.push(change);
     else refresh(change);
+  }
+
+  function scheduleRemoteDragSweep() {
+    if (remoteDragTimer !== null) {
+      clearTimeout(remoteDragTimer);
+      remoteDragTimer = null;
+    }
+    if (stopped || !remoteDrags.size) return;
+    let soonest = Infinity;
+    for (const entry of remoteDrags.values()) {
+      if (entry.expiresAt < soonest) soonest = entry.expiresAt;
+    }
+    const delay = Math.max(0, soonest - Date.now());
+    remoteDragTimer = setTimeout(() => {
+      remoteDragTimer = null;
+      clearRemoteDrags({ expiredOnly: true });
+    }, delay);
+  }
+
+  function clearRemoteDrags({ actorIds = null, activeActorIds = null, all = false, expiredOnly = false } = {}) {
+    if (!remoteDrags.size) return;
+    const now = Date.now();
+    const removedActorSet = Array.isArray(actorIds) && actorIds.length ? new Set(actorIds) : null;
+    const activeActorSet = Array.isArray(activeActorIds) ? new Set(activeActorIds) : null;
+    for (const [cardId, entry] of [...remoteDrags]) {
+      const shouldClear = all
+        || (expiredOnly && entry.expiresAt <= now)
+        || (removedActorSet && entry.actorId && removedActorSet.has(entry.actorId))
+        || (activeActorSet && entry.actorId && !activeActorSet.has(entry.actorId));
+      if (!shouldClear) continue;
+      remoteDrags.delete(cardId);
+      const view = nodes.get(cardId);
+      const committed = cards.find(c => c.id === cardId);
+      if (view && committed && drag?.card?.id !== cardId && viewport.mode !== "compare") {
+        place(view, committed);
+      }
+    }
+    scheduleRemoteDragSweep();
+  }
+
+  function applyState(state, change) {
+    if (stopped) return;
+    conflict ||= Boolean(state.conflict);
+    if (state.role) readOnly = state.role === "viewer";
+    if (drag || waiting.length) return;
+    const prevVersions = new Map(cards.map(card => [card.id, card.version]));
+    const changed = !initialized || cards.length !== state.cards.length || !nodes.size;
+    cards = state.cards;
+    saved = state.saved;
+    if (state.title && !options.title) titleEl.textContent = state.title;
+    for (const [id, view] of nodes) {
+      if (cards.some(card => card.id === id)) {
+        if (options.allowRemove !== false) view.removeBtn.disabled = readOnly;
+      } else {
+        view.node.remove();
+        nodes.delete(id);
+        remoteDrags.delete(id);
+      }
+    }
+    if (viewport.focusedCardId && !cards.some(card => card.id === viewport.focusedCardId)) {
+      viewport.focusedCardId = null;
+      if (viewport.mode === "focus") viewport.mode = "overview";
+    }
+    viewport.compareIds = viewport.compareIds.filter(id => cards.some(card => card.id === id));
+    for (const card of cards) {
+      if (prevVersions.has(card.id) && prevVersions.get(card.id) !== card.version) {
+        remoteDrags.delete(card.id);
+      }
+      if (!nodes.has(card.id)) create(card, state.original);
+      else {
+        const view = nodes.get(card.id);
+        if (card.revisionId) view.node.dataset.revisionId = card.revisionId;
+        else delete view.node.dataset.revisionId;
+        const heading = view.node.querySelector(".card-head strong");
+        if (heading) heading.textContent = card.label;
+        const author = view.node.querySelector(".card-head span");
+        if (author) author.textContent = card.by;
+        const badge = view.node.querySelector(".page-badge");
+        if (badge) {
+          if (card.page || card.route) {
+            badge.textContent = card.page ?? card.route;
+            badge.hidden = false;
+          } else {
+            badge.hidden = true;
+          }
+        }
+        const cardOriginal = card.original ?? state.original;
+        const footerStrike = view.node.querySelector("p s");
+        if (cardOriginal && footerStrike) {
+          footerStrike.hidden = false;
+          footerStrike.textContent = cardOriginal;
+        }
+      }
+      if (onPreview) {
+        const previewBtn = nodes.get(card.id).node.querySelector(".preview-option");
+        if (previewBtn) previewBtn.hidden = state.current === false;
+      }
+    }
+    if (Array.isArray(state.activeActorIds)) {
+      clearRemoteDrags({ activeActorIds: state.activeActorIds });
+    }
+    presenceEl.textContent = (state.people ?? [])
+      .map(p => (typeof p === "string" ? p : p?.label))
+      .filter(Boolean)
+      .join(" · ");
+    if (state.revision) {
+      summaryEl.textContent = `Base ${state.revision.slice(-7)} · ${state.current ? "Unpublished options" : "Earlier options"}`;
+    } else {
+      summaryEl.textContent = `${cards.length} design${cards.length === 1 ? "" : "s"} · Draft board`;
+    }
+    if (!jumpMenu.hidden) renderJumpOptions();
+    if (!initialized) reset();
+    else if (changed || change || viewport.mode !== "compare") layout();
+    else syncPreviews();
+    const now = Date.now();
+    for (const [cardId, point] of [...remoteDrags]) {
+      if (point.expiresAt <= now) {
+        remoteDrags.delete(cardId);
+        continue;
+      }
+      const view = nodes.get(cardId);
+      if (view && drag?.card?.id !== cardId && viewport.mode !== "compare") {
+        place(view, point);
+      }
+    }
+    scheduleRemoteDragSweep();
+    initialized = true;
+    if (!cards.length) status.textContent = "No cards · originals kept";
+    else if (conflict) status.textContent = "Moved elsewhere · synced";
+    else if (readOnly) status.textContent = "View-only access";
+    else if (change || !status.textContent.includes("elsewhere")) {
+      status.textContent = saved ? "Saved to project" : "Connected";
+    }
+    conflict = false;
+  }
+
+  function wipeBoard(terminalStatus = null) {
+    cancelGesture();
+    conflict = false;
+    waiting.length = 0;
+    remoteDrags.clear();
+    if (remoteDragTimer !== null) {
+      clearTimeout(remoteDragTimer);
+      remoteDragTimer = null;
+    }
+    cards = [];
+    plane.replaceChildren();
+    nodes.clear();
+    presenceEl.textContent = "";
+    summaryEl.textContent = "";
+    emptyState.hidden = true;
+    closeJump(false);
+    if (terminalStatus !== null) {
+      stopped = true;
+      clearTimeout(settle);
+      if (timer !== null) clearInterval(timer);
+      live?.stop();
+      const mismatched = terminalStatus === 409 || terminalStatus === 4409;
+      status.textContent = mismatched
+        ? "Board changed in another tab · reopen from EmDash"
+        : "Access removed · check project permissions";
+      options.onAccessEnded?.(terminalStatus);
+    } else {
+      status.textContent = "Disconnected · retrying";
+    }
   }
 
   async function refresh(change) {
@@ -719,85 +933,19 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     try {
       const state = await sync(change);
       if (stopped) return;
-      conflict ||= state.conflict;
-      if (drag || waiting.length) return;
-      const changed = !initialized || cards.length !== state.cards.length || !nodes.size;
-      cards = state.cards;
-      saved = state.saved;
-      if (state.title && !options.title) titleEl.textContent = state.title;
-      for (const [id, view] of nodes) {
-        if (cards.some(card => card.id === id)) {
-          if (options.allowRemove !== false) view.removeBtn.disabled = false;
-        } else {
-          view.node.remove();
-          nodes.delete(id);
-        }
-      }
-      if (viewport.focusedCardId && !cards.some(card => card.id === viewport.focusedCardId)) {
-        viewport.focusedCardId = null;
-        if (viewport.mode === "focus") viewport.mode = "overview";
-      }
-      viewport.compareIds = viewport.compareIds.filter(id => cards.some(card => card.id === id));
-      for (const card of cards) {
-        if (!nodes.has(card.id)) create(card, state.original);
-        else {
-          const view = nodes.get(card.id);
-          if (card.revisionId) view.node.dataset.revisionId = card.revisionId;
-          else delete view.node.dataset.revisionId;
-          const cardOriginal = card.original ?? state.original;
-          const footerStrike = view.node.querySelector("p s");
-          if (cardOriginal && footerStrike) {
-            footerStrike.hidden = false;
-            footerStrike.textContent = cardOriginal;
-          }
-        }
-        if (onPreview) {
-          const previewBtn = nodes.get(card.id).node.querySelector(".preview-option");
-          if (previewBtn) previewBtn.hidden = state.current === false;
-        }
-      }
-      presenceEl.textContent = state.people.join(" · ");
-      if (state.revision) {
-        summaryEl.textContent = `Base ${state.revision.slice(-7)} · ${state.current ? "Unpublished options" : "Earlier options"}`;
-      } else {
-        summaryEl.textContent = `${cards.length} design${cards.length === 1 ? "" : "s"} · Draft board`;
-      }
-      if (!jumpMenu.hidden) renderJumpOptions();
-      if (!initialized) reset();
-      else if (changed || change || viewport.mode !== "compare") layout();
-      else syncPreviews();
-      initialized = true;
-      if (!cards.length) status.textContent = "No cards · originals kept";
-      else if (conflict) status.textContent = "Moved elsewhere · synced";
-      else if (change || !status.textContent.includes("elsewhere")) {
-        status.textContent = saved ? "Saved to project" : "Connected";
-      }
-      conflict = false;
+      if (change) remoteDrags.delete(change.id);
+      applyState(state, change);
     } catch (error) {
       if (stopped) return;
-      const denied = error?.status === 401 || error?.status === 403;
-      const mismatched = error?.status === 409;
-      cancelGesture();
-      conflict = false;
-      waiting.length = 0;
-      cards = [];
-      plane.replaceChildren();
-      nodes.clear();
-      presenceEl.textContent = "";
-      summaryEl.textContent = "";
-      emptyState.hidden = true;
-      closeJump(false);
-      if (denied || mismatched) {
-        stopped = true;
-        clearTimeout(settle);
-        clearInterval(timer);
-        status.textContent = mismatched
-          ? "Board changed in another tab · reopen from EmDash"
-          : "Access removed · check project permissions";
-        options.onAccessEnded?.(error.status);
-      } else {
-        status.textContent = "Disconnected · retrying";
+      if (error?.code === "FORBIDDEN_READ_ONLY") {
+        readOnly = true;
+        layout();
+        status.textContent = "View-only access";
+        return;
       }
+      const denied = error?.status === 401 || error?.status === 403 || error?.status === 4401 || error?.status === 4403;
+      const mismatched = error?.status === 409 || error?.status === 4409;
+      wipeBoard(denied || mismatched ? error.status : null);
     } finally {
       busy = false;
       if (waiting.length) refresh(waiting.shift());
@@ -858,6 +1006,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
 
   const pointers = new Map();
   function cancelGesture() {
+    if (drag?.card && drag.change) live?.sendDragEnd(drag.card.id);
     pointers.clear();
     drag = null;
     layout();
@@ -884,12 +1033,15 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     main.setPointerCapture(event.pointerId);
     if (pointers.size === 2) {
       // A second finger takes over the camera. Never commit the tentative drag.
-      if (drag?.card) place(drag.view, drag.card);
+      if (drag?.card) {
+        if (drag.change) live?.sendDragEnd(drag.card.id);
+        place(drag.view, drag.card);
+      }
       drag = { pinch: span() };
       return;
     }
     const node = event.target.closest("article");
-    const panning = viewport.panMode || viewport.spacePan || viewport.mode === "compare";
+    const panning = readOnly || viewport.panMode || viewport.spacePan || viewport.mode === "compare";
     const card = !panning && cards.find(item => nodes.get(item.id)?.node === node);
     drag = { view: card && nodes.get(card.id), card, x: event.clientX, y: event.clientY, left: viewport.left, top: viewport.top };
   };
@@ -912,6 +1064,13 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       const { id, version, x, y } = drag.card;
       drag.change = { id, version, x: x + dx / viewport.scale, y: y + dy / viewport.scale };
       place(drag.view, drag.change);
+      if (live && !readOnly) {
+        const now = performance.now();
+        if (now - lastDragSentAt >= DRAG_BROADCAST_INTERVAL_MS) {
+          lastDragSentAt = now;
+          live.sendDrag(id, drag.change.x, drag.change.y);
+        }
+      }
     }
   };
   main.onpointercancel = main.onlostpointercapture = event => {
@@ -926,7 +1085,10 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     }
     const { change } = drag;
     drag = null;
-    if (change) submit(change);
+    if (change) {
+      live?.sendDragEnd(change.id, change.x, change.y);
+      submit(change);
+    }
   };
   window.addEventListener("resize", invalidateSize);
   const resize = new ResizeObserver(() => {
@@ -934,14 +1096,63 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     if (initialized && !drag && viewport.mode === "compare") layout();
   });
   resize.observe(main);
-  const timer = setInterval(() => refresh(), options.pollIntervalMs ?? 650);
-  refresh();
+  if (typeof sync?.connect === "function") {
+    live = sync.connect({
+      onState(state) {
+        applyState(state, null);
+      },
+      onDrag(frame) {
+        if (stopped || viewport.mode === "compare") return;
+        const view = nodes.get(frame.cardId);
+        if (!view || drag?.card?.id === frame.cardId) return;
+        if (frame.type === "drag") {
+          remoteDrags.set(frame.cardId, {
+            x: frame.x,
+            y: frame.y,
+            actorId: frame.actorId ?? null,
+            expiresAt: Date.now() + REMOTE_DRAG_TTL_MS,
+          });
+          place(view, { x: frame.x, y: frame.y });
+          scheduleRemoteDragSweep();
+        } else {
+          remoteDrags.delete(frame.cardId);
+          scheduleRemoteDragSweep();
+          const committed = cards.find(c => c.id === frame.cardId);
+          if (committed) place(view, committed);
+        }
+      },
+      onPresence(frame) {
+        if (stopped) return;
+        clearRemoteDrags({
+          actorIds: frame?.disconnectedActorIds,
+          activeActorIds: frame?.activeActorIds,
+        });
+      },
+      onAccessEnded(code) {
+        if (!stopped) wipeBoard(code);
+      },
+      onDisconnected() {
+        if (stopped) return;
+        clearRemoteDrags({ all: true });
+        if (initialized) status.textContent = "Disconnected · retrying";
+      },
+    });
+  } else {
+    timer = setInterval(() => refresh(), options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
+    refresh();
+  }
   return () => {
     stopped = true;
     waiting.length = 0;
+    remoteDrags.clear();
+    if (remoteDragTimer !== null) {
+      clearTimeout(remoteDragTimer);
+      remoteDragTimer = null;
+    }
     clearTimeout(settle);
     resize.disconnect();
-    clearInterval(timer);
+    if (timer !== null) clearInterval(timer);
+    live?.stop();
     document.removeEventListener("keydown", onDocumentKeyDown);
     document.removeEventListener("keyup", onDocumentKeyUp);
     document.removeEventListener("pointerdown", onDocumentPointerDown);
@@ -951,10 +1162,400 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   };
 }
 
+/**
+ * Opt-in board WebSocket transport client with 650ms HTTP polling default/fallback,
+ * no duplicate sync on initial open, exact sinceSeq=0 reconnect replay, backoff + jitter,
+ * and terminal stop on access revocation.
+ */
+export function createBoardTransportClient({
+  mode = "polling",
+  wsUrl = null,
+  poll = null,
+  pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+  keepaliveIntervalMs = DEFAULT_KEEPALIVE_INTERVAL_MS,
+  reconnectBaseMs = DEFAULT_RECONNECT_BASE_MS,
+  reconnectMaxMs = DEFAULT_RECONNECT_MAX_MS,
+  maxWsFailuresBeforeFallback = 2,
+  pingMessage = "ping",
+  pongMessage = "pong",
+  maxPayloadBytes = MAX_WS_PAYLOAD_BYTES,
+  WebSocketCtor = globalThis.WebSocket,
+  setTimer = globalThis.setTimeout,
+  clearTimer = globalThis.clearTimeout,
+  random = Math.random,
+  onSnapshot = () => {},
+  onReplay = () => {},
+  onEvent = () => {},
+  onDrag = () => {},
+  onPresence = () => {},
+  onAck = () => {},
+  onError = () => {},
+  onPollState = () => {},
+  onStatus = () => {},
+  onRevoked = () => {},
+} = {}) {
+  if (!["polling", "websocket", "auto"].includes(mode)) throw new Error("INVALID_TRANSPORT_MODE");
+  if ((mode === "polling" || mode === "auto") && typeof poll !== "function") throw new Error("MISSING_POLL_HANDLER");
+  if ((mode === "websocket" || mode === "auto") && typeof wsUrl !== "string") throw new Error("MISSING_WS_URL");
+
+  let state = "idle";
+  let activeTransport = mode === "polling" ? "polling" : "websocket";
+  let socket = null;
+  let hasSyncedOnce = false;
+  let syncedThisSocket = false;
+  let lastSeq = null;
+  let reconnectAttempt = 0;
+  let consecutiveSyncFailures = 0;
+  let reconnectTimer = null;
+  let keepaliveTimer = null;
+  let pollTimer = null;
+  let syncRetryTimer = null;
+  let syncRetryAttempt = 0;
+  let resyncInFlight = false;
+  let pollInFlight = false;
+  let paused = false;
+  let syncFramesSent = 0;
+  let pingsSent = 0;
+  let pongsReceived = 0;
+
+  function clearAllTimers() {
+    if (reconnectTimer !== null) { clearTimer(reconnectTimer); reconnectTimer = null; }
+    if (keepaliveTimer !== null) { clearTimer(keepaliveTimer); keepaliveTimer = null; }
+    if (pollTimer !== null) { clearTimer(pollTimer); pollTimer = null; }
+    if (syncRetryTimer !== null) { clearTimer(syncRetryTimer); syncRetryTimer = null; }
+  }
+
+  function requestResync({ delayed = false } = {}) {
+    if (state !== "open" || paused || !socket) return;
+    const sinceSeq = Number.isInteger(lastSeq) && lastSeq >= 0 ? lastSeq : 0;
+    if (!delayed) {
+      if (resyncInFlight) return;
+      if (syncRetryTimer !== null) { clearTimer(syncRetryTimer); syncRetryTimer = null; }
+      resyncInFlight = true;
+      const sent = sendFrame({ type: "sync", sinceSeq });
+      if (!sent.ok) resyncInFlight = false;
+      return;
+    }
+    if (syncRetryTimer !== null) return;
+    const delayMs = computeBackoffDelay(syncRetryAttempt++, reconnectBaseMs, reconnectMaxMs, random);
+    syncRetryTimer = setTimer(() => {
+      syncRetryTimer = null;
+      if (state !== "open" || paused || !socket) return;
+      resyncInFlight = true;
+      const targetSeq = Number.isInteger(lastSeq) && lastSeq >= 0 ? lastSeq : 0;
+      const sent = sendFrame({ type: "sync", sinceSeq: targetSeq });
+      if (!sent.ok) resyncInFlight = false;
+    }, delayMs);
+  }
+
+  function setStatus(nextState, detail = {}) {
+    state = nextState;
+    onStatus({ state, transport: activeTransport, lastSeq, ...detail });
+  }
+
+  function revoke(detail) {
+    clearAllTimers();
+    if (socket) {
+      const prev = socket;
+      socket = null;
+      try { prev.close(1000, "Revoked"); } catch { /* ignore */ }
+    }
+    setStatus("revoked", detail);
+    onRevoked(detail);
+  }
+
+  function scheduleKeepalive() {
+    if (keepaliveTimer !== null) { clearTimer(keepaliveTimer); keepaliveTimer = null; }
+    if (paused || state !== "open" || keepaliveIntervalMs <= 0) return;
+    keepaliveTimer = setTimer(() => {
+      keepaliveTimer = null;
+      if (paused || state !== "open" || !socket) return;
+      try { socket.send(pingMessage); pingsSent++; } catch { /* close handles reconnect */ }
+      scheduleKeepalive();
+    }, keepaliveIntervalMs);
+  }
+
+  function sendFrame(payload) {
+    if (!socket || state !== "open") return { ok: false, code: "NOT_CONNECTED" };
+    if (hasPreviewKey(payload)) throw new Error("PERSISTED_PREVIEW_FORBIDDEN");
+    const encoded = JSON.stringify(payload);
+    const bytes = textEncoder.encode(encoded).byteLength;
+    if (bytes > maxPayloadBytes) return { ok: false, code: "PAYLOAD_TOO_LARGE", bytes, maxBytes: maxPayloadBytes };
+    socket.send(encoded);
+    if (payload.type === "sync") syncFramesSent++;
+    return { ok: true, bytes };
+  }
+
+  function validCards(cards) {
+    return Array.isArray(cards) && cards.every(card => typeof card?.id === "string" && card.id.length > 0);
+  }
+
+  // An upgrade alone does not establish usable board state on this socket.
+  function markSynced() {
+    syncedThisSocket = true;
+    hasSyncedOnce = true;
+    consecutiveSyncFailures = 0;
+    reconnectAttempt = 0;
+    resyncInFlight = false;
+    syncRetryAttempt = 0;
+    if (syncRetryTimer !== null) { clearTimer(syncRetryTimer); syncRetryTimer = null; }
+  }
+
+  function handleIncoming(raw) {
+    if (state === "stopped" || state === "revoked") return;
+    if (raw === pongMessage) { pongsReceived++; return; }
+    let msg;
+    try { msg = typeof raw === "string" ? JSON.parse(raw) : JSON.parse(String(raw)); } catch {
+      onError({ code: "INVALID_SERVER_JSON" });
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "pong") { pongsReceived++; return; }
+    if (msg.type === "snapshot") {
+      if (!Number.isSafeInteger(msg.seq) || msg.seq < 0 || !validCards(msg.cards)) return;
+      lastSeq = msg.seq;
+      markSynced();
+      onSnapshot(msg);
+      return;
+    }
+    if (msg.type === "replay") {
+      // A replay needs a baseline. Validate the entire range before advancing the cursor.
+      const { fromSeq, latestSeq, events } = msg;
+      if (!hasSyncedOnce || !Number.isSafeInteger(fromSeq) || fromSeq < 0 || fromSeq > lastSeq ||
+          !Number.isSafeInteger(latestSeq) || latestSeq < lastSeq ||
+          (msg.cards !== undefined && !validCards(msg.cards)) ||
+          !Array.isArray(events) || events.length !== latestSeq - fromSeq ||
+          !events.every((ev, i) => ev?.seq === fromSeq + i + 1)) return;
+      for (const ev of events) {
+        if (ev.seq <= lastSeq) continue;
+        lastSeq = ev.seq;
+        onEvent(ev, { replayed: true });
+      }
+      markSynced();
+      onReplay(msg);
+      return;
+    }
+    if (msg.type === "event") {
+      const seq = Number.isInteger(msg.seq)
+        ? msg.seq
+        : (Number.isInteger(msg.event?.seq) ? msg.event.seq : null);
+      if (seq !== null) {
+        if (lastSeq !== null && seq <= lastSeq) return;
+        if (lastSeq !== null && seq > lastSeq + 1) {
+          requestResync({ delayed: false });
+          return;
+        }
+        lastSeq = seq;
+      }
+      onEvent(msg.event ?? msg, { replayed: false });
+      return;
+    }
+    if (msg.type === "ack") {
+      const seq = Number.isInteger(msg.seq) ? msg.seq : null;
+      const hasGap = seq !== null && lastSeq !== null && (msg.conflict ? seq > lastSeq : seq > lastSeq + 1);
+      if (!hasGap && seq !== null) lastSeq = Math.max(lastSeq ?? 0, seq);
+      onAck(msg);
+      if (hasGap) requestResync({ delayed: false });
+      return;
+    }
+    if (msg.type === "drag" || msg.type === "drag_end") { onDrag(msg); return; }
+    if (msg.type === "presence") { onPresence(msg); return; }
+    if (msg.type === "error") {
+      if (msg.code === "ACCESS_REVOKED" || msg.code === "BOARD_SCOPE_MISMATCH") {
+        revoke({ code: msg.code, status: msg.code === "BOARD_SCOPE_MISMATCH" ? 409 : 403 });
+        return;
+      }
+      if (msg.code === "UPSTREAM_UNAVAILABLE" && msg.retryable && !msg.clientOpId) {
+        resyncInFlight = false;
+        requestResync({ delayed: true });
+      }
+      onError(msg);
+    }
+  }
+
+  function startPolling(reason = "polling") {
+    if (state === "stopped" || state === "revoked") return;
+    clearAllTimers();
+    if (socket) {
+      const prev = socket;
+      socket = null;
+      try { prev.close(1000, "Fallback to polling"); } catch { /* ignore */ }
+    }
+    activeTransport = "polling";
+    setStatus("polling", { reason });
+    void runPollCycle();
+  }
+
+  async function runPollCycle(change) {
+    if (state === "stopped" || state === "revoked" || paused || activeTransport !== "polling") return;
+    if (pollInFlight) return;
+    pollInFlight = true;
+    try {
+      const data = await poll(change);
+      if (state === "stopped" || state === "revoked") return;
+      onPollState(data);
+    } catch (err) {
+      if (state === "stopped" || state === "revoked") return;
+      if (err?.status === 401 || err?.status === 403 || err?.status === 409) {
+        revoke({ code: err.status === 409 ? "BOARD_SCOPE_MISMATCH" : "ACCESS_REVOKED", status: err.status });
+        return;
+      }
+      onError({ code: "POLL_ERROR", error: err });
+    } finally {
+      pollInFlight = false;
+      if (state === "polling" && !paused && activeTransport === "polling") {
+        pollTimer = setTimer(() => { pollTimer = null; void runPollCycle(); }, pollIntervalMs);
+      }
+    }
+  }
+
+  function scheduleReconnect(closeCode = null) {
+    if (state === "stopped" || state === "revoked" || paused || reconnectTimer !== null) return;
+    const delayMs = computeBackoffDelay(reconnectAttempt, reconnectBaseMs, reconnectMaxMs, random);
+    reconnectAttempt++;
+    setStatus("connecting", { reconnect: hasSyncedOnce, delayMs, closeCode });
+    reconnectTimer = setTimer(() => { reconnectTimer = null; openWebSocket(); }, delayMs);
+  }
+
+  function recordSyncFailure(reason) {
+    consecutiveSyncFailures++;
+    if (mode === "auto" && consecutiveSyncFailures >= maxWsFailuresBeforeFallback) {
+      startPolling(reason);
+      return true;
+    }
+    return false;
+  }
+
+  function openWebSocket() {
+    if (state === "stopped" || state === "revoked" || paused) return;
+    if (typeof WebSocketCtor !== "function") {
+      if (mode === "auto") { startPolling("websocket_unsupported"); return; }
+      onError({ code: "WEBSOCKET_UNSUPPORTED" });
+      return;
+    }
+    activeTransport = "websocket";
+    const isReconnect = hasSyncedOnce;
+    const url = buildWebSocketUrl(wsUrl, isReconnect);
+    setStatus("connecting", { reconnect: isReconnect, attempt: reconnectAttempt });
+
+    let ws;
+    try { ws = new WebSocketCtor(url); } catch {
+      if (!recordSyncFailure("websocket_construct_failed")) scheduleReconnect();
+      return;
+    }
+    socket = ws;
+    syncedThisSocket = false;
+    let opened = false;
+
+    ws.addEventListener("open", () => {
+      if (socket !== ws || state === "stopped" || state === "revoked") return;
+      opened = true;
+      resyncInFlight = false;
+      syncRetryAttempt = 0;
+      if (syncRetryTimer !== null) { clearTimer(syncRetryTimer); syncRetryTimer = null; }
+      setStatus("open", { reconnect: isReconnect });
+      // Initial open sends no duplicate sync; explicit reconnect sends exact lastSeq (including 0).
+      if (isReconnect && Number.isInteger(lastSeq) && lastSeq >= 0) {
+        resyncInFlight = true;
+        const sent = sendFrame({ type: "sync", sinceSeq: lastSeq });
+        if (!sent.ok) resyncInFlight = false;
+      }
+      scheduleKeepalive();
+    });
+
+    ws.addEventListener("message", event => {
+      if (socket === ws) handleIncoming(event.data);
+    });
+
+    ws.addEventListener("close", event => {
+      if (socket !== ws) return;
+      socket = null;
+      resyncInFlight = false;
+      if (keepaliveTimer !== null) { clearTimer(keepaliveTimer); keepaliveTimer = null; }
+      if (syncRetryTimer !== null) { clearTimer(syncRetryTimer); syncRetryTimer = null; }
+      if (state === "stopped" || state === "revoked") return;
+      const code = event?.code ?? 1006;
+      const reason = event?.reason ?? "";
+      if (REVOCATION_CLOSE_CODES.has(code)) {
+        revoke({ code, reason, status: code === 4409 ? 409 : 403 });
+        return;
+      }
+      if (!syncedThisSocket && recordSyncFailure(opened ? "websocket_sync_failed" : "websocket_upgrade_failed")) return;
+      if (paused) { setStatus("paused", { closeCode: code }); return; }
+      scheduleReconnect(code);
+    });
+
+    ws.addEventListener("error", () => {});
+  }
+
+  function start() {
+    if (state !== "idle") return;
+    paused = false;
+    if (mode === "polling") startPolling("configured_polling");
+    else openWebSocket();
+  }
+
+  function pause({ closeSocket = false } = {}) {
+    if (state === "stopped" || state === "revoked") return;
+    paused = true;
+    clearAllTimers();
+    if (closeSocket && socket) {
+      const prev = socket;
+      socket = null;
+      try { prev.close(1001, "Backgrounded"); } catch { /* ignore */ }
+    }
+    setStatus("paused");
+  }
+
+  function resume() {
+    if (state === "stopped" || state === "revoked" || !paused) return;
+    paused = false;
+    if (activeTransport === "polling") {
+      setStatus("polling", { reason: "resumed" });
+      void runPollCycle();
+      return;
+    }
+    if (socket && socket.readyState === 1) {
+      setStatus("open", { resumed: true });
+      try { socket.send(pingMessage); pingsSent++; } catch { /* reconnect on close */ }
+      scheduleKeepalive();
+      return;
+    }
+    openWebSocket();
+  }
+
+  function stop() {
+    if (state === "stopped") return;
+    clearAllTimers();
+    if (socket) {
+      const prev = socket;
+      socket = null;
+      try { prev.close(1000, "Client stopped"); } catch { /* ignore */ }
+    }
+    setStatus("stopped");
+  }
+
+  return {
+    start, pause, resume, stop,
+    send: sendFrame,
+    pollNow: change => runPollCycle(change),
+    get state() { return state; },
+    get activeTransport() { return activeTransport; },
+    get lastSeq() { return lastSeq; },
+    get stats() {
+      return {
+        state, activeTransport, hasSyncedOnce, lastSeq,
+        syncFramesSent, pingsSent, pongsReceived, reconnectAttempt,
+      };
+    },
+  };
+}
+
 // Fetch board state and hydrate preview documents for initial and newly added cards.
 export function connectBoard(endpoint, options = {}) {
   const documents = new Map();
   const docKey = card => (card.revisionId ? `${card.id}@${card.revisionId}` : card.id);
+
   async function requestState(change, includePreviews) {
     const payload = { change, includePreviews };
     if (options.target !== undefined) payload.target = options.target;
@@ -964,10 +1565,32 @@ export function connectBoard(endpoint, options = {}) {
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(10000),
     });
-    if (!response.ok) throw Object.assign(new Error("Board unavailable"), { status: response.status });
+    if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      throw Object.assign(new Error("Board unavailable"), {
+        status: response.status,
+        code: data?.error,
+      });
+    }
     return response.json();
   }
-  return async change => {
+
+  function hydrateCachedPreviews(cards) {
+    const liveKeys = new Set();
+    for (const card of cards) {
+      const key = docKey(card);
+      liveKeys.add(key);
+      if (card.preview) documents.set(key, card.preview);
+      card.preview = documents.get(key);
+      if (!card.preview) return false;
+    }
+    for (const key of documents.keys()) {
+      if (!liveKeys.has(key)) documents.delete(key);
+    }
+    return true;
+  }
+
+  async function httpSync(change) {
     try {
       const initialInclude = documents.size === 0;
       let state = await requestState(change, initialInclude);
@@ -975,22 +1598,454 @@ export function connectBoard(endpoint, options = {}) {
       if (missing && !initialInclude) {
         state = await requestState(undefined, true);
       }
-      const liveKeys = new Set();
-      for (const card of state.cards) {
-        const key = docKey(card);
-        liveKeys.add(key);
-        if (card.preview) documents.set(key, card.preview);
-        card.preview = documents.get(key);
-        if (!card.preview) throw new Error("Missing preview");
-      }
-      for (const key of documents.keys()) {
-        if (!liveKeys.has(key)) documents.delete(key);
-      }
+      if (!hydrateCachedPreviews(state.cards)) throw new Error("Missing preview");
       options.onState?.(state);
       return state;
     } catch (error) {
-      documents.clear();
+      if (error?.code !== "FORBIDDEN_READ_ONLY") documents.clear();
       throw error;
     }
+  }
+
+  const mode = options.transport ?? "polling";
+  if (mode === "polling" || !options.wsUrl) {
+    return httpSync;
+  }
+
+  let client = null;
+  let latestState = null;
+  let opSeq = 0;
+  let activeEmit = null;
+  const pendingAcks = new Map();
+  const metadataRefreshIntervalMs = options.metadataRefreshIntervalMs ?? DEFAULT_METADATA_REFRESH_INTERVAL_MS;
+  const hydrationRetryBaseMs = options.hydrationRetryBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
+  const hydrationRetryMaxMs = options.hydrationRetryMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
+
+  function rejectPending(error) {
+    for (const entry of pendingAcks.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+    pendingAcks.clear();
+  }
+
+  function isNewerVersion(candidateVersion, currentVersion) {
+    if (!Number.isInteger(candidateVersion)) return false;
+    if (!Number.isInteger(currentVersion)) return true;
+    return candidateVersion > currentVersion;
+  }
+
+  function mergeCardPositions(targetCards, referenceCards) {
+    if (!Array.isArray(referenceCards) || !referenceCards.length) return targetCards;
+    const byId = new Map(referenceCards.map(c => [c.id, c]));
+    return targetCards.map(card => {
+      const ref = byId.get(card.id);
+      if (ref && isNewerVersion(ref.version, card.version)) {
+        return { ...card, x: ref.x, y: ref.y, version: ref.version };
+      }
+      return card;
+    });
+  }
+
+  function applyCardToList(cardsList, updatedCard, { force = false } = {}) {
+    if (!Array.isArray(cardsList) || !updatedCard) return cardsList;
+    return cardsList.map(card => {
+      if (card.id !== updatedCard.id) return card;
+      if (!force && !isNewerVersion(updatedCard.version, card.version) && card.version !== updatedCard.version) {
+        return card;
+      }
+      return { ...card, x: updatedCard.x, y: updatedCard.y, version: updatedCard.version };
+    });
+  }
+
+  function applyCardUpdate(updatedCard, conflict = false, { force = false } = {}) {
+    if (!latestState || !updatedCard) return latestState;
+    const cards = applyCardToList(latestState.cards, updatedCard, { force });
+    latestState = { ...latestState, cards, conflict };
+    options.onState?.(latestState);
+    return latestState;
+  }
+
+  const sync = async change => {
+    if (change && client?.activeTransport === "websocket" && client?.state === "open") {
+      const clientOpId = `op-${++opSeq}`;
+      const sent = client.send({
+        type: "move",
+        cardId: change.id,
+        x: change.x,
+        y: change.y,
+        version: change.version,
+        clientOpId,
+      });
+      if (!sent.ok) {
+        return httpSync(change);
+      }
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pendingAcks.delete(clientOpId);
+          reject(new Error("Move timed out"));
+        }, 10_000);
+        pendingAcks.set(clientOpId, { resolve, reject, timer });
+      });
+    }
+    const state = await httpSync(change);
+    if (!change && latestState) {
+      const merged = {
+        ...state,
+        cards: mergeCardPositions(state.cards, latestState.cards),
+      };
+      latestState = merged;
+      activeEmit?.(merged);
+      return merged;
+    }
+    return state;
   };
+
+  sync.connect = handlers => {
+    let stopped = false;
+    let hydrationGen = 0;
+    let hydrating = false;
+    let bufferedEvents = [];
+    let bufferedPeople = null;
+    let bufferedActiveActorIds = null;
+    let bufferedRole = null;
+    let hydrationRetryTimer = null;
+    let hydrationRetryAttempt = 0;
+    let metadataTimer = null;
+    let metadataInFlight = false;
+
+    const emit = state => { if (!stopped) handlers.onState(state); };
+    activeEmit = emit;
+
+    function clearConnectTimers() {
+      if (hydrationRetryTimer !== null) {
+        clearTimeout(hydrationRetryTimer);
+        hydrationRetryTimer = null;
+      }
+      if (metadataTimer !== null) {
+        clearTimeout(metadataTimer);
+        metadataTimer = null;
+      }
+    }
+
+    function terminateAccess(status) {
+      if (stopped) return;
+      stopped = true;
+      clearConnectTimers();
+      client?.stop();
+      documents.clear();
+      latestState = null;
+      rejectPending(Object.assign(new Error("Access removed"), { status }));
+      handlers.onAccessEnded(status);
+    }
+
+    async function hydrateStateWithPreviews(state, gen, { preserveBuffers = false } = {}) {
+      const missing = state.cards.some(card => !card.preview && !documents.has(docKey(card)));
+      let merged = state;
+      if (missing) {
+        const hydrated = await requestState(undefined, true);
+        if (stopped || gen !== hydrationGen) return null;
+        for (const card of hydrated.cards) {
+          if (card.preview) documents.set(docKey(card), card.preview);
+        }
+        merged = {
+          ...state,
+          ...hydrated,
+          cards: mergeCardPositions(hydrated.cards, state.cards),
+        };
+      } else {
+        merged = {
+          ...state,
+          cards: state.cards.map(card => ({ ...card, preview: documents.get(docKey(card)) })),
+        };
+      }
+      if (!hydrateCachedPreviews(merged.cards)) throw new Error("Missing preview");
+      if (stopped || gen !== hydrationGen) return null;
+
+      if (preserveBuffers) {
+        let finalCards = merged.cards;
+        for (const ev of bufferedEvents) {
+          const evCard = ev?.payload?.card;
+          if (evCard) finalCards = applyCardToList(finalCards, evCard);
+        }
+        merged = {
+          ...merged,
+          cards: finalCards,
+          ...(bufferedPeople !== null && { people: bufferedPeople }),
+          ...(bufferedActiveActorIds !== null && { activeActorIds: bufferedActiveActorIds }),
+          ...(bufferedRole !== null && { role: bufferedRole }),
+        };
+        hydrating = false;
+        bufferedEvents = [];
+        bufferedPeople = null;
+        bufferedActiveActorIds = null;
+        bufferedRole = null;
+        hydrationRetryAttempt = 0;
+      }
+
+      latestState = merged;
+      options.onState?.(merged);
+      emit(merged);
+      return merged;
+    }
+
+    function runSnapshotHydration(baseState, gen) {
+      void hydrateStateWithPreviews(baseState, gen, { preserveBuffers: true }).catch(err => {
+        if (stopped || gen !== hydrationGen) return;
+        if (err?.status === 401 || err?.status === 403 || err?.status === 409) {
+          terminateAccess(err.status);
+          return;
+        }
+        handlers.onDisconnected?.();
+        if (hydrationRetryTimer !== null) return;
+        const delayMs = computeBackoffDelay(
+          hydrationRetryAttempt++,
+          hydrationRetryBaseMs,
+          hydrationRetryMaxMs,
+          Math.random,
+        );
+        hydrationRetryTimer = setTimeout(() => {
+          hydrationRetryTimer = null;
+          if (stopped || gen !== hydrationGen) return;
+          runSnapshotHydration(baseState, gen);
+        }, delayMs);
+      });
+    }
+
+    async function refreshAuthoritativeMetadata() {
+      if (stopped || hydrating || metadataInFlight) return;
+      if (!client || client.activeTransport !== "websocket" || client.state !== "open") return;
+      metadataInFlight = true;
+      try {
+        const initialInclude = documents.size === 0;
+        let state = await requestState(undefined, initialInclude);
+        if (stopped || hydrating) return;
+        const missing = state.cards.some(card => !card.preview && !documents.has(docKey(card)));
+        if (missing && !initialInclude) {
+          state = await requestState(undefined, true);
+          if (stopped || hydrating) return;
+        }
+        if (!hydrateCachedPreviews(state.cards)) return;
+        const merged = {
+          ...state,
+          cards: mergeCardPositions(state.cards, latestState?.cards),
+          ...(latestState?.activeActorIds && { activeActorIds: latestState.activeActorIds }),
+        };
+        latestState = merged;
+        options.onState?.(merged);
+        emit(merged);
+      } catch (err) {
+        if (stopped) return;
+        if (err?.status === 401 || err?.status === 403 || err?.status === 409) {
+          terminateAccess(err.status);
+        }
+      } finally {
+        metadataInFlight = false;
+      }
+    }
+
+    function scheduleMetadataRefresh() {
+      if (metadataTimer !== null) {
+        clearTimeout(metadataTimer);
+        metadataTimer = null;
+      }
+      if (stopped || metadataRefreshIntervalMs <= 0) return;
+      metadataTimer = setTimeout(() => {
+        metadataTimer = null;
+        if (stopped) return;
+        void refreshAuthoritativeMetadata().finally(() => {
+          if (!stopped && client?.activeTransport === "websocket") {
+            scheduleMetadataRefresh();
+          }
+        });
+      }, metadataRefreshIntervalMs);
+    }
+
+    client = createBoardTransportClient({
+      mode,
+      wsUrl: options.wsUrl,
+      poll: httpSync,
+      pollIntervalMs: options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
+      onSnapshot(frame) {
+        if (hydrationRetryTimer !== null) {
+          clearTimeout(hydrationRetryTimer);
+          hydrationRetryTimer = null;
+        }
+        const gen = ++hydrationGen;
+        hydrating = true;
+        bufferedEvents = [];
+        bufferedPeople = null;
+        bufferedActiveActorIds = null;
+        bufferedRole = null;
+        hydrationRetryAttempt = 0;
+        const next = {
+          boardId: frame.boardId,
+          cards: frame.cards ?? [],
+          proposals: frame.proposals ?? latestState?.proposals ?? [],
+          people: frame.people ?? [],
+          ...(Array.isArray(frame.activeActorIds) && { activeActorIds: frame.activeActorIds }),
+          role: frame.role,
+          saved: true,
+          current: true,
+          conflict: false,
+        };
+        runSnapshotHydration(next, gen);
+        scheduleMetadataRefresh();
+      },
+      onEvent(ev) {
+        if (hydrating || !latestState) {
+          bufferedEvents.push(ev);
+          return;
+        }
+        const card = ev?.payload?.card;
+        if (card) {
+          emit(applyCardUpdate(card, false));
+        }
+      },
+      onReplay(frame) {
+        if (hydrating || !latestState) {
+          if (frame.people) bufferedPeople = frame.people;
+          if (Array.isArray(frame.activeActorIds)) bufferedActiveActorIds = frame.activeActorIds;
+          if (frame.role) bufferedRole = frame.role;
+          return;
+        }
+        const nextCards = Array.isArray(frame.cards)
+          ? mergeCardPositions(frame.cards, latestState.cards)
+          : latestState.cards;
+        const nextState = {
+          ...latestState,
+          cards: nextCards,
+          proposals: frame.proposals ?? latestState.proposals,
+          people: frame.people ?? latestState.people,
+          ...(Array.isArray(frame.activeActorIds) && { activeActorIds: frame.activeActorIds }),
+          ...(frame.role && { role: frame.role }),
+        };
+        const missingPreview = nextState.cards.some(card => !card.preview && !documents.has(docKey(card)));
+        if (missingPreview) {
+          const gen = ++hydrationGen;
+          hydrating = true;
+          bufferedEvents = [];
+          bufferedPeople = null;
+          bufferedActiveActorIds = null;
+          bufferedRole = null;
+          hydrationRetryAttempt = 0;
+          runSnapshotHydration(nextState, gen);
+        } else {
+          const hydratedCards = nextState.cards.map(card => ({
+            ...card,
+            preview: card.preview ?? documents.get(docKey(card)),
+          }));
+          latestState = { ...nextState, cards: hydratedCards };
+          options.onState?.(latestState);
+          emit(latestState);
+        }
+        scheduleMetadataRefresh();
+      },
+      onPresence(frame) {
+        if (!stopped) handlers.onPresence?.(frame);
+        if (hydrating || !latestState) {
+          bufferedPeople = frame.people ?? [];
+          if (Array.isArray(frame.activeActorIds)) bufferedActiveActorIds = frame.activeActorIds;
+          return;
+        }
+        latestState = {
+          ...latestState,
+          people: frame.people ?? [],
+          ...(Array.isArray(frame.activeActorIds) && { activeActorIds: frame.activeActorIds }),
+        };
+        options.onState?.(latestState);
+        emit(latestState);
+      },
+      onAck(frame) {
+        const pending = frame.clientOpId ? pendingAcks.get(frame.clientOpId) : null;
+        if (pending) {
+          clearTimeout(pending.timer);
+          pendingAcks.delete(frame.clientOpId);
+        }
+        const updatedCard = frame.conflict ? frame.card : frame.event?.payload?.card;
+        if ((hydrating || !latestState) && updatedCard && !frame.conflict) {
+          bufferedEvents.push({ payload: { card: updatedCard } });
+        }
+        const next = updatedCard
+          ? applyCardUpdate(updatedCard, Boolean(frame.conflict), { force: Boolean(frame.conflict) })
+          : latestState;
+        if (pending) {
+          if (next) pending.resolve(next);
+          else httpSync().then(pending.resolve, pending.reject);
+        } else if (next) {
+          emit(next);
+        }
+      },
+      onDrag(frame) {
+        if (!stopped) handlers.onDrag?.(frame);
+      },
+      onPollState(state) {
+        if (metadataTimer !== null) {
+          clearTimeout(metadataTimer);
+          metadataTimer = null;
+        }
+        latestState = state;
+        emit(state);
+      },
+      onError(err) {
+        if (err?.clientOpId && pendingAcks.has(err.clientOpId)) {
+          const pending = pendingAcks.get(err.clientOpId);
+          clearTimeout(pending.timer);
+          pendingAcks.delete(err.clientOpId);
+          pending.reject(Object.assign(new Error(err.code || "Board error"), { code: err.code }));
+          return;
+        }
+        if (err?.code === "POLL_ERROR") handlers.onDisconnected?.();
+      },
+      onRevoked(detail) {
+        const status = detail?.status ?? (detail?.code === 4409 || detail?.code === "BOARD_SCOPE_MISMATCH" ? 409 : 403);
+        terminateAccess(status);
+      },
+    });
+
+    const onVisibilityChange = () => {
+      if (stopped || !client || client.state === "revoked" || client.state === "stopped") return;
+      if (typeof document !== "undefined" && document.visibilityState === "visible" &&
+          client.activeTransport === "websocket") {
+        if (client.state !== "open") client.resume();
+        else void refreshAuthoritativeMetadata();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    client.start();
+
+    return {
+      sendDrag(cardId, x, y) {
+        if (client?.activeTransport === "websocket" && client?.state === "open") {
+          client.send({ type: "drag", cardId, x, y });
+        }
+      },
+      sendDragEnd(cardId, x, y) {
+        if (client?.activeTransport === "websocket" && client?.state === "open") {
+          client.send({
+            type: "drag_end",
+            cardId,
+            ...(x !== undefined && y !== undefined && { x, y }),
+          });
+        }
+      },
+      stop() {
+        stopped = true;
+        activeEmit = null;
+        clearConnectTimers();
+        if (typeof document !== "undefined") {
+          document.removeEventListener("visibilitychange", onVisibilityChange);
+        }
+        rejectPending(new Error("Board stopped"));
+        client?.stop();
+        documents.clear();
+        latestState = null;
+      },
+    };
+  };
+
+  return sync;
 }

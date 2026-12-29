@@ -1,36 +1,39 @@
+import {
+  BOARD_ROLES,
+  callMcpTool,
+  isAuthOrShareDenial,
+  isReadOnlyByEnv,
+  mergeBoardCards,
+  normalizeDesigns,
+  normalizeOrigin,
+  parseAllowedOrigins,
+  parseReadOnlyShares,
+  resolveSessionRole,
+  sha256Hex,
+} from "./room.js";
+
 const PLUGIN_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const SHARE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function isLoopback(hostname) {
-  return hostname === "localhost" || hostname === "127.0.0.1";
+export {
+  BOARD_ROLES,
+  callMcpTool,
+  isAuthOrShareDenial,
+  isReadOnlyByEnv,
+  mergeBoardCards,
+  normalizeDesigns,
+  parseAllowedOrigins,
+  parseReadOnlyShares,
+  resolveSessionRole,
+  sha256Hex,
+};
+
+export function isWsEnabled(env) {
+  return env?.BOARD_WS_ENABLED === "1" || env?.BOARD_WS_ENABLED === "true";
 }
 
-function normalizeOrigin(raw) {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes("*")) return null;
-  let url;
-  try {
-    url = new URL(trimmed);
-  } catch {
-    return null;
-  }
-  if (url.username || url.password || url.search || url.hash) return null;
-  if (url.pathname !== "/") return null;
-  const allowedProto = url.protocol === "https:" || (url.protocol === "http:" && isLoopback(url.hostname));
-  if (!allowedProto) return null;
-  return url.origin;
-}
-
-/** Parses ALLOWED_EMDASH_ORIGINS (comma-separated exact origins). Fails closed if empty. */
-export function parseAllowedOrigins(raw) {
-  const set = new Set();
-  if (typeof raw !== "string") return set;
-  for (const part of raw.split(",")) {
-    const normalized = normalizeOrigin(part);
-    if (normalized) set.add(normalized);
-  }
-  return set;
+export function isDisposableTarget(env) {
+  return env?.BOARD_DISPOSABLE_TARGET === "1" || env?.BOARD_DISPOSABLE_TARGET === "true";
 }
 
 /** Validates an incoming `site` query param against the explicit origin allowlist. */
@@ -83,11 +86,6 @@ export function randomToken(byteLength = 32) {
 export async function pkceChallenge(verifier) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
   return base64Url(new Uint8Array(digest));
-}
-
-export async function sha256Hex(value) {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(value)));
-  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
 }
 
 function rejectRedirect(response) {
@@ -206,51 +204,6 @@ export async function finishOAuth({ flow, code, fetchImpl = fetch }) {
     scope: typeof tokenRes.data.scope === "string" ? tokenRes.data.scope : flow.scope,
     expiresIn: typeof tokenRes.data.expires_in === "number" ? tokenRes.data.expires_in : 3600,
   };
-}
-
-/** Calls one Canvas MCP tool on EmDash (`board_open` or `board_propose`). */
-export async function callMcpTool({ siteOrigin, accessToken, pluginId, toolName, args, fetchImpl = fetch }) {
-  if (toolName !== "board_open" && toolName !== "board_propose") {
-    throw new Error("DISALLOWED_TOOL");
-  }
-  const response = await fetchImpl(`${siteOrigin}/_emdash/api/mcp`, {
-    method: "POST",
-    redirect: "manual",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      Authorization: `Bearer ${accessToken}`,
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: { name: `${pluginId}__${toolName}`, arguments: args },
-    }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
-    return { ok: false, status: 502, error: "REDIRECT_REJECTED" };
-  }
-  const text = await response.text();
-  const payloadLine = text.startsWith("{")
-    ? text
-    : text.split("\n").find(line => line.startsWith("data:"))?.slice(5);
-  let body = null;
-  try {
-    body = payloadLine ? JSON.parse(payloadLine) : null;
-  } catch {
-    body = null;
-  }
-  const contentText = body?.result?.content?.[0]?.text;
-  if (!response.ok || !body?.result || body.result.isError) {
-    return { ok: false, status: response.status, error: contentText ?? body?.error?.message ?? "MCP_DENIED" };
-  }
-  try {
-    return { ok: true, status: response.status, data: JSON.parse(contentText) };
-  } catch {
-    return { ok: false, status: 502, error: "INVALID_MCP_RESPONSE" };
-  }
 }
 
 export async function revokeToken({ revokeEndpoint, siteOrigin, token, fetchImpl = fetch }) {
