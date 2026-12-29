@@ -443,3 +443,275 @@ test("writer-generation guard rejects stale HTTP and WS writes after rewind even
   assert.equal(secondRestore.writerGeneration, 3);
   assert.equal(restartedRoom.getWriterGeneration(boardKey), 3);
 });
+
+test("proposals enforce writerGeneration when omitted after restore (JSON and formData) and shipped form carries hidden writerGeneration", async t => {
+  const siteOrigin = "https://northline.example";
+  const workerOrigin = "https://board.example";
+  const pluginId = "dinkus-canvas";
+  const share = randomUUID();
+  const target = { site: siteOrigin, plugin: pluginId, share };
+  const fake = createFakeEmDash(siteOrigin);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+
+  const { room } = createRoomWithSockets(db, { ALLOWED_EMDASH_ORIGINS: siteOrigin }, fake.fetchImpl);
+  const env = {
+    ALLOWED_EMDASH_ORIGINS: siteOrigin,
+    BOARD_STATE: { idFromName: name => name, get: () => room },
+  };
+  const worker = createWorkerHandler({ fetchImpl: fake.fetchImpl });
+  const mira = await signIn(worker, env, fake, { workerOrigin, siteOrigin, share });
+
+  // At generation 1, omitted writerGeneration remains allowed for legacy compatibility (JSON + formData).
+  const gen1Json = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: mira.cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, text: "Gen 1 JSON proposal" }),
+    }),
+    env,
+  );
+  assert.equal(gen1Json.status, 200);
+
+  const gen1Form = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: mira.cookie, Origin: workerOrigin, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...target, text: "Gen 1 form proposal" }).toString(),
+    }),
+    env,
+  );
+  assert.equal(gen1Form.status, 302);
+  assert.equal(fake.proposals.length, 2);
+
+  // Restore advances room to generation 2.
+  const restoreRes = await room.fetch(new Request("https://board.internal/board/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ siteOrigin, pluginId, shareId: share, cards: [] }),
+  }));
+  assert.equal(restoreRes.status, 200);
+  assert.equal((await restoreRes.json()).writerGeneration, 2);
+
+  // Shipped HTML /board embeds writerGeneration: 2 in bootstrap and includes hidden input in proposal form.
+  const boardHtml = await (await worker.fetch(
+    new Request(`${workerOrigin}/board`, { headers: { Cookie: mira.cookie } }),
+    env,
+  )).text();
+  assert.match(boardHtml, /"writerGeneration":2/);
+  const appJs = await (await worker.fetch(new Request(`${workerOrigin}/assets/app.js`), env)).text();
+  assert.match(appJs, /name="writerGeneration"/);
+
+  // At generation 2, omitted writerGeneration MUST be rejected with 409 GENERATION_MISMATCH on BOTH JSON and formData!
+  const omittedJson = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: mira.cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, text: "Stale omitted JSON" }),
+    }),
+    env,
+  );
+  assert.equal(omittedJson.status, 409);
+  const omittedJsonBody = await omittedJson.json();
+  assert.equal(omittedJsonBody.error, "GENERATION_MISMATCH");
+  assert.equal(omittedJsonBody.reauthRequired, true);
+  assert.equal(omittedJsonBody.writerGeneration, 2);
+
+  const omittedForm = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: mira.cookie, Origin: workerOrigin, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...target, text: "Stale omitted form" }).toString(),
+    }),
+    env,
+  );
+  assert.equal(omittedForm.status, 409);
+
+  // Explicit old writerGeneration=1 on formData also rejected with 409; invalid value rejected with 400.
+  const staleForm = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: mira.cookie, Origin: workerOrigin, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...target, text: "Stale gen 1 form", writerGeneration: "1" }).toString(),
+    }),
+    env,
+  );
+  assert.equal(staleForm.status, 409);
+
+  const invalidForm = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: mira.cookie, Origin: workerOrigin, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...target, text: "Bad gen form", writerGeneration: "0" }).toString(),
+    }),
+    env,
+  );
+  assert.equal(invalidForm.status, 400);
+  assert.equal(fake.proposals.length, 2, "no rejected proposal may reach EmDash");
+
+  // Explicit current writerGeneration: 2 succeeds on BOTH JSON and formData!
+  const okJson = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: mira.cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, text: "Gen 2 JSON proposal", writerGeneration: 2 }),
+    }),
+    env,
+  );
+  assert.equal(okJson.status, 200);
+
+  const okForm = await worker.fetch(
+    new Request(`${workerOrigin}/api/propose`, {
+      method: "POST",
+      headers: { Cookie: mira.cookie, Origin: workerOrigin, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...target, text: "Gen 2 form proposal", writerGeneration: "2" }).toString(),
+    }),
+    env,
+  );
+  assert.equal(okForm.status, 302);
+  assert.equal(fake.proposals.length, 4);
+});
+
+test("restored tombstones stay excluded from initial HTML, /api/state, and WS snapshots, and persist across subsequent restores", async t => {
+  const siteOrigin = "https://northline.example";
+  const workerOrigin = "https://board.example";
+  const pluginId = "dinkus-canvas";
+  const share = randomUUID();
+  const target = { site: siteOrigin, plugin: pluginId, share };
+  const designs = [
+    {
+      placementId: "card-hero",
+      designId: "dsn-hero",
+      pageId: "home",
+      pageTitle: "Home",
+      route: "/",
+      revisionId: "rev-1",
+      label: "Hero Headline",
+      before: "Northline",
+      text: "Ridge line",
+      limit: 160,
+      by: "Mira",
+      createdAt: "2026-12-28T00:00:00.000Z",
+    },
+    {
+      placementId: "card-removed",
+      designId: "dsn-removed",
+      pageId: "about",
+      pageTitle: "About",
+      route: "/about",
+      revisionId: "rev-2",
+      label: "Removed Card",
+      before: "Old About",
+      text: "Should stay removed",
+      limit: 160,
+      by: "Jon",
+      createdAt: "2026-12-28T00:00:01.000Z",
+    },
+  ];
+  const fake = createFakeEmDash(siteOrigin, { designs });
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+
+  const { room } = createRoomWithSockets(db, { ALLOWED_EMDASH_ORIGINS: siteOrigin }, fake.fetchImpl);
+  const env = {
+    ALLOWED_EMDASH_ORIGINS: siteOrigin,
+    BOARD_STATE: { idFromName: name => name, get: () => room },
+  };
+  const worker = createWorkerHandler({ fetchImpl: fake.fetchImpl });
+  const mira = await signIn(worker, env, fake, { workerOrigin, siteOrigin, share });
+  const boardKey = boardKeyFor(siteOrigin, pluginId, share);
+
+  // Restore #1 tombstones card-removed even though EmDash board_open still lists both designs.
+  const r1 = await room.restoreBoard({
+    boardKey,
+    cards: [{ id: "card-hero", x: 170, y: 270, version: 7 }],
+    removedCardIds: ["card-removed"],
+  });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.writerGeneration, 2);
+  assert.deepEqual(r1.removedCardIds, ["card-removed"]);
+
+  // 1. Initial HTML (/board) excludes tombstoned card-removed from fallback markup and bootstrap JSON.
+  const boardHtml = await (await worker.fetch(
+    new Request(`${workerOrigin}/board`, { headers: { Cookie: mira.cookie } }),
+    env,
+  )).text();
+  assert.ok(boardHtml.includes('data-id="card-hero"'));
+  assert.equal(boardHtml.includes("card-removed"), false, "tombstoned card must not appear in initial HTML");
+
+  // 2. HTTP /api/state excludes tombstoned card-removed.
+  const stateData = await (await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: mira.cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, includePreviews: true }),
+    }),
+    env,
+  )).json();
+  assert.deepEqual(stateData.cards.map(c => c.id), ["card-hero"]);
+  assert.equal(stateData.cards[0].x, 170);
+  assert.equal(stateData.cards[0].version, 7);
+
+  // 3. WebSocket snapshot frame excludes tombstoned card-removed.
+  const snapFrame = await room.buildSnapshotFrame({
+    attachment: {
+      v: 1,
+      boardKey,
+      siteOrigin,
+      pluginId,
+      shareId: share,
+      sessionId: mira.sessionId,
+      actorId: "actor-mira",
+      label: "Mira",
+      role: "editor",
+      writerGeneration: 2,
+      expiresAt: Date.now() + 60_000,
+    },
+    designs,
+    proposals: [],
+    reason: "INITIAL",
+    latestSeq: r1.seq,
+    writerGeneration: 2,
+    now: Date.now(),
+  });
+  assert.deepEqual(snapFrame.cards.map(c => c.id), ["card-hero"]);
+
+  // 4. Subsequent Restore #2 omitting removedCardIds preserves removal history (card-removed stays tombstoned!).
+  const r2 = await room.restoreBoard({
+    boardKey,
+    cards: [{ id: "card-hero", x: 170, y: 270, version: 7 }],
+  });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.writerGeneration, 3);
+  assert.deepEqual(r2.removedCardIds, ["card-removed"]);
+
+  // Gen-3 move trying to re-insert card-removed with version: null is rejected and never resurrects it.
+  const gen3Move = await (await worker.fetch(
+    new Request(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: mira.cookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target,
+        writerGeneration: 3,
+        change: { id: "card-removed", version: null, x: 10, y: 20 },
+      }),
+    }),
+    env,
+  )).json();
+  assert.equal(gen3Move.conflict, true);
+  assert.deepEqual(gen3Move.cards.map(c => c.id), ["card-hero"]);
+
+  // 5. Restore #3 attempting to place previously tombstoned card-removed back in cards fails closed with 409!
+  const r3 = await room.restoreBoard({
+    boardKey,
+    cards: [
+      { id: "card-hero", x: 170, y: 270, version: 7 },
+      { id: "card-removed", x: 50, y: 50, version: 1 },
+    ],
+  });
+  assert.equal(r3.ok, false);
+  assert.equal(r3.status, 409);
+  assert.equal(r3.error, "TOMBSTONED_CARD_RESURRECTION_FORBIDDEN");
+  assert.equal(room.getWriterGeneration(boardKey), 3, "failed restore must not bump generation");
+  assert.deepEqual(room.listRemovedCardIds(boardKey), ["card-removed"]);
+});

@@ -205,14 +205,24 @@ export function normalizeDesigns(sharedData) {
   }];
 }
 
-export function mergeBoardCards(designs, persistedCards, renderPreview = null) {
-  const savedById = new Map((persistedCards ?? []).map(c => [c.id, c]));
-  return designs.map((d, i) => {
+export function mergeBoardCards(designs, persistedCards, renderPreview = null, removedCardIds = null) {
+  const removedSet = removedCardIds instanceof Set
+    ? new Set(removedCardIds)
+    : new Set(Array.isArray(removedCardIds) ? removedCardIds : []);
+  const savedById = new Map();
+  for (const c of persistedCards ?? []) {
+    if (c?.removed) removedSet.add(c.id);
+    else if (c) savedById.set(c.id, c);
+  }
+  const cards = [];
+  for (let i = 0; i < designs.length; i++) {
+    const d = designs[i];
+    if (removedSet.has(d.placementId)) continue;
     const saved = savedById.get(d.placementId);
     const x = saved ? saved.x : (i % 3) * 520;
     const y = saved ? saved.y : Math.floor(i / 3) * 448;
     const version = saved ? saved.version : null;
-    return {
+    cards.push({
       id: d.placementId,
       placementId: d.placementId,
       ...(d.designId && { designId: d.designId }),
@@ -231,8 +241,9 @@ export function mergeBoardCards(designs, persistedCards, renderPreview = null) {
       y,
       version,
       ...(typeof renderPreview === "function" && { preview: renderPreview(d) }),
-    };
-  });
+    });
+  }
+  return cards;
 }
 
 function validCoord(v) {
@@ -718,6 +729,15 @@ export class CanvasBoardRoom {
       normalizedRemoved.push(id);
     }
 
+    // Preserve removal history across subsequent restores and refuse to resurrect
+    // any previously tombstoned card.
+    const existingRemoved = new Set(this.listRemovedCardIds(boardKey));
+    for (const card of normalizedCards) {
+      if (existingRemoved.has(card.id)) {
+        return { ok: false, status: 409, error: "TOMBSTONED_CARD_RESURRECTION_FORBIDDEN" };
+      }
+    }
+
     const currentGen = this.getWriterGeneration(boardKey);
     const nextGen = Math.max(currentGen + 1, minGeneration ?? 0);
     const meta = this.getReplayMeta(boardKey);
@@ -730,10 +750,9 @@ export class CanvasBoardRoom {
         boardKey, card.id, card.x, card.y, card.version, now,
       );
     }
-    this.execSql("DELETE FROM removed_cards WHERE board_key = ?", boardKey);
     for (const id of normalizedRemoved) {
       this.execSql(
-        "INSERT INTO removed_cards (board_key, card_id, removed_at) VALUES (?, ?, ?)",
+        "INSERT OR IGNORE INTO removed_cards (board_key, card_id, removed_at) VALUES (?, ?, ?)",
         boardKey, id, now,
       );
     }
@@ -759,6 +778,7 @@ export class CanvasBoardRoom {
       seq: nextSeq,
       retiredSockets,
       cards: this.listPersistedCards(boardKey),
+      removedCardIds: this.listRemovedCardIds(boardKey),
     };
   }
 
@@ -839,6 +859,13 @@ export class CanvasBoardRoom {
       "SELECT card_id, x, y, version FROM cards WHERE board_key = ? ORDER BY card_id",
       boardKey,
     ).map(r => ({ id: r.card_id, x: r.x, y: r.y, version: r.version }));
+  }
+
+  listRemovedCardIds(boardKey) {
+    return this.queryRows(
+      "SELECT card_id FROM removed_cards WHERE board_key = ? ORDER BY card_id",
+      boardKey,
+    ).map(r => r.card_id);
   }
 
   applyCardMove({ boardKey, move, validCardIds, actorId, clientOpId, now }) {
@@ -1220,7 +1247,8 @@ export class CanvasBoardRoom {
 
   async buildSnapshotFrame({ attachment, designs, proposals, reason, latestSeq, writerGeneration, now }) {
     const persisted = this.listPersistedCards(attachment.boardKey);
-    const cards = mergeBoardCards(designs, persisted, null);
+    const removedCardIds = this.listRemovedCardIds(attachment.boardKey);
+    const cards = mergeBoardCards(designs, persisted, null, removedCardIds);
     if (containsPersistedPreviewField(cards)) {
       throw new Error("PERSISTED_PREVIEW_FORBIDDEN");
     }
@@ -1248,7 +1276,8 @@ export class CanvasBoardRoom {
       const { people, activeActorIds } = await this.collectPresence(attachment.boardKey, now);
       let cards;
       if (Array.isArray(designs)) {
-        cards = mergeBoardCards(designs, this.listPersistedCards(attachment.boardKey), null);
+        const removedCardIds = this.listRemovedCardIds(attachment.boardKey);
+        cards = mergeBoardCards(designs, this.listPersistedCards(attachment.boardKey), null, removedCardIds);
         if (containsPersistedPreviewField(cards)) {
           throw new Error("PERSISTED_PREVIEW_FORBIDDEN");
         }
@@ -1582,7 +1611,11 @@ export class CanvasBoardRoom {
 
     // 9. Ephemeral drag preview: 0 SQLite writes, 0 seq increments, authorized peers only.
     if (message.type === "drag" || message.type === "drag_end") {
-      if (!validCardIds.includes(message.cardId)) {
+      const tombstoned = this.queryRows(
+        "SELECT 1 FROM removed_cards WHERE board_key = ? AND card_id = ?",
+        effectiveAttachment.boardKey, message.cardId,
+      );
+      if (!validCardIds.includes(message.cardId) || tombstoned.length) {
         safeSend(ws, { type: "error", code: "UNKNOWN_PLACEMENT" });
         return;
       }
@@ -1919,10 +1952,12 @@ export class CanvasBoardRoom {
       }
 
       const cards = this.listPersistedCards(boardKey);
+      const removedCardIds = this.listRemovedCardIds(boardKey);
       const people = await this.collectPeople(boardKey, now);
       const meta = this.getReplayMeta(boardKey);
       return Response.json({
         cards,
+        removedCardIds,
         conflict,
         people,
         seq: meta.latestSeq,

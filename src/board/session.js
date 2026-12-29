@@ -75,7 +75,30 @@ function createGenerationStore(db, resolvedBoardId, now) {
     throw new Error("Generation changed");
   }
 
-  return { read, assertGeneration, advance };
+  async function syncTo(targetGeneration, reason) {
+    if (!validGeneration(targetGeneration)) throw new Error("Invalid generation");
+    for (let attempt = 0; attempt < MAX_GENERATION_CAS_ATTEMPTS; attempt++) {
+      const { row, generation: current } = await read();
+      if (row !== null && current >= targetGeneration) {
+        return { writerGeneration: current, retiredGeneration: current };
+      }
+      const next = Math.max(current, targetGeneration);
+      const record = {
+        v: 1,
+        generation: next,
+        retiredBefore: next,
+        restoredAt: now(),
+        ...(typeof reason === "string" && reason.trim() && { reason: reason.trim().slice(0, 160) }),
+      };
+      const result = await generations.compareAndSet(generationKey, row?.revision ?? null, record);
+      if (result.applied) {
+        return { writerGeneration: next, retiredGeneration: current };
+      }
+    }
+    throw new Error("Generation changed");
+  }
+
+  return { read, assertGeneration, advance, syncTo };
 }
 
 function normalizeRestorePlacements(placements) {
@@ -413,17 +436,41 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
 
   sync.restore = async function restore(member, restoreOptions = {}) {
     const { view } = await authorizeMember(member);
-    const { resolvedBoardId } = resolveScope(view);
+    if (restoreOptions.minGeneration !== undefined && !validGeneration(restoreOptions.minGeneration)) {
+      throw new Error("Invalid generation");
+    }
+    const { placementScope, resolvedBoardId } = resolveScope(view);
     const generationStore = createGenerationStore(db, resolvedBoardId, now);
     const restored = normalizeRestorePlacements(restoreOptions.placements);
+    const restoredById = new Map();
     if (restored !== null) {
-      const restoredById = new Map();
       for (const entry of restored) {
         if (!placementIds.includes(entry.id)) throw new Error("Unknown placement");
         restoredById.set(entry.id, entry.value);
       }
+    }
+    // Validate existing generation record and resolve authoritative storage keys
+    // (including coexisting isolated legacy AB/AC rows) BEFORE any write.
+    await generationStore.read();
+    const legacyCache = { index: null };
+    const targetKeys = new Map();
+    for (const [index, option] of options.entries()) {
+      const pid = placementIds[index];
+      const canonicalKey = boardStorageKey(resolvedBoardId, pid);
+      let isolatedKey = null;
+      if (explicitBoardId === undefined) {
+        const canonicalRow = await positions.getVersioned(canonicalKey);
+        if (canonicalRow === null || ids.length === 2) {
+          const legacy = await inspectLegacyPlacement(positions, placementScope, ids, option.id, legacyCache);
+          isolatedKey = legacy.isolatedKey;
+        }
+      }
+      targetKeys.set(pid, isolatedKey ?? canonicalKey);
+    }
+
+    if (restored !== null) {
       for (const pid of placementIds) {
-        const key = boardStorageKey(resolvedBoardId, pid);
+        const key = targetKeys.get(pid);
         if (restoredById.has(pid)) {
           await positions.put(key, restoredById.get(pid));
         } else if (restoreOptions.clearUnspecified === true) {
@@ -505,14 +552,28 @@ export function board({
     return candidate;
   }
 
-  function buildManifest(list) {
+  function buildManifest(list, generation = 1) {
     return {
       v: 2,
       boardId,
       storeId,
       ...(projectId !== undefined && { projectId }),
+      writerGeneration: generation,
       placements: list,
     };
+  }
+
+  async function readBoardState() {
+    const [manifestRow, genInfo] = await Promise.all([
+      manifests.getVersioned(manifestKey),
+      generationStore.read(),
+    ]);
+    const manifestGen = manifestRow?.value?.writerGeneration;
+    if (manifestGen !== undefined && !validGeneration(manifestGen)) {
+      throw new Error("Invalid generation");
+    }
+    const writerGeneration = Math.max(genInfo.generation, manifestGen ?? 1);
+    return { manifestRow, genInfo, writerGeneration };
   }
 
   async function saveInitialPosition(placementId, change) {
@@ -601,14 +662,20 @@ export function board({
 
   async function sync(member, change, opts) {
     const user = await authorizeBoardMember(member);
-    const { generation: writerGeneration } = await generationStore.read();
+    let { manifestRow, writerGeneration } = await readBoardState();
     const suppliedGen = change?.writerGeneration ?? opts?.writerGeneration;
     generationStore.assertGeneration(writerGeneration, suppliedGen, Boolean(change));
 
-    let manifestRow = await manifests.getVersioned(manifestKey);
     let placements = manifestRow ? manifestRow.value.placements : initialPlacements;
     let boardVersion = manifestRow?.revision ?? null;
     let conflict = false;
+
+    const assertStillCurrentGeneration = async () => {
+      const { writerGeneration: latestGen } = await readBoardState();
+      if (latestGen !== writerGeneration) {
+        throw generationMismatch(latestGen, suppliedGen ?? writerGeneration);
+      }
+    };
 
     if (change?.op) {
       const { op } = change;
@@ -631,18 +698,20 @@ export function board({
             throw new Error("Duplicate placement");
           }
           if (typeof validatePlacement === "function") await validatePlacement(nextItem);
+          await assertStillCurrentGeneration();
           const applied = (await manifests.compareAndSet(
             manifestKey,
             boardVersion,
-            buildManifest([...live, nextItem]),
+            buildManifest([...live, nextItem], writerGeneration),
           )).applied;
           if (applied) {
             await saveInitialPosition(nextItem.placementId, change);
           } else {
+            await assertStillCurrentGeneration();
             conflict = true;
           }
         }
-        manifestRow = await manifests.getVersioned(manifestKey);
+        ({ manifestRow, writerGeneration } = await readBoardState());
         placements = manifestRow ? manifestRow.value.placements : initialPlacements;
         boardVersion = manifestRow?.revision ?? null;
       } else if (op === "reorder") {
@@ -662,14 +731,18 @@ export function board({
           }
           const byId = new Map(live.map(p => [p.placementId, p]));
           const nextPlacements = order.filter(id => byId.has(id)).map(id => byId.get(id));
+          await assertStillCurrentGeneration();
           const applied = (await manifests.compareAndSet(
             manifestKey,
             boardVersion,
-            buildManifest(nextPlacements),
+            buildManifest(nextPlacements, writerGeneration),
           )).applied;
-          if (!applied) conflict = true;
+          if (!applied) {
+            await assertStillCurrentGeneration();
+            conflict = true;
+          }
         }
-        manifestRow = await manifests.getVersioned(manifestKey);
+        ({ manifestRow, writerGeneration } = await readBoardState());
         placements = manifestRow ? manifestRow.value.placements : initialPlacements;
         boardVersion = manifestRow?.revision ?? null;
       } else if (op === "duplicate" || op === "fork") {
@@ -704,14 +777,16 @@ export function board({
               label: change.label ?? source.label,
             }, storeId, nextSlotFor(live));
             if (typeof validatePlacement === "function") await validatePlacement(nextItem);
+            await assertStillCurrentGeneration();
             const applied = (await manifests.compareAndSet(
               manifestKey,
               boardVersion,
-              buildManifest([...live, nextItem]),
+              buildManifest([...live, nextItem], writerGeneration),
             )).applied;
             if (applied) {
               await saveInitialPosition(nextItem.placementId, change);
             } else {
+              await assertStillCurrentGeneration();
               conflict = true;
             }
           } else {
@@ -724,27 +799,31 @@ export function board({
               await cleanupForkedDraft(forked, source, user, newId, reason);
             };
             try {
-              const { generation: preCommitGen } = await generationStore.read();
-              if (preCommitGen !== writerGeneration) {
-                await cleanupOnce("generation_mismatch");
-                throw generationMismatch(preCommitGen, suppliedGen ?? writerGeneration);
-              }
+              const assertForkGeneration = async () => {
+                const { writerGeneration: latestGen } = await readBoardState();
+                if (latestGen !== writerGeneration) {
+                  await cleanupOnce("generation_mismatch");
+                  throw generationMismatch(latestGen, suppliedGen ?? writerGeneration);
+                }
+              };
+              await assertForkGeneration();
               let candidateItem = buildForkedItem(source, forked, user, newId, change.label, nextSlotFor(live));
               if (typeof validatePlacement === "function") await validatePlacement(candidateItem);
+              await assertForkGeneration();
               let applied = (await manifests.compareAndSet(
                 manifestKey,
                 boardVersion,
-                buildManifest([...live, candidateItem]),
+                buildManifest([...live, candidateItem], writerGeneration),
               )).applied;
 
               if (!applied) {
+                await assertForkGeneration();
                 for (let attempt = 0; attempt < MAX_FORK_REBASE_ATTEMPTS; attempt++) {
-                  const { generation: rebaseGen } = await generationStore.read();
+                  const { manifestRow: latestRow, writerGeneration: rebaseGen } = await readBoardState();
                   if (rebaseGen !== writerGeneration) {
                     await cleanupOnce("generation_mismatch");
                     throw generationMismatch(rebaseGen, suppliedGen ?? writerGeneration);
                   }
-                  const latestRow = await manifests.getVersioned(manifestKey);
                   const latestPlacements = latestRow ? latestRow.value.placements : initialPlacements;
                   const latestVersion = latestRow?.revision ?? null;
                   const { live: latestLive } = await partitionPlacements(latestPlacements);
@@ -760,12 +839,14 @@ export function board({
                   if (!canRebase) break;
                   candidateItem = { ...candidateItem, slot: nextSlotFor(latestLive) };
                   if (typeof validatePlacement === "function") await validatePlacement(candidateItem);
+                  await assertForkGeneration();
                   applied = (await manifests.compareAndSet(
                     manifestKey,
                     latestVersion,
-                    buildManifest([...latestLive, candidateItem]),
+                    buildManifest([...latestLive, candidateItem], writerGeneration),
                   )).applied;
                   if (applied) break;
+                  await assertForkGeneration();
                 }
               }
 
@@ -786,7 +867,7 @@ export function board({
             }
           }
         }
-        manifestRow = await manifests.getVersioned(manifestKey);
+        ({ manifestRow, writerGeneration } = await readBoardState());
         placements = manifestRow ? manifestRow.value.placements : initialPlacements;
         boardVersion = manifestRow?.revision ?? null;
       } else {
@@ -812,10 +893,7 @@ export function board({
         if (remove !== true && ![x, y].every(validCoord)) {
           throw new Error("Invalid position");
         }
-        const { generation: latestGen } = await generationStore.read();
-        if (latestGen !== writerGeneration) {
-          throw generationMismatch(latestGen, suppliedGen ?? writerGeneration);
-        }
+        await assertStillCurrentGeneration();
         const point = remove === true ? { removed: true } : { x, y };
         conflict = row?.value.removed || version !== (row?.revision ?? null) ||
           !(await positions.compareAndSet(key, version, point)).applied;
@@ -849,31 +927,53 @@ export function board({
 
   sync.restore = async function restore(member, restoreOptions = {}) {
     await authorizeBoardMember(member);
+    // Validate ALL restore inputs upfront BEFORE mutating any persisted storage.
+    if (restoreOptions.minGeneration !== undefined && !validGeneration(restoreOptions.minGeneration)) {
+      throw new Error("Invalid generation");
+    }
+    let restoredItems = null;
     if (restoreOptions.items !== undefined) {
       if (!Array.isArray(restoreOptions.items) || restoreOptions.items.length > MAX_PLACEMENTS) {
         throw new Error("Invalid board");
       }
-      const restoredItems = restoreOptions.items.map((item, idx) => normalizePlacement(item, storeId, idx));
+      restoredItems = restoreOptions.items.map((item, idx) => normalizePlacement(item, storeId, idx));
       if (new Set(restoredItems.map(p => p.placementId)).size !== restoredItems.length) {
         throw new Error("Duplicate placement");
       }
       if (typeof validatePlacement === "function") {
         for (const item of restoredItems) await validatePlacement(item);
       }
-      await manifests.put(manifestKey, buildManifest(restoredItems));
     }
     const restoredPlacements = normalizeRestorePlacements(restoreOptions.placements);
+    await readBoardState();
+
+    // Atomically advance the manifest CAS record with the next writerGeneration so any
+    // concurrent structural edit paused in validation fails manifest CAS cleanly.
+    let committed = null;
+    for (let attempt = 0; attempt < MAX_GENERATION_CAS_ATTEMPTS; attempt++) {
+      const { manifestRow, writerGeneration: currentGen } = await readBoardState();
+      const nextGen = Math.max(currentGen + 1, restoreOptions.minGeneration ?? 0);
+      const nextPlacements = restoredItems ?? (manifestRow ? manifestRow.value.placements : initialPlacements);
+      const result = await manifests.compareAndSet(
+        manifestKey,
+        manifestRow?.revision ?? null,
+        buildManifest(nextPlacements, nextGen),
+      );
+      if (result.applied) {
+        committed = { writerGeneration: nextGen, retiredGeneration: currentGen };
+        break;
+      }
+    }
+    if (!committed) throw new Error("Generation changed");
+
     if (restoredPlacements !== null) {
       for (const entry of restoredPlacements) {
         await positions.put(boardStorageKey(resolvedBoardId, entry.id), entry.value);
       }
     }
-    const result = await generationStore.advance({
-      minGeneration: restoreOptions.minGeneration,
-      reason: restoreOptions.reason,
-    });
+    await generationStore.syncTo(committed.writerGeneration, restoreOptions.reason);
     present.clear();
-    return result;
+    return committed;
   };
 
   sync.boardId = resolvedBoardId;

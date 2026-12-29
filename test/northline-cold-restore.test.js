@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Kysely, sql } from "kysely";
+import { chromium } from "@playwright/test";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { Role } from "@emdash-cms/auth";
 import {
@@ -20,7 +21,7 @@ import { createDialect } from "emdash/db/sqlite";
 import { canvas } from "../src/index.js";
 import { boardHost, projectBoard } from "../src/board/host.js";
 import { board, comparison } from "../src/board/session.js";
-import { createBoardTransportClient } from "../src/board/view.js";
+import { connectBoard, createBoardTransportClient } from "../src/board/view.js";
 
 const ORIGIN = "https://northline.example";
 const PLUGIN_ID = "dinkus-canvas";
@@ -1941,4 +1942,453 @@ test("Northline Screens 3 & 4: reviewed transfer to a separate destination store
       await freshDestDb.destroy();
     }
   }
+});
+
+// ============================================================================
+// Test 5 (Finding 1 regression): Polling must NEVER silently renew an
+// unfinished gen-1 drag to gen 2 when restore rewinds the card to v7 mid-drag.
+// ============================================================================
+test("polling mode cancels an unfinished gen-1 drag across restore instead of renewing its writerGeneration to gen 2", async t => {
+  // Unit proof on connectBoard: read-only poll seeing writerGeneration 1 -> 2 rejects with GENERATION_MISMATCH.
+  {
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      return Response.json({
+        writerGeneration: calls === 1 ? 1 : 2,
+        cards: [{ id: "card-hero", x: 170, y: 270, version: 7, preview: "<h1>Hero</h1>" }],
+        people: ["Mira"],
+        conflict: false,
+      });
+    };
+    try {
+      const sync = connectBoard("https://board.example/api/state");
+      const first = await sync();
+      assert.equal(first.writerGeneration, 1);
+      await assert.rejects(
+        sync(),
+        err => err.code === "GENERATION_MISMATCH" && err.status === 409 && err.reauthRequired === true && err.writerGeneration === 2,
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+
+  // Real Chromium + real built Worker in polling mode reproducing the exact drag-across-restore race.
+  const codes = new Map();
+  const tokens = new Map();
+  const fakeServer = createServer(async (req, res) => {
+    const origin = `http://127.0.0.1:${fakeServer.address().port}`;
+    const url = new URL(req.url, origin);
+    const json = (status, val) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(val)); };
+    let bodyText = "";
+    if (req.method === "POST") for await (const chunk of req) bodyText += chunk;
+    if (url.pathname === "/.well-known/oauth-protected-resource") {
+      return json(200, { resource: `${origin}/_emdash/api/mcp`, authorization_servers: [origin] });
+    }
+    if (url.pathname === "/.well-known/oauth-authorization-server") {
+      return json(200, {
+        registration_endpoint: `${origin}/_emdash/api/oauth/register`,
+        authorization_endpoint: `${origin}/_emdash/oauth/authorize`,
+        token_endpoint: `${origin}/_emdash/api/oauth/token`,
+        revocation_endpoint: `${origin}/_emdash/api/oauth/token/revoke`,
+      });
+    }
+    if (url.pathname === "/_emdash/api/oauth/register") {
+      const b = JSON.parse(bodyText);
+      return json(201, { client_id: "c-poll-drag", redirect_uris: b.redirect_uris, scope: b.scope });
+    }
+    if (url.pathname === "/_emdash/oauth/authorize") {
+      const code = `code_${randomUUID()}`;
+      codes.set(code, { challenge: url.searchParams.get("code_challenge"), scope: url.searchParams.get("scope") });
+      const cb = new URL(url.searchParams.get("redirect_uri"));
+      cb.searchParams.set("code", code);
+      cb.searchParams.set("state", url.searchParams.get("state"));
+      res.writeHead(302, { Location: cb.href });
+      return res.end();
+    }
+    if (url.pathname === "/_emdash/api/oauth/token") {
+      const b = JSON.parse(bodyText);
+      const saved = codes.get(b.code);
+      codes.delete(b.code);
+      const tok = `tok_${randomUUID()}`;
+      tokens.set(tok, { scope: saved.scope });
+      return json(200, { access_token: tok, refresh_token: `ref_${randomUUID()}`, scope: saved.scope, expires_in: 3600 });
+    }
+    if (url.pathname === "/_emdash/api/mcp") {
+      const tok = (req.headers.authorization ?? "").replace(/^Bearer /, "");
+      if (!tokens.has(tok)) return json(401, { jsonrpc: "2.0", id: 1, error: { message: "INVALID_TOKEN" } });
+      const rpc = JSON.parse(bodyText);
+      return json(200, {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              boardId: rpc.params.arguments.share,
+              title: "Polling Drag Guard",
+              expiresAt: "2027-01-04T00:00:00.000Z",
+              designs: [{
+                placementId: "card-hero",
+                designId: "dsn-hero",
+                pageId: "home",
+                pageTitle: "Home",
+                route: "/",
+                revisionId: "rev-1",
+                label: "Hero Headline",
+                before: "Original",
+                text: "Ridge line",
+                limit: 160,
+                by: "Mira",
+                createdAt: "2026-12-28T00:00:00.000Z",
+              }],
+              proposals: [],
+            }),
+          }],
+        },
+      });
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise(resolve => fakeServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => { fakeServer.closeAllConnections(); fakeServer.close(); });
+  const fakeOrigin = `http://127.0.0.1:${fakeServer.address().port}`;
+
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    name: "dinkus-canvas-board",
+    modules: [
+      { type: "ESModule", path: "worker/src/index.js" },
+      { type: "ESModule", path: "worker/src/auth.js" },
+      { type: "ESModule", path: "worker/src/room.js" },
+      { type: "ESModule", path: "worker/src/board-assets.js" },
+    ],
+    modulesRoot: "worker/src",
+    compatibilityDate: "2026-10-01",
+    durableObjects: { BOARD_STATE: { className: "CanvasBoardRoom", useSQLite: true } },
+    bindings: { ALLOWED_EMDASH_ORIGINS: fakeOrigin }, // Default polling mode (BOARD_WS_ENABLED unset)
+    host: "127.0.0.1",
+    port: 0,
+  }));
+  t.after(() => mf.dispose());
+  const workerOrigin = (await mf.ready).origin;
+  const share = randomUUID();
+  const target = { site: fakeOrigin, plugin: PLUGIN_ID, share };
+
+  // Seed card-hero at v7 (170, 270) under generation 1 via a peer session.
+  const signInPeer = async () => {
+    const openRes = await fetch(`${workerOrigin}/open?${new URLSearchParams(target)}`, { redirect: "manual" });
+    const nonce = (openRes.headers.getSetCookie?.() ?? []).map(s => s.split(";")[0]).find(s => s.startsWith("canvas_oauth_nonce="));
+    const authRes = await fetch(openRes.headers.get("location"), { redirect: "manual" });
+    const cbRes = await fetch(authRes.headers.get("location"), { redirect: "manual", headers: { Cookie: nonce } });
+    return (cbRes.headers.getSetCookie?.() ?? []).map(s => s.split(";")[0]).find(s => s.startsWith("canvas_board_session="));
+  };
+  const peerCookie = await signInPeer();
+  for (let i = 1; i <= 7; i++) {
+    const res = await fetch(`${workerOrigin}/api/state`, {
+      method: "POST",
+      headers: { Cookie: peerCookie, Origin: workerOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, writerGeneration: 1, change: { id: "card-hero", version: i === 1 ? null : i - 1, x: 100 + i * 10, y: 200 + i * 10 } }),
+    });
+    assert.equal(res.status, 200);
+  }
+
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await context.newPage();
+  const statePosts = [];
+  page.on("request", req => {
+    if (new URL(req.url()).pathname === "/api/state") {
+      statePosts.push(req.postDataJSON());
+    }
+  });
+
+  await page.goto(`${workerOrigin}/open?${new URLSearchParams(target)}`);
+  await page.waitForURL(`${workerOrigin}/board`);
+  await page.locator("article[data-id='card-hero']").waitFor();
+
+  // Start dragging card-hero under gen 1 at v7 WITHOUT releasing mouse.up yet!
+  const box = await page.locator("article[data-id='card-hero']").boundingBox();
+  await page.mouse.move(box.x + 80, box.y + 80);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 260, box.y + 180, { steps: 4 });
+
+  // While Tab A holds the drag: peer advances v7 -> v8, then DO restores Save A (v7 at 170, 270) under gen 2.
+  const advRes = await fetch(`${workerOrigin}/api/state`, {
+    method: "POST",
+    headers: { Cookie: peerCookie, Origin: workerOrigin, "Content-Type": "application/json" },
+    body: JSON.stringify({ target, writerGeneration: 1, change: { id: "card-hero", version: 7, x: 880, y: 980 } }),
+  });
+  assert.equal(advRes.status, 200);
+
+  const shard = sha256Hex(JSON.stringify([fakeOrigin, PLUGIN_ID, share])).slice(0, 32);
+  const ns = await mf.getDurableObjectNamespace("BOARD_STATE");
+  const stub = ns.get(ns.idFromName(`board:${shard}`));
+  const restoreRes = await stub.fetch("https://board.internal/board/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      siteOrigin: fakeOrigin,
+      pluginId: PLUGIN_ID,
+      shareId: share,
+      cards: [{ id: "card-hero", x: 170, y: 270, version: 7 }],
+    }),
+  });
+  assert.equal(restoreRes.status, 200);
+
+  // Regular 650ms poll fires while drag is still held -> MUST cancel drag and enter terminal restore state!
+  await page.locator("footer [role='status']").getByText("Board restored · reopen from EmDash to resync").waitFor({ timeout: 5_000 });
+  assert.equal(await page.locator("article").count(), 0);
+
+  // Releasing mouse now must NOT submit the stale gen-1 drag under gen 2!
+  await page.mouse.up();
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(
+    statePosts.some(p => p?.change && p.writerGeneration === 2),
+    false,
+    "stale drag started under gen 1 must never be re-tagged with writerGeneration 2",
+  );
+
+  // Server state remains untouched at restored Save A (170, 270) v7 under gen 2.
+  const verifyRes = await fetch(`${workerOrigin}/api/state`, {
+    method: "POST",
+    headers: { Cookie: peerCookie, Origin: workerOrigin, "Content-Type": "application/json" },
+    body: JSON.stringify({ target }),
+  });
+  const verifyData = await verifyRes.json();
+  assert.equal(verifyData.writerGeneration, 2);
+  assert.deepEqual(
+    { x: verifyData.cards[0].x, y: verifyData.cards[0].y, version: verifyData.cards[0].version },
+    { x: 170, y: 270, version: 7 },
+  );
+});
+
+// ============================================================================
+// Test 6 (Findings 2, 4, 5 regressions):
+// - Finding 2: Structural add and fork paused in validatePlacement while restore()
+//   completes fail with GENERATION_MISMATCH and leave zero orphaned state/drafts.
+// - Finding 4: Invalid restore inputs (bad coords, minGeneration: 0) reject upfront
+//   with zero persisted mutations in both board.restore and comparison.restore.
+// - Finding 5: Coexisting legacy AB and AC comparisons restore AB's authoritative
+//   isolated row while preserving AC byte-for-byte.
+// ============================================================================
+test("structural validation-pause fencing, atomic upfront restore validation, and legacy AB/AC comparison restore", async t => {
+  const workDir = await mkdtemp(path.join(tmpdir(), "canvas-review-fixes-"));
+  t.after(() => rm(workDir, { recursive: true, force: true }));
+
+  const db = openSqlite(path.join(workDir, "fixes.sqlite"));
+  t.after(() => db.destroy());
+  const { page } = await seedStore(db, {
+    storeId: "northline",
+    users: [{ id: "mira" }, { id: "jon" }],
+  });
+  const miraActor = () => ({ id: "mira", storeId: "northline", role: Role.EDITOR, name: "Mira" });
+  const jonActor = () => ({ id: "jon", storeId: "northline", role: Role.EDITOR, name: "Jon" });
+
+  // --- Finding 2: Pause both add AND fork inside validatePlacement while restore() completes ---
+  let pauseOnId = null;
+  let enteredValidation = null;
+  let releaseValidation = null;
+  const forkedDrafts = new Map();
+  let forkCount = 0;
+
+  const fencedBoard = board({
+    db,
+    storeId: "northline",
+    boardId: "fenced-board",
+    items: [{ placementId: "p-initial", designId: "d-initial", label: "Initial", by: "Mira" }],
+    validatePlacement: async (item, phase) => {
+      if (phase === "init") return;
+      if (item.placementId === pauseOnId) {
+        await new Promise(resolve => {
+          releaseValidation = resolve;
+          enteredValidation?.();
+        });
+      }
+    },
+    forkDesign: async ({ source }) => {
+      forkCount++;
+      const designId = `${source.designId}-fork-${forkCount}`;
+      forkedDrafts.set(designId, true);
+      return {
+        designId,
+        cleanup: () => { forkedDrafts.delete(designId); },
+      };
+    },
+  });
+
+  // 2a. Pause gen-1 `add` inside validatePlacement, complete restore() without `items`, then resume.
+  const initBoard = await fencedBoard(miraActor);
+  assert.equal(initBoard.writerGeneration, 1);
+  pauseOnId = "p-stale-add";
+  const addEntered = new Promise(resolve => { enteredValidation = resolve; });
+  const pendingAdd = fencedBoard(jonActor, {
+    op: "add",
+    boardVersion: initBoard.boardVersion,
+    writerGeneration: 1,
+    item: { placementId: "p-stale-add", designId: "d-stale-add", label: "Stale Add", by: "Jon" },
+  });
+  await addEntered;
+  const r1 = await fencedBoard.restore(miraActor, { reason: "restore_during_add_validation" });
+  assert.equal(r1.writerGeneration, 2);
+  releaseValidation();
+
+  await assert.rejects(pendingAdd, err => err.code === "GENERATION_MISMATCH" && err.reauthRequired === true && err.writerGeneration === 2);
+  const afterAddRace = await fencedBoard(miraActor);
+  assert.equal(afterAddRace.writerGeneration, 2);
+  assert.equal(afterAddRace.cards.some(c => c.placementId === "p-stale-add"), false, "paused stale add must never appear after restore");
+
+  // 2b. Pause gen-2 `fork` inside validatePlacement (after forkDesign & preCommitGen), complete restore() without `items`, then resume.
+  pauseOnId = "p-stale-fork";
+  const forkValEntered = new Promise(resolve => { enteredValidation = resolve; });
+  const pendingFork = fencedBoard(jonActor, {
+    op: "fork",
+    boardVersion: afterAddRace.boardVersion,
+    writerGeneration: 2,
+    sourceId: "p-initial",
+    placementId: "p-stale-fork",
+  });
+  await forkValEntered;
+  const r2 = await fencedBoard.restore(miraActor, { reason: "restore_during_fork_validation" });
+  assert.equal(r2.writerGeneration, 3);
+  releaseValidation();
+
+  await assert.rejects(pendingFork, err => err.code === "GENERATION_MISMATCH" && err.reauthRequired === true && err.writerGeneration === 3);
+  assert.equal(forkedDrafts.size, 0, "orphaned forked draft must be cleaned up when validation-paused fork hits restore fence");
+  const afterForkRace = await fencedBoard(miraActor);
+  assert.equal(afterForkRace.cards.some(c => c.placementId === "p-stale-fork"), false);
+  pauseOnId = null;
+
+  // --- Finding 4: Upfront validation rejects invalid board.restore & comparison.restore with ZERO storage writes ---
+  const beforeInvalidRestore = await fencedBoard(miraActor);
+  const pInitialBefore = beforeInvalidRestore.cards.find(c => c.id === "p-initial");
+
+  // 4a. board.restore with valid `items` + invalid placement coord -> rejects before writing manifest or bumping generation.
+  await assert.rejects(
+    fencedBoard.restore(miraActor, {
+      items: [
+        { placementId: "p-initial", designId: "d-initial", label: "Should Not Persist", by: "Mira" },
+        { placementId: "p-extra", designId: "d-extra", label: "Extra", by: "Mira" },
+      ],
+      placements: [{ id: "p-initial", x: Number.NaN, y: 10 }],
+    }),
+    /Invalid position/,
+  );
+  // 4b. board.restore with valid `items` + valid `placements` + invalid `minGeneration: 0` -> zero writes.
+  await assert.rejects(
+    fencedBoard.restore(miraActor, {
+      items: [
+        { placementId: "p-initial", designId: "d-initial", label: "Should Not Persist 2", by: "Mira" },
+        { placementId: "p-extra", designId: "d-extra", label: "Extra", by: "Mira" },
+      ],
+      placements: [{ id: "p-initial", x: 555, y: 666 }],
+      minGeneration: 0,
+    }),
+    /Invalid generation/,
+  );
+  const afterInvalidBoardRestore = await fencedBoard(miraActor);
+  assert.equal(afterInvalidBoardRestore.writerGeneration, beforeInvalidRestore.writerGeneration);
+  assert.equal(afterInvalidBoardRestore.cards.length, 1);
+  assert.equal(afterInvalidBoardRestore.cards[0].label, pInitialBefore.label);
+  assert.equal(afterInvalidBoardRestore.cards[0].x, pInitialBefore.x);
+  assert.equal(afterInvalidBoardRestore.cards[0].y, pInitialBefore.y);
+
+  // 4c. comparison.restore with valid placements + invalid minGeneration: 0, or invalid coord -> zero writes.
+  const editor = canvas({
+    db,
+    storeId: "northline",
+    entryId: page.id,
+    blockKey: "northline-hero-primary",
+    coEditing: false,
+    actor: miraActor,
+  });
+  const view = await editor.open();
+  const baseTarget = {
+    design: view.resource,
+    base: view.base,
+    blockKey: view.blockKey,
+    blockType: view.blockType,
+    blockVersion: view.blockVersion,
+    field: "headline",
+    before: view.headline,
+  };
+  const optA = { id: "a", headline: "Option A", label: "Option A", by: "Mira", target: baseTarget };
+  const optB = { id: "b", headline: "Option B", label: "Option B", by: "Jon", target: baseTarget };
+  const optC = { id: "c", headline: "Option C", label: "Option C", by: "Mira", target: baseTarget };
+
+  const compClean = comparison({
+    db,
+    boardId: "validation-comp",
+    pair: { resource: view.resource, block: view.blockKey, base: view.base, options: [optA, optB] },
+  });
+  const movedComp = await compClean(miraActor, { id: "a", version: null, x: 42, y: 84 });
+  assert.equal(movedComp.conflict, false);
+
+  await assert.rejects(
+    compClean.restore(miraActor, {
+      placements: [{ id: "a", x: 999, y: 999 }],
+      minGeneration: 0,
+    }),
+    /Invalid generation/,
+  );
+  await assert.rejects(
+    compClean.restore(miraActor, {
+      placements: [
+        { id: "a", x: 777, y: 888 },
+        { id: "b", x: Number.POSITIVE_INFINITY, y: 10 },
+      ],
+    }),
+    /Invalid position/,
+  );
+  const compAfterInvalid = await compClean(miraActor);
+  assert.equal(compAfterInvalid.writerGeneration, 1);
+  assert.equal(compAfterInvalid.cards.find(c => c.id === "a").x, 42);
+  assert.equal(compAfterInvalid.cards.find(c => c.id === "a").y, 84);
+
+  // --- Finding 5: Coexisting legacy AB and AC comparisons restore AB's authoritative isolated row ---
+  const placementsRepo = new PluginStorageRepository(db, "dinkus-canvas", "placements", []);
+  const legacyScope = ["northline", page.id, view.resource.revision, view.blockKey];
+  const keyAB_A = JSON.stringify([...legacyScope, "a", "b", "a"]);
+  const keyAC_A = JSON.stringify([...legacyScope, "a", "c", "a"]);
+  await placementsRepo.put(keyAB_A, { x: 120, y: 80 });
+  await placementsRepo.put(keyAC_A, { x: 300, y: 200 });
+
+  const syncAB = comparison({
+    db,
+    pair: { resource: view.resource, block: view.blockKey, base: view.base, options: [optA, optB] },
+  });
+  const syncAC = comparison({
+    db,
+    pair: { resource: view.resource, block: view.blockKey, base: view.base, options: [optA, optC] },
+  });
+
+  // Move AB's card `a` from (120, 80) -> (180, 95).
+  const abInit = await syncAB(miraActor);
+  assert.equal(abInit.cards.find(c => c.id === "a").x, 120);
+  const abMoved = await syncAB(miraActor, {
+    id: "a",
+    version: abInit.cards.find(c => c.id === "a").version,
+    x: 180,
+    y: 95,
+  });
+  assert.equal(abMoved.conflict, false);
+  assert.equal(abMoved.cards.find(c => c.id === "a").x, 180);
+
+  // Restore AB's card `a` back to (120, 80) -> MUST update AB's authoritative isolated row and leave AC untouched!
+  const abRestored = await syncAB.restore(miraActor, {
+    placements: [{ id: "a", x: 120, y: 80 }],
+    reason: "restore_legacy_ab",
+  });
+  assert.equal(abRestored.writerGeneration, 2);
+
+  const abAfterRestore = await syncAB(miraActor);
+  assert.equal(abAfterRestore.writerGeneration, 2);
+  assert.equal(abAfterRestore.cards.find(c => c.id === "a").x, 120, "AB must read its restored coordinates from its authoritative legacy row");
+  assert.equal(abAfterRestore.cards.find(c => c.id === "a").y, 80);
+
+  const acAfterRestore = await syncAC(miraActor);
+  assert.equal(acAfterRestore.cards.find(c => c.id === "a").x, 300, "AC independent legacy layout must stay untouched");
+  assert.equal(acAfterRestore.cards.find(c => c.id === "a").y, 200);
 });

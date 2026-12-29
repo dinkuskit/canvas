@@ -171,6 +171,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   const waiting = [];
   let comparePairIds = new Set();
   let drag, busy, stopped, initialized, conflict, saved;
+  let boardWriterGeneration = null;
   let readOnly = Boolean(options.readOnly);
   let lastDragSentAt = 0;
   let remoteDragTimer = null;
@@ -802,6 +803,13 @@ export function mountBoard(root, sync, onPreview, options = {}) {
 
   function applyState(state, change) {
     if (stopped) return;
+    if (Number.isInteger(state?.writerGeneration) && state.writerGeneration >= 1) {
+      if (boardWriterGeneration !== null && state.writerGeneration !== boardWriterGeneration) {
+        wipeBoard(4412);
+        return;
+      }
+      boardWriterGeneration = state.writerGeneration;
+    }
     conflict ||= Boolean(state.conflict);
     if (state.role) readOnly = state.role === "viewer";
     if (drag || waiting.length) return;
@@ -1047,7 +1055,15 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     const node = event.target.closest("article");
     const panning = readOnly || viewport.panMode || viewport.spacePan || viewport.mode === "compare";
     const card = !panning && cards.find(item => nodes.get(item.id)?.node === node);
-    drag = { view: card && nodes.get(card.id), card, x: event.clientX, y: event.clientY, left: viewport.left, top: viewport.top };
+    drag = {
+      view: card && nodes.get(card.id),
+      card,
+      generation: boardWriterGeneration,
+      x: event.clientX,
+      y: event.clientY,
+      left: viewport.left,
+      top: viewport.top,
+    };
   };
   main.onpointermove = event => {
     if (!pointers.has(event.pointerId)) return;
@@ -1087,9 +1103,13 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       drag = { x: remaining.clientX, y: remaining.clientY, left: viewport.left, top: viewport.top };
       return;
     }
-    const { change } = drag;
+    const { change, generation } = drag;
     drag = null;
     if (change) {
+      if (generation !== null && boardWriterGeneration !== null && generation !== boardWriterGeneration) {
+        wipeBoard(4412);
+        return;
+      }
       live?.sendDragEnd(change.id, change.x, change.y);
       submit(change);
     }
@@ -1408,8 +1428,17 @@ export function createBoardTransportClient({
       onPollState(data);
     } catch (err) {
       if (state === "stopped" || state === "revoked") return;
-      if (err?.status === 401 || err?.status === 403 || err?.status === 409) {
-        revoke({ code: err.status === 409 ? "BOARD_SCOPE_MISMATCH" : "ACCESS_REVOKED", status: err.status });
+      if (err?.status === 401 || err?.status === 403 || err?.status === 409 || err?.status === 4412) {
+        const isGen = err?.code === "GENERATION_MISMATCH" || err?.status === 4412;
+        const code = isGen
+          ? "GENERATION_MISMATCH"
+          : (err.status === 409 ? "BOARD_SCOPE_MISMATCH" : "ACCESS_REVOKED");
+        revoke({
+          code,
+          status: isGen ? 4412 : err.status,
+          ...(isGen && { reauthRequired: true }),
+          ...(err?.writerGeneration !== undefined && { writerGeneration: err.writerGeneration }),
+        });
         return;
       }
       onError({ code: "POLL_ERROR", error: err });
@@ -1567,11 +1596,26 @@ export function createBoardTransportClient({
 // Fetch board state and hydrate preview documents for initial and newly added cards.
 export function connectBoard(endpoint, options = {}) {
   const documents = new Map();
-  let currentWriterGeneration = null;
+  let currentWriterGeneration = Number.isInteger(options.writerGeneration) && options.writerGeneration >= 1
+    ? options.writerGeneration
+    : null;
   const docKey = card => (card.revisionId ? `${card.id}@${card.revisionId}` : card.id);
+
+  function generationMismatchError(nextGen) {
+    return Object.assign(new Error("Board unavailable"), {
+      status: 409,
+      code: "GENERATION_MISMATCH",
+      reauthRequired: true,
+      writerGeneration: nextGen,
+      receivedGeneration: currentWriterGeneration,
+    });
+  }
 
   function noteGeneration(state) {
     if (Number.isInteger(state?.writerGeneration) && state.writerGeneration >= 1) {
+      if (currentWriterGeneration !== null && state.writerGeneration !== currentWriterGeneration) {
+        throw generationMismatchError(state.writerGeneration);
+      }
       currentWriterGeneration = state.writerGeneration;
     }
   }
@@ -1820,8 +1864,8 @@ export function connectBoard(endpoint, options = {}) {
     function runSnapshotHydration(baseState, gen) {
       void hydrateStateWithPreviews(baseState, gen, { preserveBuffers: true }).catch(err => {
         if (stopped || gen !== hydrationGen) return;
-        if (err?.status === 401 || err?.status === 403 || err?.status === 409) {
-          terminateAccess(err.status);
+        if (err?.status === 401 || err?.status === 403 || err?.status === 409 || err?.status === 4412) {
+          terminateAccess(err?.code === "GENERATION_MISMATCH" ? 4412 : err.status);
           return;
         }
         handlers.onDisconnected?.();
@@ -1864,8 +1908,8 @@ export function connectBoard(endpoint, options = {}) {
         emit(merged);
       } catch (err) {
         if (stopped) return;
-        if (err?.status === 401 || err?.status === 403 || err?.status === 409) {
-          terminateAccess(err.status);
+        if (err?.status === 401 || err?.status === 403 || err?.status === 409 || err?.status === 4412) {
+          terminateAccess(err?.code === "GENERATION_MISMATCH" ? 4412 : err.status);
         }
       } finally {
         metadataInFlight = false;
@@ -1895,7 +1939,12 @@ export function connectBoard(endpoint, options = {}) {
       poll: httpSync,
       pollIntervalMs: options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
       onSnapshot(frame) {
-        noteGeneration(frame);
+        try {
+          noteGeneration(frame);
+        } catch {
+          terminateAccess(4412);
+          return;
+        }
         if (hydrationRetryTimer !== null) {
           clearTimeout(hydrationRetryTimer);
           hydrationRetryTimer = null;
@@ -1932,7 +1981,12 @@ export function connectBoard(endpoint, options = {}) {
         }
       },
       onReplay(frame) {
-        noteGeneration(frame);
+        try {
+          noteGeneration(frame);
+        } catch {
+          terminateAccess(4412);
+          return;
+        }
         if (hydrating || !latestState) {
           if (frame.people) bufferedPeople = frame.people;
           if (Array.isArray(frame.activeActorIds)) bufferedActiveActorIds = frame.activeActorIds;
