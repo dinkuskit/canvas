@@ -115,7 +115,7 @@ function matchesWhere(value, where) {
   return true;
 }
 
-function makeCollection({ ignoreWhere = false, maxPageSize = 100, onGetVersioned, onCompareAndDelete } = {}) {
+function makeCollection({ ignoreWhere = false, maxPageSize = 100, onGetVersioned, onCompareAndSet, onCompareAndDelete } = {}) {
   const rows = new Map();
   let revSeq = 0;
 
@@ -138,6 +138,10 @@ function makeCollection({ ignoreWhere = false, maxPageSize = 100, onGetVersioned
       return rows.has(id) ? structuredClone(rows.get(id)) : null;
     },
     async compareAndSet(id, expectedRevision, data) {
+      if (onCompareAndSet) {
+        const override = await onCompareAndSet(id, expectedRevision, data, rows);
+        if (override !== undefined) return override;
+      }
       const current = rows.get(id);
       if ((current?.revision ?? null) !== expectedRevision) return { applied: false };
       const next = { value: structuredClone(data), revision: `rev-${++revSeq}` };
@@ -179,7 +183,7 @@ function makeCollection({ ignoreWhere = false, maxPageSize = 100, onGetVersioned
   };
 }
 
-function makeKv() {
+function makeKv({ onCompareAndSet } = {}) {
   const entries = new Map();
   let revSeq = 0;
   return {
@@ -201,16 +205,23 @@ function makeKv() {
       if ((current?.revision ?? null) !== expectedRevision) return { applied: false };
       const next = { value: structuredClone(value), revision: `kv-${++revSeq}` };
       entries.set(key, next);
+      if (onCompareAndSet) await onCompareAndSet(key, value, next, entries);
       return { applied: true, revision: next.revision };
+    },
+    async compareAndDelete(key, expectedRevision) {
+      const current = entries.get(key);
+      if (!current || current.revision !== expectedRevision) return { applied: false };
+      entries.delete(key);
+      return { applied: true };
     },
   };
 }
 
-function makeFullContext({ boardUrl = "https://board.example/open", sharesOpts, proposalsOpts } = {}) {
+function makeFullContext({ boardUrl = "https://board.example/open", sharesOpts, proposalsOpts, kvOpts } = {}) {
   const scheduled = [];
   const shares = makeCollection(sharesOpts);
   const proposals = makeCollection(proposalsOpts);
-  const kv = makeKv();
+  const kv = makeKv(kvOpts);
   const noopAsync = async () => null;
   const ctx = {
     plugin: { id: "dinkus-canvas", version: "0.1.0" },
@@ -741,4 +752,347 @@ test("board_open with 60 designs across 30 and 60 distinct pages stays <= 27 cal
   );
   assert.equal(pagedRes.calls, 4, "1 share.get + 3 proposals.query pages = 4 calls");
   assert.equal(pagedRes.result.proposals.length, 250);
+});
+
+test("in-progress active_share claim blocks concurrent overwrite until row exists, reclaims stale leases, and releases on failure", async () => {
+  const draft = {
+    entryId: "home",
+    baseRevision: "rev-1",
+    fields: { title: "Home", layout: [] },
+  };
+  const shareSubmitA = editorPanelRoute({
+    type: "form_submit",
+    action_id: "share",
+    values: { target: "title", variant: "Headline A" },
+    draft,
+  });
+  const shareSubmitB = editorPanelRoute({
+    type: "form_submit",
+    action_id: "share",
+    values: { target: "title", variant: "Headline B" },
+    draft,
+  });
+
+  // 1. Deterministic pause: request A claims active_share and pauses before inserting its shares row.
+  let resolveClaimed;
+  const aClaimed = new Promise(resolve => { resolveClaimed = resolve; });
+  let releaseInsert;
+  const allowInsert = new Promise(resolve => { releaseInsert = resolve; });
+  let pausedOnce = false;
+
+  const paused = makeFullContext({
+    sharesOpts: {
+      onCompareAndSet: async (_id, expectedRevision) => {
+        if (expectedRevision === null && !pausedOnce) {
+          pausedOnce = true;
+          resolveClaimed();
+          await allowInsert;
+        }
+      },
+    },
+  });
+
+  const promiseA = withOuterBridgeSpy(paused.ctx, { label: "in-progress-claim-a" }, metered =>
+    plugin.routes["editor/panel"].handler(shareSubmitA, metered),
+  );
+  await aClaimed;
+
+  const claimSnapshot = structuredClone(paused.kv.entries.get("active_share"));
+  assert.ok(claimSnapshot, "request A must hold active_share claim before inserting row");
+  assert.equal(claimSnapshot.value.state, "pending");
+  assert.equal(paused.shares.rows.size, 0, "request A has not inserted shares row yet");
+
+  // While A is paused between KV claim and share insert, request B arrives.
+  const resB = await withOuterBridgeSpy(paused.ctx, { label: "in-progress-claim-b" }, metered =>
+    plugin.routes["editor/panel"].handler(shareSubmitB, metered),
+  );
+  assert.ok(resB.calls <= DEFAULT_CEILING);
+  assert.equal(resB.result.toast?.type, "error");
+  assert.match(resB.result.toast?.message ?? "", /try again/i);
+  assert.deepEqual(
+    paused.kv.entries.get("active_share"),
+    claimSnapshot,
+    "request B must not overwrite request A's active in-progress claim",
+  );
+  assert.equal(paused.shares.rows.size, 0, "request B must not create a competing live board");
+
+  // Resume request A: it inserts its shares row and promotes the claim to active.
+  releaseInsert();
+  const resA = await promiseA;
+  assert.ok(resA.calls <= DEFAULT_CEILING);
+  assert.equal(resA.result.toast?.type, "success");
+  assert.equal(paused.shares.rows.size, 1, "exactly 1 live board must exist");
+  assert.equal(paused.shares.rows.has(claimSnapshot.value.shareId), true);
+  assert.equal(paused.kv.entries.get("active_share")?.value?.state, "active");
+
+  // Retrying request B after A finishes reuses A's single live board.
+  const retryB = await withOuterBridgeSpy(paused.ctx, { label: "in-progress-claim-b-retry" }, metered =>
+    plugin.routes["editor/panel"].handler(shareSubmitB, metered),
+  );
+  assert.ok(retryB.calls <= DEFAULT_CEILING);
+  assert.equal(retryB.result.toast?.type, "success");
+  assert.equal(paused.shares.rows.size, 1);
+  assert.equal(paused.shares.rows.get(claimSnapshot.value.shareId).value.designs.length, 2);
+
+  // Stopping sharing on the active board and immediately re-sharing (<30s) works without lockout.
+  const designsAfterRetry = paused.shares.rows.get(claimSnapshot.value.shareId).value.designs;
+  for (const design of designsAfterRetry) {
+    const unshareRes = await withOuterBridgeSpy(paused.ctx, { label: "unshare-before-reshare" }, metered =>
+      plugin.routes["editor/panel"].handler(editorPanelRoute({
+        type: "block_action",
+        action_id: "unshare",
+        value: `${claimSnapshot.value.shareId}:${design.designId}`,
+        draft,
+      }), metered),
+    );
+    assert.equal(unshareRes.result.toast?.type, "success");
+  }
+  assert.equal(paused.shares.rows.size, 0);
+  const reshareRes = await withOuterBridgeSpy(paused.ctx, { label: "immediate-reshare" }, metered =>
+    plugin.routes["editor/panel"].handler(shareSubmitA, metered),
+  );
+  assert.ok(reshareRes.calls <= DEFAULT_CEILING);
+  assert.equal(reshareRes.result.toast?.type, "success");
+  assert.equal(paused.shares.rows.size, 1, "unshare + immediate re-share must succeed");
+
+  // 2. Stale/abandoned in-progress claim (>30s old, missing row) is reclaimed cleanly.
+  const stale = makeFullContext();
+  const staleNow = Date.now();
+  await stale.kv.set("active_share", {
+    shareId: crypto.randomUUID(),
+    expiresAt: new Date(staleNow + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    claimedAt: new Date(staleNow - 31_000).toISOString(),
+    leaseUntil: new Date(staleNow - 1_000).toISOString(),
+    state: "pending",
+  });
+  const reclaimedRes = await withOuterBridgeSpy(stale.ctx, { label: "reclaim-stale-claim" }, metered =>
+    plugin.routes["editor/panel"].handler(shareSubmitA, metered),
+  );
+  assert.ok(reclaimedRes.calls <= DEFAULT_CEILING);
+  assert.equal(reclaimedRes.result.toast?.type, "success");
+  assert.equal(stale.shares.rows.size, 1);
+  assert.equal(stale.kv.entries.get("active_share")?.value?.state, "active");
+
+  // 3. Create failure releases the pending claim immediately so the next request succeeds without waiting.
+  let failCreateOnce = true;
+  const releaseOnFail = makeFullContext({
+    sharesOpts: {
+      onCompareAndSet: async (_id, expectedRevision) => {
+        if (expectedRevision === null && failCreateOnce) {
+          failCreateOnce = false;
+          return { applied: false };
+        }
+      },
+    },
+  });
+  const failedCreate = await withOuterBridgeSpy(releaseOnFail.ctx, { label: "create-fail-release" }, metered =>
+    plugin.routes["editor/panel"].handler(shareSubmitA, metered),
+  );
+  assert.ok(failedCreate.calls <= DEFAULT_CEILING);
+  assert.equal(failedCreate.result.toast?.type, "error");
+  assert.equal(releaseOnFail.kv.entries.has("active_share"), false, "pending claim must be released on create failure");
+  const afterRelease = await withOuterBridgeSpy(releaseOnFail.ctx, { label: "after-release-succeeds" }, metered =>
+    plugin.routes["editor/panel"].handler(shareSubmitB, metered),
+  );
+  assert.ok(afterRelease.calls <= DEFAULT_CEILING);
+  assert.equal(afterRelease.result.toast?.type, "success");
+  assert.equal(releaseOnFail.shares.rows.size, 1);
+});
+
+test("removeSharedDesign retries transient concurrent edits within budget and surfaces unresolved conflicts without false stopped toast", async () => {
+  const nowMs = Date.now();
+  const createdAt = new Date(nowMs - 10_000).toISOString();
+  const expiresAt = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const draft = {
+    entryId: "home",
+    baseRevision: "rev-1",
+    fields: { title: "Home", layout: [] },
+  };
+  const makeDesign = (id, pageId, text) => ({
+    placementId: `plc_${id}`,
+    designId: id,
+    pageId,
+    pageTitle: `Page ${pageId}`,
+    route: `/${pageId}`,
+    revisionId: `rev_${id}`,
+    target: { field: "title" },
+    label: "Page title",
+    before: text,
+    text,
+    limit: 160,
+    by: "Pat",
+    createdAt,
+  });
+
+  // 1. Transient concurrent edit during compareAndDelete: another editor adds design-2 right before attempt 1.
+  // Bounded retry re-reads, removes design-1 via compareAndSet, and preserves design-2.
+  const shareId1 = crypto.randomUUID();
+  let injectedDeleteConflict = false;
+  const retryDelete = makeFullContext({
+    sharesOpts: {
+      onCompareAndDelete: async (id, _expectedRev, rows) => {
+        if (id === shareId1 && !injectedDeleteConflict) {
+          injectedDeleteConflict = true;
+          const current = rows.get(id);
+          const updated = structuredClone(current.value);
+          updated.designs.push(makeDesign("dsn_concurrent", "about", "Concurrent About Headline"));
+          rows.set(id, { value: updated, revision: "rev-concurrent-edit-1" });
+        }
+      },
+    },
+  });
+  const d1 = makeDesign("dsn_home", "home", "Home Headline");
+  retryDelete.shares.seed(shareId1, {
+    v: 2,
+    entryId: "home",
+    target: d1.target,
+    label: d1.label,
+    text: d1.text,
+    limit: d1.limit,
+    sharedBy: "Pat",
+    createdAt,
+    expiresAt,
+    primaryDesignId: d1.designId,
+    designs: [d1],
+  });
+
+  const retryDeleteRes = await withOuterBridgeSpy(retryDelete.ctx, { label: "unshare-bounded-retry-delete" }, metered =>
+    plugin.routes["editor/panel"].handler(editorPanelRoute({
+      type: "block_action",
+      action_id: "unshare",
+      value: `${shareId1}:dsn_home`,
+      draft,
+    }), metered),
+  );
+  assert.equal(injectedDeleteConflict, true);
+  assert.ok(retryDeleteRes.calls <= DEFAULT_CEILING);
+  assert.equal(retryDeleteRes.result.toast?.type, "success");
+  assert.match(retryDeleteRes.result.toast?.message ?? "", /Sharing stopped/);
+  assert.deepEqual(
+    retryDelete.shares.rows.get(shareId1)?.value?.designs.map(d => d.designId),
+    ["dsn_concurrent"],
+    "bounded retry must remove target design while preserving concurrently added design",
+  );
+
+  // 2. Transient concurrent edit during compareAndSet (multi-design share): attempt 1 conflicts, attempt 2 succeeds.
+  const shareId2 = crypto.randomUUID();
+  let injectedSetConflict = false;
+  const retrySet = makeFullContext({
+    sharesOpts: {
+      onCompareAndSet: async (id, _expectedRev, _data, rows) => {
+        if (id === shareId2 && !injectedSetConflict) {
+          injectedSetConflict = true;
+          const current = rows.get(id);
+          const updated = structuredClone(current.value);
+          updated.designs.push(makeDesign("dsn_third", "pricing", "Pricing Headline"));
+          rows.set(id, { value: updated, revision: "rev-concurrent-edit-2" });
+        }
+      },
+    },
+  });
+  const d2a = makeDesign("dsn_home_2", "home", "Home 2");
+  const d2b = makeDesign("dsn_about_2", "about", "About 2");
+  retrySet.shares.seed(shareId2, {
+    v: 2,
+    entryId: "home",
+    target: d2a.target,
+    label: d2a.label,
+    text: d2a.text,
+    limit: d2a.limit,
+    sharedBy: "Pat",
+    createdAt,
+    expiresAt,
+    primaryDesignId: d2a.designId,
+    designs: [d2a, d2b],
+  });
+
+  const retrySetRes = await withOuterBridgeSpy(retrySet.ctx, { label: "unshare-bounded-retry-set" }, metered =>
+    plugin.routes["editor/panel"].handler(editorPanelRoute({
+      type: "block_action",
+      action_id: "unshare",
+      value: `${shareId2}:dsn_home_2`,
+      draft,
+    }), metered),
+  );
+  assert.equal(injectedSetConflict, true);
+  assert.ok(retrySetRes.calls <= DEFAULT_CEILING);
+  assert.equal(retrySetRes.result.toast?.type, "success");
+  assert.match(retrySetRes.result.toast?.message ?? "", /Sharing stopped/);
+  assert.deepEqual(
+    retrySet.shares.rows.get(shareId2)?.value?.designs.map(d => d.designId),
+    ["dsn_about_2", "dsn_third"],
+  );
+
+  // 3. Unresolved concurrent conflict across all bounded attempts: never report "Sharing stopped".
+  const shareId3 = crypto.randomUUID();
+  let conflictBumps = 0;
+  const unresolved = makeFullContext({
+    sharesOpts: {
+      onCompareAndDelete: async (id, _expectedRev, rows) => {
+        if (id === shareId3) {
+          conflictBumps += 1;
+          const current = rows.get(id);
+          rows.set(id, { value: structuredClone(current.value), revision: `rev-bump-${conflictBumps}` });
+        }
+      },
+    },
+  });
+  const d3 = makeDesign("dsn_stuck", "home", "Still Shared Headline");
+  unresolved.shares.seed(shareId3, {
+    v: 2,
+    entryId: "home",
+    target: d3.target,
+    label: d3.label,
+    text: d3.text,
+    limit: d3.limit,
+    sharedBy: "Pat",
+    createdAt,
+    expiresAt,
+    primaryDesignId: d3.designId,
+    designs: [d3],
+  });
+
+  const unresolvedPanel = await withOuterBridgeSpy(unresolved.ctx, { label: "unshare-unresolved-panel" }, metered =>
+    plugin.routes["editor/panel"].handler(editorPanelRoute({
+      type: "block_action",
+      action_id: "unshare",
+      value: `${shareId3}:dsn_stuck`,
+      draft,
+    }), metered),
+  );
+  assert.equal(conflictBumps, 3, "must stop after bounded 3 retry attempts");
+  assert.ok(unresolvedPanel.calls <= DEFAULT_CEILING);
+  assert.equal(unresolvedPanel.result.toast?.type, "error");
+  assert.doesNotMatch(unresolvedPanel.result.toast?.message ?? "", /Sharing stopped/i);
+  assert.match(unresolvedPanel.result.toast?.message ?? "", /try again/i);
+  assert.equal(unresolved.shares.rows.has(shareId3), true, "design remains shared after unresolved conflict");
+  assert.equal(
+    unresolvedPanel.result.blocks.some(b => b.type === "actions" && b.elements.some(e => e.action_id === "unshare")),
+    true,
+    "panel must keep Stop sharing action visible while design remains shared",
+  );
+
+  // Overview route also surfaces actionable retry error instead of false "Sharing stopped".
+  const unresolvedOverview = await withOuterBridgeSpy(unresolved.ctx, { label: "unshare-unresolved-overview" }, metered =>
+    plugin.routes.admin.handler({
+      input: { type: "block_action", action_id: "unshare", value: `${shareId3}:dsn_stuck` },
+    }, metered),
+  );
+  assert.ok(unresolvedOverview.calls <= DEFAULT_CEILING);
+  assert.equal(unresolvedOverview.result.toast?.type, "error");
+  assert.doesNotMatch(unresolvedOverview.result.toast?.message ?? "", /Sharing stopped/i);
+  assert.match(unresolvedOverview.result.toast?.message ?? "", /try again/i);
+
+  // 4. Already-removed share still reports stopped in editorPanel.
+  const alreadyGone = await withOuterBridgeSpy(unresolved.ctx, { label: "unshare-already-removed" }, metered =>
+    plugin.routes["editor/panel"].handler(editorPanelRoute({
+      type: "block_action",
+      action_id: "unshare",
+      value: `${crypto.randomUUID()}:dsn_missing`,
+      draft,
+    }), metered),
+  );
+  assert.ok(alreadyGone.calls <= DEFAULT_CEILING);
+  assert.equal(alreadyGone.result.toast?.type, "success");
+  assert.match(alreadyGone.result.toast?.message ?? "", /Sharing stopped/);
 });

@@ -57,7 +57,9 @@ const MAX_DESIGNS = 60;
 const SHARE_PAGE_LIMIT = 100;
 const SHARE_MAX_SCAN_PAGES = 5;
 const PANEL_TAIL_RESERVE = 3;
-const SHARE_WRITE_RESERVE = 3;
+const SHARE_WRITE_RESERVE = 6;
+const IN_PROGRESS_CLAIM_TTL_MS = 30_000;
+const UNSHARE_MAX_ATTEMPTS = 3;
 const CLEANUP_TASK = "canvas-share-cleanup";
 const CLEANUP_SCHEDULE = "0 * * * *";
 const CLEANUP_CURSOR_KEY = "share_cleanup_cursor";
@@ -65,6 +67,27 @@ const ACTIVE_SHARE_KEY = "active_share";
 const CRON_SWEEP_CALL_LIMIT = 27;
 const CRON_QUERY_PAGE_LIMIT = 12;
 const BOARD_DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/dinkuskit/canvas/tree/main/worker";
+
+interface ActiveShareLock {
+  shareId: string;
+  expiresAt: string;
+  claimedAt?: string;
+  leaseUntil?: string;
+  state?: "pending" | "active";
+}
+
+function isActiveInProgressClaim(lock: ActiveShareLock, now: number): boolean {
+  if (lock.state === "active") return false;
+  if (typeof lock.leaseUntil === "string") {
+    const leaseUntil = Date.parse(lock.leaseUntil);
+    if (Number.isFinite(leaseUntil)) return leaseUntil > now;
+  }
+  if (typeof lock.claimedAt === "string") {
+    const claimedAt = Date.parse(lock.claimedAt);
+    if (Number.isFinite(claimedAt)) return now - claimedAt < IN_PROGRESS_CLAIM_TTL_MS;
+  }
+  return false;
+}
 
 // Storage values are typed by the collection's declared shape.
 const proposals = (ctx: PluginContext) => ctx.storage.proposals!;
@@ -299,29 +322,90 @@ async function upsertSharedDesign(
     by: input.by,
     createdAt,
   };
+  let claimRevision: string | undefined;
+  let claimLeaseUntilMs: number | undefined;
   if (ctx.kv) {
-    const lock = await ctx.kv.getVersioned<{ shareId: string; expiresAt: string }>(ACTIVE_SHARE_KEY);
+    const lock = await ctx.kv.getVersioned<ActiveShareLock>(ACTIVE_SHARE_KEY);
     if (lock?.value && Date.parse(lock.value.expiresAt) > now) {
       const existing = await shares(ctx).get(lock.value.shareId) as Share | null;
       if (existing && Date.parse(existing.expiresAt) > now) {
         return addDesignToShare(ctx, lock.value.shareId, input, now);
       }
+      if (isActiveInProgressClaim(lock.value, now)) {
+        return { error: "SHARE_CONFLICT" };
+      }
     }
-    const claimed = await ctx.kv.compareAndSet(ACTIVE_SHARE_KEY, lock?.revision ?? null, { shareId, expiresAt });
+    const leaseUntilMs = now + IN_PROGRESS_CLAIM_TTL_MS;
+    const claimed = await ctx.kv.compareAndSet(ACTIVE_SHARE_KEY, lock?.revision ?? null, {
+      shareId,
+      expiresAt,
+      claimedAt: createdAt,
+      leaseUntil: new Date(leaseUntilMs).toISOString(),
+      state: "pending",
+    } satisfies ActiveShareLock);
     if (!claimed.applied) {
-      const winner = await ctx.kv.get<{ shareId: string; expiresAt: string }>(ACTIVE_SHARE_KEY);
+      const winner = await ctx.kv.get<ActiveShareLock>(ACTIVE_SHARE_KEY);
       if (winner && Date.parse(winner.expiresAt) > now) {
         return addDesignToShare(ctx, winner.shareId, input, now);
       }
       return { error: "SHARE_CONFLICT" };
     }
+    claimRevision = claimed.revision;
+    claimLeaseUntilMs = leaseUntilMs;
   }
-  const created = await shares(ctx).compareAndSet(
-    shareId,
-    null,
-    shareRecord([first], input.by, createdAt, expiresAt),
-  );
-  return created.applied ? { shareId, design: first } : { error: "SHARE_CONFLICT" };
+
+  const releaseClaim = async (keepPanelReserve: boolean): Promise<void> => {
+    if (!ctx.kv || !claimRevision) return;
+    const needed = keepPanelReserve ? 1 + PANEL_TAIL_RESERVE : 1;
+    if (!gate.canAfford(needed)) return;
+    try {
+      if (typeof ctx.kv.compareAndDelete === "function") {
+        await ctx.kv.compareAndDelete(ACTIVE_SHARE_KEY, claimRevision);
+      } else {
+        await ctx.kv.compareAndSet(ACTIVE_SHARE_KEY, claimRevision, {
+          shareId,
+          expiresAt: new Date(0).toISOString(),
+          state: "active",
+        } satisfies ActiveShareLock);
+      }
+    } catch {
+      // Best-effort release; lease expiry bounds any leaked claim.
+    }
+  };
+
+  if (claimLeaseUntilMs !== undefined && Date.now() >= claimLeaseUntilMs) {
+    await releaseClaim(true);
+    return { error: "SHARE_CONFLICT" };
+  }
+
+  let created: { applied: boolean; revision?: string };
+  try {
+    created = await shares(ctx).compareAndSet(
+      shareId,
+      null,
+      shareRecord([first], input.by, createdAt, expiresAt),
+    );
+  } catch (error) {
+    await releaseClaim(false);
+    throw error;
+  }
+  if (!created.applied) {
+    await releaseClaim(true);
+    return { error: "SHARE_CONFLICT" };
+  }
+  if (ctx.kv && claimRevision && gate.canAfford(1 + PANEL_TAIL_RESERVE)) {
+    try {
+      await ctx.kv.compareAndSet(ACTIVE_SHARE_KEY, claimRevision, {
+        shareId,
+        expiresAt,
+        claimedAt: createdAt,
+        state: "active",
+      } satisfies ActiveShareLock);
+    } catch {
+      // Share row already exists; readers check the row before consulting claim state.
+    }
+  }
+  return { shareId, design: first };
 }
 
 function parseUnshareValue(value: string): { shareId: string; designId?: string } {
@@ -330,38 +414,51 @@ function parseUnshareValue(value: string): { shareId: string; designId?: string 
   return { shareId: value.slice(0, sep), designId: value.slice(sep + 1) || undefined };
 }
 
-async function removeSharedDesign(ctx: PluginContext, value: string, restrictPageId?: string): Promise<boolean> {
+type RemoveSharedDesignResult = "removed" | "not_found" | "conflict";
+
+async function removeSharedDesign(
+  ctx: PluginContext,
+  gate: BudgetGate,
+  value: string,
+  restrictPageId?: string,
+): Promise<RemoveSharedDesignResult> {
   const { shareId, designId } = parseUnshareValue(value);
-  const row = await shares(ctx).getVersioned(shareId) as { value: Share; revision: string } | null;
-  if (!row) return false;
-  const share = row.value;
-  const current = designsOf(shareId, share);
-  const primaryDesignId = share.primaryDesignId ?? current[0]!.designId;
-  if (!designId) {
-    if (!restrictPageId) {
-      return (await shares(ctx).compareAndDelete(shareId, row.revision)).applied;
+  for (let attempt = 0; attempt < UNSHARE_MAX_ATTEMPTS; attempt += 1) {
+    if (!gate.canAfford(2 + PANEL_TAIL_RESERVE)) return "conflict";
+    const row = await shares(ctx).getVersioned(shareId) as { value: Share; revision: string } | null;
+    if (!row) return "not_found";
+    const share = row.value;
+    const current = designsOf(shareId, share);
+    const primaryDesignId = share.primaryDesignId ?? current[0]!.designId;
+    if (!designId) {
+      if (!restrictPageId) {
+        if ((await shares(ctx).compareAndDelete(shareId, row.revision)).applied) return "removed";
+        continue;
+      }
+      const remaining = current.filter(d => d.pageId !== restrictPageId);
+      if (remaining.length === current.length) return "not_found";
+      const res = !remaining.length
+        ? await shares(ctx).compareAndDelete(shareId, row.revision)
+        : await shares(ctx).compareAndSet(
+          shareId,
+          row.revision,
+          shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt, primaryDesignId),
+        );
+      if (res.applied) return "removed";
+      continue;
     }
-    const remaining = current.filter(d => d.pageId !== restrictPageId);
-    if (remaining.length === current.length) return false;
-    if (!remaining.length) {
-      return (await shares(ctx).compareAndDelete(shareId, row.revision)).applied;
-    }
-    return (await shares(ctx).compareAndSet(
-      shareId,
-      row.revision,
-      shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt, primaryDesignId),
-    )).applied;
+    const remaining = current.filter(d => !(d.designId === designId && (!restrictPageId || d.pageId === restrictPageId)));
+    if (remaining.length === current.length) return "not_found";
+    const res = !remaining.length
+      ? await shares(ctx).compareAndDelete(shareId, row.revision)
+      : await shares(ctx).compareAndSet(
+        shareId,
+        row.revision,
+        shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt, primaryDesignId),
+      );
+    if (res.applied) return "removed";
   }
-  const remaining = current.filter(d => !(d.designId === designId && (!restrictPageId || d.pageId === restrictPageId)));
-  if (remaining.length === current.length) return false;
-  if (!remaining.length) {
-    return (await shares(ctx).compareAndDelete(shareId, row.revision)).applied;
-  }
-  return (await shares(ctx).compareAndSet(
-    shareId,
-    row.revision,
-    shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt, primaryDesignId),
-  )).applied;
+  return "conflict";
 }
 
 async function propose(ctx: PluginContext, proposal: Omit<Proposal, "status" | "createdAt">) {
@@ -561,7 +658,10 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext, gat
   if (input.action_id === "compose") return composer(ctx, gate, draft, route);
   if (typeof input.value !== "string") return again();
   if (input.action_id === "unshare") {
-    await removeSharedDesign(ctx, input.value, entry.id);
+    const outcome = await removeSharedDesign(ctx, gate, input.value, entry.id);
+    if (outcome === "conflict") {
+      return again("Board sharing changed while stopping. Try again.", "error");
+    }
     return again("Sharing stopped. The page has not changed.");
   }
 
@@ -619,9 +719,14 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext, gat
 async function overview(route: SandboxedRouteContext, ctx: PluginContext, gate: BudgetGate): Promise<BlockResponse> {
   const parsed = interactionInput.safeParse(route.input);
   const input = parsed.success ? parsed.data : undefined;
-  let stopped = false;
+  let toast: Toast | undefined;
   if (input?.type === "block_action" && input.action_id === "unshare" && typeof input.value === "string") {
-    stopped = await removeSharedDesign(ctx, input.value);
+    const outcome = await removeSharedDesign(ctx, gate, input.value);
+    if (outcome === "removed") {
+      toast = { message: "Sharing stopped.", type: "success" };
+    } else if (outcome === "conflict") {
+      toast = { message: "Board sharing changed while stopping. Try again.", type: "error" };
+    }
   }
   const blocks: Block[] = [{ type: "header", text: "Canvas" }];
   const { items } = await proposals(ctx).query({ orderBy: { createdAt: "desc" }, limit: 50 });
@@ -673,7 +778,7 @@ async function overview(route: SandboxedRouteContext, ctx: PluginContext, gate: 
       );
     }
   }
-  return { blocks, ...(stopped && { toast: { message: "Sharing stopped.", type: "success" } }) };
+  return { blocks, ...(toast && { toast }) };
 }
 
 const shareId = z.string().uuid();
