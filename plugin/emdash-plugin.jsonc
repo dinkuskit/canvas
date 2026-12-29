@@ -19,8 +19,8 @@
   "capabilities": ["admin.editor-draft:read", "admin.editor-draft:patch"],
   "allowedHosts": [],
   "storage": {
-    "proposals": { "indexes": ["entryId", "status", "createdAt"] },
-    "shares": { "indexes": ["entryId", "createdAt"] }
+    "proposals": { "indexes": ["entryId", "status", "createdAt", "source"] },
+    "shares": { "indexes": ["entryId", "createdAt", "expiresAt"] }
   },
   "admin": {
     "settingsSchema": {
