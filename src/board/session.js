@@ -4,6 +4,7 @@ import { canvas } from "../index.js";
 import { fieldLimit, isLegacy, matchesTarget, optionText } from "../hero.js";
 
 const MAX_PLACEMENTS = 200;
+const MAX_FORK_REBASE_ATTEMPTS = 8;
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const BOARD_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const PLACEMENT_ID_RE = /^[A-Za-z0-9_:-]{1,128}$/;
@@ -307,6 +308,7 @@ export function board({
   items = [],
   resolveAccess,
   forkDesign,
+  discardFork,
   validatePlacement,
   now = Date.now,
 }) {
@@ -329,13 +331,111 @@ export function board({
   const positions = new PluginStorageRepository(db, "dinkus-canvas", "placements", []);
   const present = new Map();
 
-  function nextSlotFor(placements) {
-    let maxSlot = -1;
-    for (let i = 0; i < placements.length; i++) {
-      const slot = Number.isInteger(placements[i].slot) ? placements[i].slot : i;
-      if (slot > maxSlot) maxSlot = slot;
+  async function partitionPlacements(list) {
+    const live = [];
+    const tombstoned = [];
+    for (let i = 0; i < list.length; i++) {
+      const raw = list[i];
+      const slotted = Number.isInteger(raw.slot) && raw.slot >= 0 ? raw : { ...raw, slot: i };
+      const pos = await positions.getVersioned(boardStorageKey(resolvedBoardId, slotted.placementId));
+      if (pos?.value.removed) tombstoned.push(slotted);
+      else live.push(slotted);
     }
-    return maxSlot + 1;
+    return { live, tombstoned };
+  }
+
+  function nextSlotFor(livePlacements) {
+    const usedSlots = new Set();
+    for (let i = 0; i < livePlacements.length; i++) {
+      const slot = Number.isInteger(livePlacements[i].slot) && livePlacements[i].slot >= 0
+        ? livePlacements[i].slot
+        : i;
+      usedSlots.add(slot);
+    }
+    let candidate = 0;
+    while (usedSlots.has(candidate)) candidate++;
+    return candidate;
+  }
+
+  function buildManifest(list) {
+    return {
+      v: 2,
+      boardId,
+      storeId,
+      ...(projectId !== undefined && { projectId }),
+      placements: list,
+    };
+  }
+
+  async function saveInitialPosition(placementId, change) {
+    if (change.x !== undefined && change.y !== undefined) {
+      await positions.compareAndSet(
+        boardStorageKey(resolvedBoardId, placementId),
+        null,
+        { x: change.x, y: change.y },
+      );
+    }
+  }
+
+  function buildForkedItem(source, forked, user, newId, labelOverride, slot) {
+    if (!forked || typeof forked.designId !== "string" || !BOARD_ID_RE.test(forked.designId) ||
+        forked.designId === source.designId) {
+      throw new Error("Invalid fork");
+    }
+    const nextRevision = forked.revisionId ?? (forked.resource ? forked.resource.revision : undefined);
+    const { slot: _slot, resource: _sourceResource, ...forkBase } = source;
+    return normalizePlacement({
+      ...forkBase,
+      id: newId,
+      placementId: newId,
+      designId: forked.designId,
+      revisionId: nextRevision,
+      label: labelOverride ?? forked.label ?? `${source.label} (Fork)`,
+      by: forked.by ?? user.name ?? source.by,
+      previewKey: forked.previewKey ?? forked.designId,
+      ...(forked.resource !== undefined && { resource: forked.resource }),
+      forkedFrom: {
+        placementId: source.placementId,
+        designId: source.designId,
+        revisionId: source.revisionId ?? null,
+      },
+    }, storeId, slot);
+  }
+
+  function cloneCleanupPayload(forked) {
+    const plain = Object.fromEntries(
+      Object.entries(forked).filter(([, value]) => typeof value !== "function"),
+    );
+    try {
+      return structuredClone(plain);
+    } catch {
+      return plain;
+    }
+  }
+
+  async function cleanupForkedDraft(forked, source, user, placementId, reason) {
+    const hooks = [];
+    if (typeof forked?.cleanup === "function") hooks.push(() => forked.cleanup({ reason }));
+    if (typeof forked?.discard === "function") hooks.push(() => forked.discard({ reason }));
+    if (typeof discardFork === "function") {
+      hooks.push(() => discardFork({
+        forked: cloneCleanupPayload(forked),
+        source: structuredClone(source),
+        user,
+        db,
+        placementId,
+        reason,
+      }));
+    }
+    let firstError = null;
+    for (const run of hooks) {
+      try {
+        await run();
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    if (firstError !== null) throw firstError;
   }
 
   async function sync(member, change) {
@@ -357,152 +457,167 @@ export function board({
     if (change?.op) {
       const { op } = change;
       if (op === "add") {
-        if (placements.length >= MAX_PLACEMENTS) throw new Error("Invalid change");
-        const nextItem = normalizePlacement(change.item, storeId, nextSlotFor(placements));
-        if (change.x !== undefined || change.y !== undefined) {
-          if (![change.x, change.y].every(validCoord)) throw new Error("Invalid position");
-        }
-        const existingPos = await positions.getVersioned(boardStorageKey(resolvedBoardId, nextItem.placementId));
-        if (placements.some(p => p.placementId === nextItem.placementId) || existingPos?.value.removed) {
-          throw new Error("Duplicate placement");
-        }
-        if (typeof validatePlacement === "function") await validatePlacement(nextItem);
-        const nextManifest = {
-          v: 2,
-          boardId,
-          storeId,
-          ...(projectId !== undefined && { projectId }),
-          placements: [...placements, nextItem],
-        };
-        const applied = change.boardVersion === boardVersion &&
-          (await manifests.compareAndSet(manifestKey, boardVersion, nextManifest)).applied;
-        if (applied) {
-          if (change.x !== undefined && change.y !== undefined) {
-            await positions.compareAndSet(
-              boardStorageKey(resolvedBoardId, nextItem.placementId),
-              null,
-              { x: change.x, y: change.y },
-            );
-          }
-        } else {
-          conflict = true;
-        }
-        manifestRow = await manifests.getVersioned(manifestKey);
-        placements = manifestRow ? manifestRow.value.placements : initialPlacements;
-        boardVersion = manifestRow?.revision ?? null;
-      } else if (op === "reorder") {
-        const { order } = change;
-        const activeIds = [];
-        const tombstoned = [];
-        const slotted = placements.map((p, idx) => (
-          Number.isInteger(p.slot) && p.slot >= 0 ? p : { ...p, slot: idx }
-        ));
-        for (const p of slotted) {
-          const pos = await positions.getVersioned(boardStorageKey(resolvedBoardId, p.placementId));
-          if (pos?.value.removed) tombstoned.push(p);
-          else activeIds.push(p.placementId);
-        }
-        const allIds = slotted.map(p => p.placementId);
-        const matchesAll = Array.isArray(order) && order.length === allIds.length &&
-          new Set(order).size === allIds.length && order.every(id => allIds.includes(id));
-        const matchesActive = Array.isArray(order) && order.length === activeIds.length &&
-          new Set(order).size === activeIds.length && order.every(id => activeIds.includes(id));
-        if (!matchesAll && !matchesActive) {
-          throw new Error("Invalid order");
-        }
-        const byId = new Map(slotted.map(p => [p.placementId, p]));
-        const nextPlacements = matchesAll
-          ? order.map(id => byId.get(id))
-          : [...order.map(id => byId.get(id)), ...tombstoned];
-        const nextManifest = {
-          v: 2,
-          boardId,
-          storeId,
-          ...(projectId !== undefined && { projectId }),
-          placements: nextPlacements,
-        };
-        const applied = change.boardVersion === boardVersion &&
-          (await manifests.compareAndSet(manifestKey, boardVersion, nextManifest)).applied;
-        if (!applied) conflict = true;
-        manifestRow = await manifests.getVersioned(manifestKey);
-        placements = manifestRow ? manifestRow.value.placements : initialPlacements;
-        boardVersion = manifestRow?.revision ?? null;
-      } else if (op === "duplicate" || op === "fork") {
-        if (placements.length >= MAX_PLACEMENTS) throw new Error("Invalid change");
-        if (op === "fork" && typeof forkDesign !== "function") {
-          throw new Error("Fork unsupported");
-        }
-        const source = placements.find(p => p.placementId === change.sourceId);
-        if (!source) throw new Error("Unknown placement");
-        const sourcePos = await positions.getVersioned(boardStorageKey(resolvedBoardId, source.placementId));
-        if (sourcePos?.value.removed) throw new Error("Unknown placement");
-        const newId = change.placementId;
-        if (!validId(newId, PLACEMENT_ID_RE)) throw new Error("Invalid placement");
-        const newPos = await positions.getVersioned(boardStorageKey(resolvedBoardId, newId));
-        if (placements.some(p => p.placementId === newId) || newPos?.value.removed) {
-          throw new Error("Duplicate placement");
-        }
+        const nextItemBase = normalizePlacement(change.item, storeId, 0);
         if (change.x !== undefined || change.y !== undefined) {
           if (![change.x, change.y].every(validCoord)) throw new Error("Invalid position");
         }
         if (change.boardVersion !== boardVersion) {
           conflict = true;
         } else {
-          let nextItem;
-          const nextSlot = nextSlotFor(placements);
+          const { live } = await partitionPlacements(placements);
+          if (live.length >= MAX_PLACEMENTS) throw new Error("Invalid change");
+          const slot = Number.isInteger(change.item?.slot) && change.item.slot >= 0
+            ? change.item.slot
+            : nextSlotFor(live);
+          const nextItem = { ...nextItemBase, slot };
+          const existingPos = await positions.getVersioned(boardStorageKey(resolvedBoardId, nextItem.placementId));
+          if (placements.some(p => p.placementId === nextItem.placementId) || existingPos?.value.removed) {
+            throw new Error("Duplicate placement");
+          }
+          if (typeof validatePlacement === "function") await validatePlacement(nextItem);
+          const applied = (await manifests.compareAndSet(
+            manifestKey,
+            boardVersion,
+            buildManifest([...live, nextItem]),
+          )).applied;
+          if (applied) {
+            await saveInitialPosition(nextItem.placementId, change);
+          } else {
+            conflict = true;
+          }
+        }
+        manifestRow = await manifests.getVersioned(manifestKey);
+        placements = manifestRow ? manifestRow.value.placements : initialPlacements;
+        boardVersion = manifestRow?.revision ?? null;
+      } else if (op === "reorder") {
+        const { order } = change;
+        if (!Array.isArray(order) || order.some(id => !validId(id, PLACEMENT_ID_RE)) ||
+            new Set(order).size !== order.length) {
+          throw new Error("Invalid order");
+        }
+        if (change.boardVersion !== boardVersion) {
+          conflict = true;
+        } else {
+          const { live, tombstoned } = await partitionPlacements(placements);
+          const allIdSet = new Set([...live, ...tombstoned].map(p => p.placementId));
+          const orderSet = new Set(order);
+          if (!order.every(id => allIdSet.has(id)) || !live.every(p => orderSet.has(p.placementId))) {
+            throw new Error("Invalid order");
+          }
+          const byId = new Map(live.map(p => [p.placementId, p]));
+          const nextPlacements = order.filter(id => byId.has(id)).map(id => byId.get(id));
+          const applied = (await manifests.compareAndSet(
+            manifestKey,
+            boardVersion,
+            buildManifest(nextPlacements),
+          )).applied;
+          if (!applied) conflict = true;
+        }
+        manifestRow = await manifests.getVersioned(manifestKey);
+        placements = manifestRow ? manifestRow.value.placements : initialPlacements;
+        boardVersion = manifestRow?.revision ?? null;
+      } else if (op === "duplicate" || op === "fork") {
+        if (op === "fork" && typeof forkDesign !== "function") {
+          throw new Error("Fork unsupported");
+        }
+        if (!validId(change.sourceId, PLACEMENT_ID_RE)) throw new Error("Unknown placement");
+        const newId = change.placementId;
+        if (!validId(newId, PLACEMENT_ID_RE)) throw new Error("Invalid placement");
+        if (!validOptionalText(change.label, 160)) throw new Error("Invalid placement");
+        if (change.x !== undefined || change.y !== undefined) {
+          if (![change.x, change.y].every(validCoord)) throw new Error("Invalid position");
+        }
+        if (change.boardVersion !== boardVersion) {
+          conflict = true;
+        } else {
+          const { live } = await partitionPlacements(placements);
+          if (live.length >= MAX_PLACEMENTS) throw new Error("Invalid change");
+          const source = live.find(p => p.placementId === change.sourceId);
+          if (!source) throw new Error("Unknown placement");
+          const newPos = await positions.getVersioned(boardStorageKey(resolvedBoardId, newId));
+          if (placements.some(p => p.placementId === newId) || newPos?.value.removed) {
+            throw new Error("Duplicate placement");
+          }
           if (op === "duplicate") {
             const { forkedFrom: _drop, slot: _slot, ...copyBase } = source;
-            nextItem = normalizePlacement({
+            const nextItem = normalizePlacement({
               ...copyBase,
               id: newId,
               placementId: newId,
               previewKey: source.previewKey ?? source.placementId,
               label: change.label ?? source.label,
-            }, storeId, nextSlot);
+            }, storeId, nextSlotFor(live));
+            if (typeof validatePlacement === "function") await validatePlacement(nextItem);
+            const applied = (await manifests.compareAndSet(
+              manifestKey,
+              boardVersion,
+              buildManifest([...live, nextItem]),
+            )).applied;
+            if (applied) {
+              await saveInitialPosition(nextItem.placementId, change);
+            } else {
+              conflict = true;
+            }
           } else {
             const forked = await forkDesign({ source: structuredClone(source), user, db, placementId: newId });
-            if (!forked || typeof forked.designId !== "string" || !BOARD_ID_RE.test(forked.designId) ||
-                forked.designId === source.designId) {
-              throw new Error("Invalid fork");
+            let cleaned = false;
+            let committed = false;
+            const cleanupOnce = async reason => {
+              if (cleaned || committed || !forked || typeof forked !== "object") return;
+              cleaned = true;
+              await cleanupForkedDraft(forked, source, user, newId, reason);
+            };
+            try {
+              let candidateItem = buildForkedItem(source, forked, user, newId, change.label, nextSlotFor(live));
+              if (typeof validatePlacement === "function") await validatePlacement(candidateItem);
+              let applied = (await manifests.compareAndSet(
+                manifestKey,
+                boardVersion,
+                buildManifest([...live, candidateItem]),
+              )).applied;
+
+              if (!applied) {
+                for (let attempt = 0; attempt < MAX_FORK_REBASE_ATTEMPTS; attempt++) {
+                  const latestRow = await manifests.getVersioned(manifestKey);
+                  const latestPlacements = latestRow ? latestRow.value.placements : initialPlacements;
+                  const latestVersion = latestRow?.revision ?? null;
+                  const { live: latestLive } = await partitionPlacements(latestPlacements);
+                  const latestSource = latestLive.find(p => p.placementId === source.placementId);
+                  const newPlacementPos = await positions.getVersioned(boardStorageKey(resolvedBoardId, newId));
+                  const canRebase =
+                    latestLive.length < MAX_PLACEMENTS &&
+                    latestSource &&
+                    latestSource.designId === source.designId &&
+                    (latestSource.revisionId ?? undefined) === (source.revisionId ?? undefined) &&
+                    !latestPlacements.some(p => p.placementId === newId) &&
+                    !newPlacementPos?.value.removed;
+                  if (!canRebase) break;
+                  candidateItem = { ...candidateItem, slot: nextSlotFor(latestLive) };
+                  if (typeof validatePlacement === "function") await validatePlacement(candidateItem);
+                  applied = (await manifests.compareAndSet(
+                    manifestKey,
+                    latestVersion,
+                    buildManifest([...latestLive, candidateItem]),
+                  )).applied;
+                  if (applied) break;
+                }
+              }
+
+              if (applied) {
+                committed = true;
+                await saveInitialPosition(candidateItem.placementId, change);
+              } else {
+                await cleanupOnce("conflict");
+                conflict = true;
+              }
+            } catch (error) {
+              try {
+                await cleanupOnce("error");
+              } catch {
+                // Preserve the validation or storage failure that aborted the fork.
+              }
+              throw error;
             }
-            const nextRevision = forked.revisionId ?? (forked.resource ? forked.resource.revision : undefined);
-            const { slot: _slot, resource: _sourceResource, ...forkBase } = source;
-            nextItem = normalizePlacement({
-              ...forkBase,
-              id: newId,
-              placementId: newId,
-              designId: forked.designId,
-              revisionId: nextRevision,
-              label: change.label ?? forked.label ?? `${source.label} (Fork)`,
-              by: forked.by ?? user.name ?? source.by,
-              previewKey: forked.previewKey ?? forked.designId,
-              ...(forked.resource !== undefined && { resource: forked.resource }),
-              forkedFrom: {
-                placementId: source.placementId,
-                designId: source.designId,
-                revisionId: source.revisionId ?? null,
-              },
-            }, storeId, nextSlot);
-          }
-          if (typeof validatePlacement === "function") await validatePlacement(nextItem);
-          const nextManifest = {
-            v: 2,
-            boardId,
-            storeId,
-            ...(projectId !== undefined && { projectId }),
-            placements: [...placements, nextItem],
-          };
-          const applied = (await manifests.compareAndSet(manifestKey, boardVersion, nextManifest)).applied;
-          if (applied) {
-            if (change.x !== undefined && change.y !== undefined) {
-              await positions.compareAndSet(
-                boardStorageKey(resolvedBoardId, nextItem.placementId),
-                null,
-                { x: change.x, y: change.y },
-              );
-            }
-          } else {
-            conflict = true;
           }
         }
         manifestRow = await manifests.getVersioned(manifestKey);
@@ -512,7 +627,14 @@ export function board({
         throw new Error("Invalid change");
       }
     } else if (change) {
-      if (!placements.some(p => p.placementId === change.id)) throw new Error("Unknown placement");
+      if (!placements.some(p => p.placementId === change.id)) {
+        const removedPos = await positions.getVersioned(boardStorageKey(resolvedBoardId, change.id));
+        if (!removedPos?.value.removed) throw new Error("Unknown placement");
+        if (change.remove !== true && ![change.x, change.y].every(validCoord)) {
+          throw new Error("Invalid position");
+        }
+        conflict = true;
+      }
     }
 
     const cards = [];

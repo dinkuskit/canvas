@@ -35,7 +35,10 @@ function makePreviewLookup(previews, initialItems = []) {
 // comparison boards (0..N options) and multi-page infinite storefront boards.
 // Only the host has access to Designs, renderers and proposal records.
 export function boardHost(options) {
-  const { origin, db, pair, member, previews, boardId, projectId, storeId, title, items, resolveAccess, forkDesign } = options;
+  const {
+    origin, db, pair, member, previews, boardId, projectId, storeId, title, items,
+    resolveAccess, forkDesign, discardFork,
+  } = options;
   if (pair !== undefined) {
     const sync = comparison({ db, pair, projectId, boardId });
     const preview = makePreviewLookup(previews, Array.isArray(pair.options) ? pair.options : []);
@@ -55,7 +58,7 @@ export function boardHost(options) {
     }
   };
   const sync = board({
-    db, storeId, boardId, projectId, title, items, resolveAccess, forkDesign, validatePlacement,
+    db, storeId, boardId, projectId, title, items, resolveAccess, forkDesign, discardFork, validatePlacement,
   });
   const active = { sync, member, preview, allowMutations: true, allowFork: typeof forkDesign === "function" };
   const handle = transport(origin, () => active);
