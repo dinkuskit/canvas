@@ -1,5 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Kysely } from "kysely";
+import { createDialect } from "emdash/db/sqlite";
 import { PluginStorageRepository } from "emdash";
 import { board, boardStorageKey, comparison } from "../src/board/session.js";
 import { boardHost, projectBoard } from "../src/board/host.js";
@@ -797,4 +802,628 @@ test("review regressions: isolated coexisting legacy pairs, unsupported/unrender
   const resourceBackedCard = (await resourceBackedRes.json()).cards[0];
   assert.equal(resourceBackedCard.designId, "design-home-v9");
   assert.ok(resourceBackedCard.preview.includes("<h1>Resource Backed Home</h1>"));
+});
+
+test("tombstone compaction frees board slots across >200 lifetime cards while preserving cap and concurrency invariants", async t => {
+  const { db, user } = await store(t);
+  const mira = () => ({ ...user, name: "Mira" });
+  const jon = () => ({ ...user, id: "other-editor", name: "Jon" });
+
+  // Start with 200 live placements at capacity
+  const initialItems = Array.from({ length: 200 }, (_, i) => ({
+    placementId: `card-${i}`,
+    designId: `design-${i}`,
+    label: `Card ${i}`,
+    by: "Mira",
+  }));
+  const session = board({
+    db,
+    storeId: "demo",
+    boardId: "compaction-board",
+    items: initialItems,
+    forkDesign: async ({ source }) => ({ designId: `${source.designId}-fork` }),
+  });
+
+  let state = await session(mira);
+  assert.equal(state.cards.length, 200);
+
+  // Adding 201st live card is rejected when all 200 are live
+  await assert.rejects(
+    session(mira, {
+      op: "add",
+      boardVersion: state.boardVersion,
+      item: { placementId: "card-overflow", designId: "design-overflow", label: "Overflow", by: "Mira" },
+    }),
+    /Invalid change/,
+  );
+
+  // Remove 60 cards (total lifetime placements will exceed 200 once replacements are added)
+  for (let i = 0; i < 60; i++) {
+    const target = state.cards.find(c => c.placementId === `card-${i}`);
+    const removed = await session(mira, { id: target.placementId, version: target.version, remove: true });
+    assert.equal(removed.conflict, false);
+    state = removed;
+  }
+  assert.equal(state.cards.length, 140);
+
+  // Add 60 new cards (card-200 .. card-259 -> 260 lifetime placements on this board)
+  for (let i = 200; i < 260; i++) {
+    const added = await session(mira, {
+      op: "add",
+      boardVersion: state.boardVersion,
+      item: { placementId: `card-${i}`, designId: `design-${i}`, label: `Card ${i}`, by: "Mira" },
+    });
+    assert.equal(added.conflict, false);
+    state = added;
+  }
+  assert.equal(state.cards.length, 200);
+
+  // Manifest in storage is compacted to <= 200 entries (no tombstones lingering in manifest)
+  const boardsRepo = new PluginStorageRepository(db, "dinkus-canvas", "boards", []);
+  const manifestRow = await boardsRepo.getVersioned(JSON.stringify(session.boardId));
+  assert.equal(manifestRow.value.placements.length, 200);
+  assert.equal(manifestRow.value.placements.some(p => p.placementId === "card-0"), false);
+
+  // New additions reuse freed grid slots without overlapping existing live cards
+  const liveCoords = new Set(state.cards.map(c => `${c.x},${c.y}`));
+  assert.equal(liveCoords.size, 200);
+
+  // Live 200-card cap is still enforced after compaction
+  await assert.rejects(
+    session(mira, {
+      op: "add",
+      boardVersion: state.boardVersion,
+      item: { placementId: "card-260", designId: "design-260", label: "Card 260", by: "Mira" },
+    }),
+    /Invalid change/,
+  );
+
+  // Compacted tombstones cannot be resurrected by stale moves or re-added
+  const staleAfterCompaction = await session(jon, { id: "card-0", version: null, x: 5, y: 5 });
+  assert.equal(staleAfterCompaction.conflict, true);
+  assert.equal(staleAfterCompaction.cards.some(c => c.placementId === "card-0"), false);
+
+  const staleRemoveAfterCompaction = await session(jon, { id: "card-0", version: null, remove: true });
+  assert.equal(staleRemoveAfterCompaction.conflict, true);
+
+  // Remove one card and verify re-adding the same tombstoned placementId is still rejected
+  const c60 = state.cards.find(c => c.placementId === "card-60");
+  state = await session(mira, { id: "card-60", version: c60.version, remove: true });
+  await assert.rejects(
+    session(mira, {
+      op: "add",
+      boardVersion: state.boardVersion,
+      item: { placementId: "card-60", designId: "design-reuse", label: "Reuse", by: "Mira" },
+    }),
+    /Duplicate placement/,
+  );
+
+  // Forking into the 200th live slot also compacts tombstones cleanly
+  const forkedIntoFreedSlot = await session(mira, {
+    op: "fork",
+    boardVersion: state.boardVersion,
+    sourceId: "card-61",
+    placementId: "card-fork-200",
+  });
+  assert.equal(forkedIntoFreedSlot.conflict, false);
+  assert.equal(forkedIntoFreedSlot.cards.length, 200);
+  state = forkedIntoFreedSlot;
+  const cFork200 = state.cards.find(c => c.placementId === "card-fork-200");
+  state = await session(mira, { id: cFork200.placementId, version: cFork200.version, remove: true });
+
+  // Concurrent writers racing to fill the 1 freed slot (199 live + 1 tombstoned -> 1 wins, 1 conflicts)
+  const slotRace = await Promise.all([
+    session(mira, {
+      op: "add",
+      boardVersion: state.boardVersion,
+      item: { placementId: "card-race-a", designId: "design-race-a", label: "Race A", by: "Mira" },
+    }),
+    session(jon, {
+      op: "add",
+      boardVersion: state.boardVersion,
+      item: { placementId: "card-race-b", designId: "design-race-b", label: "Race B", by: "Jon" },
+    }),
+  ]);
+  assert.equal(slotRace.filter(r => !r.conflict).length, 1);
+  assert.equal(slotRace.filter(r => r.conflict).length, 1);
+  const raceWinner = slotRace.find(r => !r.conflict);
+  assert.equal(raceWinner.cards.length, 200);
+
+  // Reorder with concurrent removal compacts tombstones out of the manifest cleanly
+  const reorderBoard = board({
+    db,
+    storeId: "demo",
+    boardId: "reorder-compact",
+    items: [
+      { placementId: "r1", designId: "d1", label: "R1", by: "Mira" },
+      { placementId: "r2", designId: "d2", label: "R2", by: "Mira" },
+      { placementId: "r3", designId: "d3", label: "R3", by: "Mira" },
+      { placementId: "r4", designId: "d4", label: "R4", by: "Mira" },
+    ],
+  });
+  let rState = await reorderBoard(mira);
+  const r1 = rState.cards.find(c => c.placementId === "r1");
+  const r2 = rState.cards.find(c => c.placementId === "r2");
+  await reorderBoard(mira, { id: r1.placementId, version: r1.version, remove: true });
+  rState = await reorderBoard(mira, { id: r2.placementId, version: r2.version, remove: true });
+  // Client that observed r1's removal (3-card view [r2, r3, r4]) reorders after r2 is also removed
+  const reordered = await reorderBoard(jon, {
+    op: "reorder",
+    boardVersion: rState.boardVersion,
+    order: ["r4", "r2", "r3"],
+  });
+  assert.equal(reordered.conflict, false);
+  assert.deepEqual(reordered.cards.map(c => c.placementId), ["r4", "r3"]);
+  const reorderManifest = await boardsRepo.getVersioned(JSON.stringify(reorderBoard.boardId));
+  assert.deepEqual(reorderManifest.value.placements.map(p => p.placementId), ["r4", "r3"]);
+
+  // Stale boardVersion on add at capacity returns conflict: true instead of 400 Invalid change
+  const staleCapAdd = await session(jon, {
+    op: "add",
+    boardVersion: "stale-board-version",
+    item: { placementId: "card-stale-cap", designId: "design-stale-cap", label: "Stale Cap", by: "Jon" },
+  });
+  assert.equal(staleCapAdd.conflict, true);
+  assert.equal(staleCapAdd.cards.length, 200);
+});
+
+test("fork CAS conflict, rebase, validation failure, and discard cleanup leave zero orphaned drafts", async t => {
+  const { db, user } = await store(t);
+  const mira = () => ({ ...user, name: "Mira" });
+  const jon = () => ({ ...user, id: "other-editor", name: "Jon" });
+
+  // 1. Rebase succeeds on non-conflicting concurrent structural edits while forkDesign is in flight,
+  //    and un-rebaseable conflicts (duplicate placementId, removed source, MAX_PLACEMENTS) clean up drafts.
+  const drafts = new Map();
+  let seq = 0;
+  let releaseFork = null;
+  let forkStarted = null;
+
+  const session = board({
+    db,
+    storeId: "demo",
+    boardId: "fork-cas-board",
+    items: [
+      { placementId: "p-src", designId: "d-src", revisionId: "rev-1", label: "Source", by: "Mira" },
+      { placementId: "p-other", designId: "d-other", revisionId: "rev-1", label: "Other", by: "Jon" },
+    ],
+    forkDesign: async ({ source, placementId }) => {
+      seq++;
+      const designId = `${source.designId}-fork-${seq}`;
+      drafts.set(designId, { designId, placementId, sourceId: source.placementId });
+      if (placementId === "p-rebased" && releaseFork === null) {
+        const wait = new Promise(resolve => {
+          releaseFork = resolve;
+        });
+        forkStarted?.();
+        await wait;
+      }
+      return {
+        designId,
+        revisionId: `rev-fork-${seq}`,
+        cleanup: () => {
+          drafts.delete(designId);
+        },
+      };
+    },
+  });
+
+  // (a) Stale boardVersion before forkDesign runs: forkDesign is never called, 0 drafts created
+  const init = await session(mira);
+  const staleFork = await session(mira, {
+    op: "fork",
+    boardVersion: "stale-version",
+    sourceId: "p-src",
+    placementId: "p-stale",
+  });
+  assert.equal(staleFork.conflict, true);
+  assert.equal(seq, 0);
+  assert.equal(drafts.size, 0);
+
+  // (b) In-flight fork rebases cleanly when another writer commits an unrelated add while forkDesign awaits
+  const enteredFork = new Promise(resolve => {
+    forkStarted = resolve;
+  });
+  const pendingFork = session(mira, {
+    op: "fork",
+    boardVersion: init.boardVersion,
+    sourceId: "p-src",
+    placementId: "p-rebased",
+  });
+  await enteredFork;
+  const concurrentAdd = await session(jon, {
+    op: "add",
+    boardVersion: init.boardVersion,
+    item: { placementId: "p-concurrent", designId: "d-concurrent", label: "Concurrent", by: "Jon" },
+  });
+  assert.equal(concurrentAdd.conflict, false);
+  releaseFork();
+  const rebasedResult = await pendingFork;
+  assert.equal(rebasedResult.conflict, false);
+  assert.equal(rebasedResult.cards.some(c => c.placementId === "p-concurrent"), true);
+  const rebasedCard = rebasedResult.cards.find(c => c.placementId === "p-rebased");
+  assert.ok(rebasedCard);
+  assert.equal(drafts.size, 1);
+  assert.equal(drafts.has(rebasedCard.designId), true);
+  // Rebased fork gets a distinct default grid slot that doesn't overlap p-concurrent
+  const concurrentCard = rebasedResult.cards.find(c => c.placementId === "p-concurrent");
+  assert.notDeepEqual({ x: rebasedCard.x, y: rebasedCard.y }, { x: concurrentCard.x, y: concurrentCard.y });
+
+  // (c) Concurrent forks targeting the SAME placementId: 1 wins, 1 cleans up its orphaned draft
+  const beforeSameIdRace = await session(mira);
+  const sameIdRace = await Promise.all([
+    session(mira, { op: "fork", boardVersion: beforeSameIdRace.boardVersion, sourceId: "p-src", placementId: "p-race" }),
+    session(jon, { op: "fork", boardVersion: beforeSameIdRace.boardVersion, sourceId: "p-src", placementId: "p-race" }),
+  ]);
+  assert.equal(sameIdRace.filter(r => !r.conflict).length, 1);
+  assert.equal(sameIdRace.filter(r => r.conflict).length, 1);
+  const winningFork = sameIdRace.find(r => !r.conflict).cards.find(c => c.placementId === "p-race");
+  assert.equal(drafts.size, 2);
+  assert.equal(drafts.has(winningFork.designId), true);
+
+  // (d) Concurrent forks targeting DIFFERENT placementIds at the same boardVersion both rebase and succeed
+  const beforeParallelForks = await session(mira);
+  const parallelForks = await Promise.all([
+    session(mira, { op: "fork", boardVersion: beforeParallelForks.boardVersion, sourceId: "p-src", placementId: "p-par-1" }),
+    session(jon, { op: "fork", boardVersion: beforeParallelForks.boardVersion, sourceId: "p-src", placementId: "p-par-2" }),
+  ]);
+  assert.equal(parallelForks.every(r => !r.conflict), true);
+  const latestAfterPar = await session(mira);
+  assert.equal(latestAfterPar.cards.some(c => c.placementId === "p-par-1"), true);
+  assert.equal(latestAfterPar.cards.some(c => c.placementId === "p-par-2"), true);
+  assert.equal(drafts.size, 4);
+
+  // (e) Fork racing against source removal + compaction cleans up and returns conflict
+  let releaseRemovedSourceFork = null;
+  let removedSourceForkEntered = null;
+  const srcDrafts = new Map();
+  let srcForkSeq = 0;
+  const srcSession = board({
+    db,
+    storeId: "demo",
+    boardId: "fork-removed-source",
+    items: [
+      { placementId: "s1", designId: "ds1", label: "S1", by: "Mira" },
+      { placementId: "s2", designId: "ds2", label: "S2", by: "Jon" },
+    ],
+    forkDesign: async ({ source }) => {
+      srcForkSeq++;
+      const designId = `${source.designId}-f-${srcForkSeq}`;
+      srcDrafts.set(designId, { designId });
+      await new Promise(resolve => {
+        releaseRemovedSourceFork = resolve;
+        removedSourceForkEntered?.();
+      });
+      return { designId };
+    },
+    discardFork: ({ forked }) => {
+      srcDrafts.delete(forked.designId);
+    },
+  });
+  const srcInit = await srcSession(mira);
+  const srcEntered = new Promise(resolve => {
+    removedSourceForkEntered = resolve;
+  });
+  const pendingSrcFork = srcSession(mira, {
+    op: "fork",
+    boardVersion: srcInit.boardVersion,
+    sourceId: "s1",
+    placementId: "s1-fork",
+  });
+  await srcEntered;
+  const s1Card = srcInit.cards.find(c => c.placementId === "s1");
+  await srcSession(jon, { id: "s1", version: s1Card.version, remove: true });
+  await srcSession(jon, {
+    op: "add",
+    boardVersion: srcInit.boardVersion,
+    item: { placementId: "s3", designId: "ds3", label: "S3", by: "Jon" },
+  });
+  releaseRemovedSourceFork();
+  const srcForkRes = await pendingSrcFork;
+  assert.equal(srcForkRes.conflict, true);
+  assert.equal(srcForkRes.cards.some(c => c.placementId === "s1-fork"), false);
+  assert.equal(srcDrafts.size, 0);
+
+  // (f) Fork racing against MAX_PLACEMENTS saturation cleans up and returns conflict
+  let releaseCapFork = null;
+  let capForkEntered = null;
+  const capDrafts = new Map();
+  let capSeq = 0;
+  const capSession = board({
+    db,
+    storeId: "demo",
+    boardId: "fork-cap-race",
+    items: Array.from({ length: 199 }, (_, i) => ({
+      placementId: `c-${i}`,
+      designId: `dc-${i}`,
+      label: `C ${i}`,
+      by: "Mira",
+    })),
+    forkDesign: async ({ source }) => {
+      capSeq++;
+      const designId = `${source.designId}-cap-${capSeq}`;
+      capDrafts.set(designId, { designId });
+      await new Promise(resolve => {
+        releaseCapFork = resolve;
+        capForkEntered?.();
+      });
+      return { designId };
+    },
+    discardFork: ({ forked }) => {
+      capDrafts.delete(forked.designId);
+    },
+  });
+  const capInit = await capSession(mira);
+  const capEntered = new Promise(resolve => {
+    capForkEntered = resolve;
+  });
+  const pendingCapFork = capSession(mira, {
+    op: "fork",
+    boardVersion: capInit.boardVersion,
+    sourceId: "c-0",
+    placementId: "c-fork",
+  });
+  await capEntered;
+  const capAdd = await capSession(jon, {
+    op: "add",
+    boardVersion: capInit.boardVersion,
+    item: { placementId: "c-199", designId: "dc-199", label: "C 199", by: "Jon" },
+  });
+  assert.equal(capAdd.conflict, false);
+  releaseCapFork();
+  const capForkRes = await pendingCapFork;
+  assert.equal(capForkRes.conflict, true);
+  assert.equal(capForkRes.cards.length, 200);
+  assert.equal(capDrafts.size, 0);
+
+  // (g) boardHost validation failure (missing preview) or storage failure cleans up via discardFork
+  const origin = "https://board.example";
+  const hostDrafts = new Map();
+  const host = boardHost({
+    origin,
+    db,
+    storeId: "demo",
+    boardId: "host-fork-cleanup",
+    items: [{ placementId: "h1", designId: "dh1", label: "Home", by: "Mira" }],
+    previews: { dh1: "<h1>Home</h1>", "dh1-good": "<h1>Good Fork</h1>" },
+    forkDesign: ({ placementId }) => {
+      const designId = placementId === "h-good" ? "dh1-good" : "dh1-missing-preview";
+      hostDrafts.set(designId, { designId });
+      return { designId };
+    },
+    discardFork: ({ forked }) => {
+      hostDrafts.delete(forked.designId);
+    },
+    member: () => mira(),
+  });
+  const post = change => host(new Request(origin + "/board", {
+    method: "POST",
+    headers: { origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ includePreviews: true, change }),
+  }));
+  const hostInit = await (await post()).json();
+  const badForkRes = await post({
+    op: "fork",
+    boardVersion: hostInit.boardVersion,
+    sourceId: "h1",
+    placementId: "h-bad",
+  });
+  assert.equal(badForkRes.status, 400);
+  assert.equal(hostDrafts.size, 0);
+
+  // Retrying after cleanup succeeds cleanly with the winning fork
+  const goodForkRes = await post({
+    op: "fork",
+    boardVersion: hostInit.boardVersion,
+    sourceId: "h1",
+    placementId: "h-good",
+  });
+  assert.equal(goodForkRes.status, 200);
+  const goodState = await goodForkRes.json();
+  assert.equal(goodState.conflict, false);
+  assert.equal(goodState.cards.some(c => c.placementId === "h-good"), true);
+  assert.deepEqual([...hostDrafts.keys()], ["dh1-good"]);
+
+  // (h) Invalid fork return (same designId as source) also triggers cleanup without leaving orphans
+  const sameDesignDrafts = new Set();
+  const badReturnBoard = board({
+    db,
+    storeId: "demo",
+    boardId: "bad-return-fork",
+    items: [{ placementId: "b1", designId: "db1", label: "B1", by: "Mira" }],
+    forkDesign: () => {
+      sameDesignDrafts.add("temp-draft");
+      return {
+        designId: "db1",
+        cleanup: () => sameDesignDrafts.delete("temp-draft"),
+      };
+    },
+  });
+  const badRetInit = await badReturnBoard(mira);
+  await assert.rejects(
+    badReturnBoard(mira, { op: "fork", boardVersion: badRetInit.boardVersion, sourceId: "b1", placementId: "b2" }),
+    /Invalid fork/,
+  );
+  assert.equal(sameDesignDrafts.size, 0);
+
+  // (i) Stale boardVersion on fork with colliding placementId or compacted-removed source returns conflict: true (not 400),
+  //     and blank change.label rejects before calling forkDesign.
+  let staticCheckForkCalls = 0;
+  const staleCheckBoard = board({
+    db,
+    storeId: "demo",
+    boardId: "stale-check-fork",
+    items: [
+      { placementId: "f1", designId: "df1", label: "F1", by: "Mira" },
+      { placementId: "f2", designId: "df2", label: "F2", by: "Jon" },
+    ],
+    forkDesign: () => {
+      staticCheckForkCalls++;
+      return { designId: `df-fork-${staticCheckForkCalls}` };
+    },
+  });
+  const scInit = await staleCheckBoard(mira);
+  await assert.rejects(
+    staleCheckBoard(mira, {
+      op: "fork",
+      boardVersion: scInit.boardVersion,
+      sourceId: "f1",
+      placementId: "f-blank",
+      label: "   ",
+    }),
+    /Invalid placement/,
+  );
+  assert.equal(staticCheckForkCalls, 0);
+
+  const f2Card = scInit.cards.find(c => c.placementId === "f2");
+  await staleCheckBoard(jon, { id: "f2", version: f2Card.version, remove: true });
+  const scAfterAdd = await staleCheckBoard(jon, {
+    op: "add",
+    boardVersion: scInit.boardVersion,
+    item: { placementId: "f3", designId: "df3", label: "F3", by: "Jon" },
+  });
+  assert.equal(scAfterAdd.conflict, false);
+  // Stale boardVersion targeting f3 (already taken) or f2 (removed & compacted) returns conflict: true without calling forkDesign
+  const staleSameId = await staleCheckBoard(mira, {
+    op: "fork",
+    boardVersion: scInit.boardVersion,
+    sourceId: "f1",
+    placementId: "f3",
+  });
+  assert.equal(staleSameId.conflict, true);
+  const staleRemovedSrc = await staleCheckBoard(mira, {
+    op: "fork",
+    boardVersion: scInit.boardVersion,
+    sourceId: "f2",
+    placementId: "f4",
+  });
+  assert.equal(staleRemovedSrc.conflict, true);
+  assert.equal(staticCheckForkCalls, 0);
+
+  // (j) Non-cloneable nested fields on forked and throwing cleanup hook still run discardFork
+  const nonCloneableDrafts = new Set();
+  const nonCloneableBoard = board({
+    db,
+    storeId: "demo",
+    boardId: "non-cloneable-cleanup",
+    items: [{ placementId: "nc1", designId: "dnc1", label: "NC1", by: "Mira" }],
+    forkDesign: () => {
+      nonCloneableDrafts.add("dnc1-fork");
+      return {
+        designId: "dnc1",
+        handle: { nestedFn: () => {} },
+        cleanup: () => {
+          throw new Error("cleanup failed");
+        },
+      };
+    },
+    discardFork: ({ forked }) => {
+      nonCloneableDrafts.delete(`${forked.designId}-fork`);
+    },
+  });
+  const ncInit = await nonCloneableBoard(mira);
+  await assert.rejects(
+    nonCloneableBoard(mira, { op: "fork", boardVersion: ncInit.boardVersion, sourceId: "nc1", placementId: "nc2" }),
+    /Invalid fork/,
+  );
+  assert.equal(nonCloneableDrafts.size, 0);
+});
+
+test("pre-upgrade persisted SQLite board with 200 manifest entries and uncompacted tombstones reopens and compacts cleanly", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "canvas-pre-upgrade-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "pre-upgrade.sqlite");
+
+  // 1. Seed a pre-upgrade SQLite database containing a 200-entry manifest where 5 placements were
+  // tombstoned under the previous implementation (tombstones still lingering inside manifest.placements).
+  const dbBefore = new Kysely({ dialect: createDialect({ url: dbPath }) });
+  const { user } = await store(t, dbBefore);
+  const mira = () => ({ ...user, name: "Mira" });
+  const jon = () => ({ ...user, id: "other-editor", name: "Jon" });
+
+  const preUpgradeBoardId = board({ db: dbBefore, storeId: "demo", boardId: "legacy-full-board" }).boardId;
+  const boardsBefore = new PluginStorageRepository(dbBefore, "dinkus-canvas", "boards", []);
+  const placementsBefore = new PluginStorageRepository(dbBefore, "dinkus-canvas", "placements", []);
+  const preUpgradePlacements = Array.from({ length: 200 }, (_, i) => ({
+    placementId: `legacy-${i}`,
+    designId: `legacy-design-${i}`,
+    label: `Legacy ${i}`,
+    by: "Mira",
+    slot: i,
+  }));
+  await boardsBefore.put(JSON.stringify(preUpgradeBoardId), {
+    v: 2,
+    boardId: "legacy-full-board",
+    storeId: "demo",
+    placements: preUpgradePlacements,
+  });
+  for (let i = 0; i < 5; i++) {
+    await placementsBefore.put(boardStorageKey(preUpgradeBoardId, `legacy-${i}`), {
+      x: 100 + i * 20,
+      y: 80,
+      removed: true,
+    });
+  }
+  await placementsBefore.put(boardStorageKey(preUpgradeBoardId, "legacy-10"), {
+    x: 320,
+    y: 180,
+  });
+  await dbBefore.destroy();
+
+  // 2. Reopen the persisted SQLite database with the upgraded board coordinator.
+  const dbAfter = new Kysely({ dialect: createDialect({ url: dbPath }) });
+  t.after(() => dbAfter.destroy());
+  const session = board({
+    db: dbAfter,
+    storeId: "demo",
+    boardId: "legacy-full-board",
+  });
+
+  const loaded = await session(mira);
+  assert.equal(loaded.cards.length, 195);
+  assert.equal(loaded.cards.some(c => c.placementId === "legacy-0"), false);
+  const preservedCard = loaded.cards.find(c => c.placementId === "legacy-10");
+  assert.ok(preservedCard);
+  assert.equal(preservedCard.x, 320);
+  assert.equal(preservedCard.y, 180);
+
+  // Stale move against a pre-upgrade tombstone returns conflict and never resurrects it.
+  const staleTombstone = await session(jon, { id: "legacy-0", version: null, x: 5, y: 5 });
+  assert.equal(staleTombstone.conflict, true);
+  assert.equal(staleTombstone.cards.length, 195);
+
+  // Adding a new card compacts the 5 pre-upgrade tombstones out of manifest.placements and succeeds.
+  const added = await session(mira, {
+    op: "add",
+    boardVersion: loaded.boardVersion,
+    item: { placementId: "legacy-200", designId: "legacy-design-200", label: "Legacy 200", by: "Mira" },
+  });
+  assert.equal(added.conflict, false);
+  assert.equal(added.cards.length, 196);
+  const movedStillIntact = added.cards.find(c => c.placementId === "legacy-10");
+  assert.equal(movedStillIntact.x, 320);
+  assert.equal(movedStillIntact.y, 180);
+
+  // Re-adding a pre-upgrade tombstoned placementId remains rejected.
+  await assert.rejects(
+    session(mira, {
+      op: "add",
+      boardVersion: added.boardVersion,
+      item: { placementId: "legacy-0", designId: "resurrect", label: "Resurrect", by: "Mira" },
+    }),
+    /Duplicate placement/,
+  );
+
+  // Confirm persisted manifest is compacted across another full SQLite reopen.
+  await dbAfter.destroy();
+  const dbReopen = new Kysely({ dialect: createDialect({ url: dbPath }) });
+  t.after(() => dbReopen.destroy());
+  const boardsReopen = new PluginStorageRepository(dbReopen, "dinkus-canvas", "boards", []);
+  const reopenedManifest = await boardsReopen.getVersioned(JSON.stringify(preUpgradeBoardId));
+  assert.equal(reopenedManifest.value.placements.length, 196);
+  assert.equal(reopenedManifest.value.placements.some(p => p.placementId === "legacy-0"), false);
+  const reopenedSession = board({ db: dbReopen, storeId: "demo", boardId: "legacy-full-board" });
+  const reopenedState = await reopenedSession(mira);
+  assert.equal(reopenedState.cards.length, 196);
+  assert.equal(reopenedState.cards.find(c => c.placementId === "legacy-10")?.x, 320);
 });
