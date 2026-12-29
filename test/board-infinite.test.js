@@ -1,5 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Kysely } from "kysely";
+import { createDialect } from "emdash/db/sqlite";
 import { PluginStorageRepository } from "emdash";
 import { board, boardStorageKey, comparison } from "../src/board/session.js";
 import { boardHost, projectBoard } from "../src/board/host.js";
@@ -1322,4 +1327,103 @@ test("fork CAS conflict, rebase, validation failure, and discard cleanup leave z
     /Invalid fork/,
   );
   assert.equal(nonCloneableDrafts.size, 0);
+});
+
+test("pre-upgrade persisted SQLite board with 200 manifest entries and uncompacted tombstones reopens and compacts cleanly", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "canvas-pre-upgrade-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "pre-upgrade.sqlite");
+
+  // 1. Seed a pre-upgrade SQLite database containing a 200-entry manifest where 5 placements were
+  // tombstoned under the previous implementation (tombstones still lingering inside manifest.placements).
+  const dbBefore = new Kysely({ dialect: createDialect({ url: dbPath }) });
+  const { user } = await store(t, dbBefore);
+  const mira = () => ({ ...user, name: "Mira" });
+  const jon = () => ({ ...user, id: "other-editor", name: "Jon" });
+
+  const preUpgradeBoardId = board({ db: dbBefore, storeId: "demo", boardId: "legacy-full-board" }).boardId;
+  const boardsBefore = new PluginStorageRepository(dbBefore, "dinkus-canvas", "boards", []);
+  const placementsBefore = new PluginStorageRepository(dbBefore, "dinkus-canvas", "placements", []);
+  const preUpgradePlacements = Array.from({ length: 200 }, (_, i) => ({
+    placementId: `legacy-${i}`,
+    designId: `legacy-design-${i}`,
+    label: `Legacy ${i}`,
+    by: "Mira",
+    slot: i,
+  }));
+  await boardsBefore.put(JSON.stringify(preUpgradeBoardId), {
+    v: 2,
+    boardId: "legacy-full-board",
+    storeId: "demo",
+    placements: preUpgradePlacements,
+  });
+  for (let i = 0; i < 5; i++) {
+    await placementsBefore.put(boardStorageKey(preUpgradeBoardId, `legacy-${i}`), {
+      x: 100 + i * 20,
+      y: 80,
+      removed: true,
+    });
+  }
+  await placementsBefore.put(boardStorageKey(preUpgradeBoardId, "legacy-10"), {
+    x: 320,
+    y: 180,
+  });
+  await dbBefore.destroy();
+
+  // 2. Reopen the persisted SQLite database with the upgraded board coordinator.
+  const dbAfter = new Kysely({ dialect: createDialect({ url: dbPath }) });
+  t.after(() => dbAfter.destroy());
+  const session = board({
+    db: dbAfter,
+    storeId: "demo",
+    boardId: "legacy-full-board",
+  });
+
+  const loaded = await session(mira);
+  assert.equal(loaded.cards.length, 195);
+  assert.equal(loaded.cards.some(c => c.placementId === "legacy-0"), false);
+  const preservedCard = loaded.cards.find(c => c.placementId === "legacy-10");
+  assert.ok(preservedCard);
+  assert.equal(preservedCard.x, 320);
+  assert.equal(preservedCard.y, 180);
+
+  // Stale move against a pre-upgrade tombstone returns conflict and never resurrects it.
+  const staleTombstone = await session(jon, { id: "legacy-0", version: null, x: 5, y: 5 });
+  assert.equal(staleTombstone.conflict, true);
+  assert.equal(staleTombstone.cards.length, 195);
+
+  // Adding a new card compacts the 5 pre-upgrade tombstones out of manifest.placements and succeeds.
+  const added = await session(mira, {
+    op: "add",
+    boardVersion: loaded.boardVersion,
+    item: { placementId: "legacy-200", designId: "legacy-design-200", label: "Legacy 200", by: "Mira" },
+  });
+  assert.equal(added.conflict, false);
+  assert.equal(added.cards.length, 196);
+  const movedStillIntact = added.cards.find(c => c.placementId === "legacy-10");
+  assert.equal(movedStillIntact.x, 320);
+  assert.equal(movedStillIntact.y, 180);
+
+  // Re-adding a pre-upgrade tombstoned placementId remains rejected.
+  await assert.rejects(
+    session(mira, {
+      op: "add",
+      boardVersion: added.boardVersion,
+      item: { placementId: "legacy-0", designId: "resurrect", label: "Resurrect", by: "Mira" },
+    }),
+    /Duplicate placement/,
+  );
+
+  // Confirm persisted manifest is compacted across another full SQLite reopen.
+  await dbAfter.destroy();
+  const dbReopen = new Kysely({ dialect: createDialect({ url: dbPath }) });
+  t.after(() => dbReopen.destroy());
+  const boardsReopen = new PluginStorageRepository(dbReopen, "dinkus-canvas", "boards", []);
+  const reopenedManifest = await boardsReopen.getVersioned(JSON.stringify(preUpgradeBoardId));
+  assert.equal(reopenedManifest.value.placements.length, 196);
+  assert.equal(reopenedManifest.value.placements.some(p => p.placementId === "legacy-0"), false);
+  const reopenedSession = board({ db: dbReopen, storeId: "demo", boardId: "legacy-full-board" });
+  const reopenedState = await reopenedSession(mira);
+  assert.equal(reopenedState.cards.length, 196);
+  assert.equal(reopenedState.cards.find(c => c.placementId === "legacy-10")?.x, 320);
 });
