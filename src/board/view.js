@@ -8,7 +8,7 @@ const MAX_WS_PAYLOAD_BYTES = 16_384;
 const DRAG_BROADCAST_INTERVAL_MS = 40;
 const REMOTE_DRAG_TTL_MS = 5_000;
 const FORBIDDEN_PREVIEW_KEYS = new Set(["preview", "previews", "srcdoc", "previewhtml"]);
-const REVOCATION_CLOSE_CODES = new Set([4401, 4403, 4409]);
+const REVOCATION_CLOSE_CODES = new Set([4401, 4403, 4409, 4412]);
 
 export const DEFAULT_POLL_INTERVAL_MS = 650;
 const DEFAULT_METADATA_REFRESH_INTERVAL_MS = 10_000;
@@ -917,10 +917,13 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       clearTimeout(settle);
       if (timer !== null) clearInterval(timer);
       live?.stop();
+      const restored = terminalStatus === 4412;
       const mismatched = terminalStatus === 409 || terminalStatus === 4409;
-      status.textContent = mismatched
-        ? "Board changed in another tab · reopen from EmDash"
-        : "Access removed · check project permissions";
+      status.textContent = restored
+        ? "Board restored · reopen from EmDash to resync"
+        : (mismatched
+          ? "Board changed in another tab · reopen from EmDash"
+          : "Access removed · check project permissions");
       options.onAccessEnded?.(terminalStatus);
     } else {
       status.textContent = "Disconnected · retrying";
@@ -944,8 +947,9 @@ export function mountBoard(root, sync, onPreview, options = {}) {
         return;
       }
       const denied = error?.status === 401 || error?.status === 403 || error?.status === 4401 || error?.status === 4403;
-      const mismatched = error?.status === 409 || error?.status === 4409;
-      wipeBoard(denied || mismatched ? error.status : null);
+      const mismatched = error?.status === 409 || error?.status === 4409 || error?.status === 4412;
+      const terminal = error?.code === "GENERATION_MISMATCH" ? 4412 : error?.status;
+      wipeBoard(denied || mismatched ? terminal : null);
     } finally {
       busy = false;
       if (waiting.length) refresh(waiting.shift());
@@ -1361,8 +1365,16 @@ export function createBoardTransportClient({
     if (msg.type === "drag" || msg.type === "drag_end") { onDrag(msg); return; }
     if (msg.type === "presence") { onPresence(msg); return; }
     if (msg.type === "error") {
-      if (msg.code === "ACCESS_REVOKED" || msg.code === "BOARD_SCOPE_MISMATCH") {
-        revoke({ code: msg.code, status: msg.code === "BOARD_SCOPE_MISMATCH" ? 409 : 403 });
+      if (msg.code === "ACCESS_REVOKED" || msg.code === "BOARD_SCOPE_MISMATCH" || msg.code === "GENERATION_MISMATCH") {
+        const status = msg.code === "GENERATION_MISMATCH"
+          ? 4412
+          : (msg.code === "BOARD_SCOPE_MISMATCH" ? 409 : 403);
+        revoke({
+          code: msg.code,
+          status,
+          ...(msg.reauthRequired && { reauthRequired: true }),
+          ...(msg.writerGeneration !== undefined && { writerGeneration: msg.writerGeneration }),
+        });
         return;
       }
       if (msg.code === "UPSTREAM_UNAVAILABLE" && msg.retryable && !msg.clientOpId) {
@@ -1477,7 +1489,8 @@ export function createBoardTransportClient({
       const code = event?.code ?? 1006;
       const reason = event?.reason ?? "";
       if (REVOCATION_CLOSE_CODES.has(code)) {
-        revoke({ code, reason, status: code === 4409 ? 409 : 403 });
+        const status = code === 4412 ? 4412 : (code === 4409 ? 409 : 403);
+        revoke({ code, reason, status });
         return;
       }
       if (!syncedThisSocket && recordSyncFailure(opened ? "websocket_sync_failed" : "websocket_upgrade_failed")) return;
@@ -1554,11 +1567,21 @@ export function createBoardTransportClient({
 // Fetch board state and hydrate preview documents for initial and newly added cards.
 export function connectBoard(endpoint, options = {}) {
   const documents = new Map();
+  let currentWriterGeneration = null;
   const docKey = card => (card.revisionId ? `${card.id}@${card.revisionId}` : card.id);
+
+  function noteGeneration(state) {
+    if (Number.isInteger(state?.writerGeneration) && state.writerGeneration >= 1) {
+      currentWriterGeneration = state.writerGeneration;
+    }
+  }
 
   async function requestState(change, includePreviews) {
     const payload = { change, includePreviews };
     if (options.target !== undefined) payload.target = options.target;
+    if (change !== undefined && currentWriterGeneration !== null) {
+      payload.writerGeneration = currentWriterGeneration;
+    }
     const response = await fetch(endpoint, {
       method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
       headers: { "Content-Type": "application/json" },
@@ -1570,9 +1593,13 @@ export function connectBoard(endpoint, options = {}) {
       throw Object.assign(new Error("Board unavailable"), {
         status: response.status,
         code: data?.error,
+        ...(data?.reauthRequired && { reauthRequired: true }),
+        ...(data?.writerGeneration !== undefined && { writerGeneration: data.writerGeneration }),
       });
     }
-    return response.json();
+    const data = await response.json();
+    noteGeneration(data);
+    return data;
   }
 
   function hydrateCachedPreviews(cards) {
@@ -1676,6 +1703,7 @@ export function connectBoard(endpoint, options = {}) {
         y: change.y,
         version: change.version,
         clientOpId,
+        ...(currentWriterGeneration !== null && { writerGeneration: currentWriterGeneration }),
       });
       if (!sent.ok) {
         return httpSync(change);
@@ -1867,6 +1895,7 @@ export function connectBoard(endpoint, options = {}) {
       poll: httpSync,
       pollIntervalMs: options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
       onSnapshot(frame) {
+        noteGeneration(frame);
         if (hydrationRetryTimer !== null) {
           clearTimeout(hydrationRetryTimer);
           hydrationRetryTimer = null;
@@ -1903,6 +1932,7 @@ export function connectBoard(endpoint, options = {}) {
         }
       },
       onReplay(frame) {
+        noteGeneration(frame);
         if (hydrating || !latestState) {
           if (frame.people) bufferedPeople = frame.people;
           if (Array.isArray(frame.activeActorIds)) bufferedActiveActorIds = frame.activeActorIds;
@@ -1998,7 +2028,11 @@ export function connectBoard(endpoint, options = {}) {
         if (err?.code === "POLL_ERROR") handlers.onDisconnected?.();
       },
       onRevoked(detail) {
-        const status = detail?.status ?? (detail?.code === 4409 || detail?.code === "BOARD_SCOPE_MISMATCH" ? 409 : 403);
+        const status = detail?.status ?? (
+          detail?.code === 4412 || detail?.code === "GENERATION_MISMATCH"
+            ? 4412
+            : (detail?.code === 4409 || detail?.code === "BOARD_SCOPE_MISMATCH" ? 409 : 403)
+        );
         terminateAccess(status);
       },
     });

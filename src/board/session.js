@@ -5,6 +5,7 @@ import { fieldLimit, isLegacy, matchesTarget, optionText } from "../hero.js";
 
 const MAX_PLACEMENTS = 200;
 const MAX_FORK_REBASE_ATTEMPTS = 8;
+const MAX_GENERATION_CAS_ATTEMPTS = 8;
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const BOARD_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const PLACEMENT_ID_RE = /^[A-Za-z0-9_:-]{1,128}$/;
@@ -12,6 +13,103 @@ const OPTION_ID_RE = /^[a-z0-9-]{1,64}$/;
 
 function validId(value, re) {
   return typeof value === "string" && re.test(value);
+}
+
+function validGeneration(value) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1;
+}
+
+function generationMismatch(writerGeneration, receivedGeneration) {
+  return Object.assign(new Error("Generation mismatch"), {
+    code: "GENERATION_MISMATCH",
+    reauthRequired: true,
+    writerGeneration,
+    ...(receivedGeneration !== undefined && { receivedGeneration }),
+  });
+}
+
+function createGenerationStore(db, resolvedBoardId, now) {
+  const generations = new PluginStorageRepository(db, "dinkus-canvas", "generations", []);
+  const generationKey = JSON.stringify(resolvedBoardId);
+
+  async function read() {
+    const row = await generations.getVersioned(generationKey);
+    if (row === null) return { row: null, generation: 1 };
+    const gen = row.value?.generation;
+    if (!validGeneration(gen)) throw new Error("Invalid generation");
+    return { row, generation: gen };
+  }
+
+  function assertGeneration(currentGeneration, suppliedGeneration, isWrite) {
+    if (suppliedGeneration !== undefined) {
+      if (!validGeneration(suppliedGeneration)) throw new Error("Invalid generation");
+      if (suppliedGeneration !== currentGeneration) {
+        throw generationMismatch(currentGeneration, suppliedGeneration);
+      }
+      return;
+    }
+    if (isWrite && currentGeneration > 1) {
+      throw generationMismatch(currentGeneration, undefined);
+    }
+  }
+
+  async function advance({ minGeneration, reason } = {}) {
+    if (minGeneration !== undefined && !validGeneration(minGeneration)) {
+      throw new Error("Invalid generation");
+    }
+    for (let attempt = 0; attempt < MAX_GENERATION_CAS_ATTEMPTS; attempt++) {
+      const { row, generation: current } = await read();
+      const next = Math.max(current + 1, minGeneration ?? 0);
+      const record = {
+        v: 1,
+        generation: next,
+        retiredBefore: next,
+        restoredAt: now(),
+        ...(typeof reason === "string" && reason.trim() && { reason: reason.trim().slice(0, 160) }),
+      };
+      const result = await generations.compareAndSet(generationKey, row?.revision ?? null, record);
+      if (result.applied) {
+        return { writerGeneration: next, retiredGeneration: current };
+      }
+    }
+    throw new Error("Generation changed");
+  }
+
+  return { read, assertGeneration, advance };
+}
+
+function normalizeRestorePlacements(placements) {
+  if (placements === undefined) return null;
+  const entries = [];
+  if (Array.isArray(placements)) {
+    for (const item of placements) {
+      if (!item || typeof item !== "object" || !validId(item.id, PLACEMENT_ID_RE)) {
+        throw new Error("Invalid placement");
+      }
+      if (item.removed === true) {
+        entries.push({ id: item.id, value: { removed: true } });
+      } else {
+        if (![item.x, item.y].every(validCoord)) throw new Error("Invalid position");
+        entries.push({ id: item.id, value: { x: item.x, y: item.y } });
+      }
+    }
+    return entries;
+  }
+  if (placements && typeof placements === "object") {
+    for (const [id, point] of Object.entries(placements)) {
+      if (!validId(id, PLACEMENT_ID_RE) || !point || typeof point !== "object") {
+        throw new Error("Invalid placement");
+      }
+      if (point.removed === true) {
+        entries.push({ id, value: { removed: true } });
+      } else {
+        if (![point.x, point.y].every(validCoord)) throw new Error("Invalid position");
+        entries.push({ id, value: { x: point.x, y: point.y } });
+      }
+    }
+    return entries;
+  }
+  throw new Error("Invalid placement");
 }
 
 export function boardStorageKey(boardId, placementId) {
@@ -206,13 +304,7 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
   const positions = new PluginStorageRepository(db, "dinkus-canvas", "placements", []);
   const present = new Map();
 
-  return async function sync(member, change) {
-    const user = await member(db);
-    if (!user?.id || user.storeId !== storeId) throw new Error("Access denied");
-    const editor = canvas({ db, storeId, entryId, blockKey, field: boardField, actor: () => user });
-    const view = await editor.open(resource);
-    const limit = fieldLimit(view.blockType, view.field);
-    if (options.some(o => optionText(o).length > limit)) throw new Error("Invalid comparison");
+  function resolveScope(view) {
     const placementScope = [storeId, entryId, revision];
     if (!isLegacy(view)) {
       placementScope.push(view.blockKey);
@@ -222,6 +314,26 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
     const resolvedBoardId = explicitBoardId !== undefined
       ? ["board", storeId, projectId ?? null, explicitBoardId]
       : placementScope;
+    return { placementScope, resolvedBoardId };
+  }
+
+  async function authorizeMember(member) {
+    const user = await member(db);
+    if (!user?.id || user.storeId !== storeId) throw new Error("Access denied");
+    const editor = canvas({ db, storeId, entryId, blockKey, field: boardField, actor: () => user });
+    const view = await editor.open(resource);
+    return { user, view };
+  }
+
+  async function sync(member, change, opts) {
+    const { user, view } = await authorizeMember(member);
+    const limit = fieldLimit(view.blockType, view.field);
+    if (options.some(o => optionText(o).length > limit)) throw new Error("Invalid comparison");
+    const { placementScope, resolvedBoardId } = resolveScope(view);
+    const generationStore = createGenerationStore(db, resolvedBoardId, now);
+    const { generation: writerGeneration } = await generationStore.read();
+    const suppliedGen = change?.writerGeneration ?? opts?.writerGeneration;
+    generationStore.assertGeneration(writerGeneration, suppliedGen, Boolean(change));
     // Pinned comparisons remain readable even when a newer draft exists.
     const pinned = { ...view, base };
     for (const { target } of options) {
@@ -248,6 +360,10 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
         const { x, y, version, remove } = change;
         if (remove !== true && ![x, y].every(validCoord)) {
           throw new Error("Invalid position");
+        }
+        const { generation: latestGen } = await generationStore.read();
+        if (latestGen !== writerGeneration) {
+          throw generationMismatch(latestGen, suppliedGen ?? writerGeneration);
         }
         const point = remove === true ? { removed: true } : { x, y };
         if (isolatedKey) {
@@ -290,9 +406,40 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
     return {
       ...(projectId !== undefined && { saved: true }),
       cards, conflict, revision, original: view.headline, current: view.base === base,
+      writerGeneration,
       people: Array.from(present.values(), peer => peer.name),
     };
+  }
+
+  sync.restore = async function restore(member, restoreOptions = {}) {
+    const { view } = await authorizeMember(member);
+    const { resolvedBoardId } = resolveScope(view);
+    const generationStore = createGenerationStore(db, resolvedBoardId, now);
+    const restored = normalizeRestorePlacements(restoreOptions.placements);
+    if (restored !== null) {
+      const restoredById = new Map();
+      for (const entry of restored) {
+        if (!placementIds.includes(entry.id)) throw new Error("Unknown placement");
+        restoredById.set(entry.id, entry.value);
+      }
+      for (const pid of placementIds) {
+        const key = boardStorageKey(resolvedBoardId, pid);
+        if (restoredById.has(pid)) {
+          await positions.put(key, restoredById.get(pid));
+        } else if (restoreOptions.clearUnspecified === true) {
+          await positions.delete(key);
+        }
+      }
+    }
+    const result = await generationStore.advance({
+      minGeneration: restoreOptions.minGeneration,
+      reason: restoreOptions.reason,
+    });
+    present.clear();
+    return result;
   };
+
+  return sync;
 }
 
 // Infinite 0..N multi-page board coordinator with decoupled boardId,
@@ -329,6 +476,7 @@ export function board({
   const manifestKey = JSON.stringify(resolvedBoardId);
   const manifests = new PluginStorageRepository(db, "dinkus-canvas", "boards", []);
   const positions = new PluginStorageRepository(db, "dinkus-canvas", "placements", []);
+  const generationStore = createGenerationStore(db, resolvedBoardId, now);
   const present = new Map();
 
   async function partitionPlacements(list) {
@@ -438,7 +586,7 @@ export function board({
     if (firstError !== null) throw firstError;
   }
 
-  async function sync(member, change) {
+  async function authorizeBoardMember(member) {
     const user = await member(db);
     if (typeof user?.id !== "string" || !user.id || user.storeId !== storeId ||
         !hasPermission(user, "content:read_drafts") || !hasPermission(user, "content:edit_any")) {
@@ -448,6 +596,14 @@ export function board({
       const ok = await resolveAccess(user, db);
       if (ok === false) throw new Error("Access denied");
     }
+    return user;
+  }
+
+  async function sync(member, change, opts) {
+    const user = await authorizeBoardMember(member);
+    const { generation: writerGeneration } = await generationStore.read();
+    const suppliedGen = change?.writerGeneration ?? opts?.writerGeneration;
+    generationStore.assertGeneration(writerGeneration, suppliedGen, Boolean(change));
 
     let manifestRow = await manifests.getVersioned(manifestKey);
     let placements = manifestRow ? manifestRow.value.placements : initialPlacements;
@@ -568,6 +724,11 @@ export function board({
               await cleanupForkedDraft(forked, source, user, newId, reason);
             };
             try {
+              const { generation: preCommitGen } = await generationStore.read();
+              if (preCommitGen !== writerGeneration) {
+                await cleanupOnce("generation_mismatch");
+                throw generationMismatch(preCommitGen, suppliedGen ?? writerGeneration);
+              }
               let candidateItem = buildForkedItem(source, forked, user, newId, change.label, nextSlotFor(live));
               if (typeof validatePlacement === "function") await validatePlacement(candidateItem);
               let applied = (await manifests.compareAndSet(
@@ -578,6 +739,11 @@ export function board({
 
               if (!applied) {
                 for (let attempt = 0; attempt < MAX_FORK_REBASE_ATTEMPTS; attempt++) {
+                  const { generation: rebaseGen } = await generationStore.read();
+                  if (rebaseGen !== writerGeneration) {
+                    await cleanupOnce("generation_mismatch");
+                    throw generationMismatch(rebaseGen, suppliedGen ?? writerGeneration);
+                  }
                   const latestRow = await manifests.getVersioned(manifestKey);
                   const latestPlacements = latestRow ? latestRow.value.placements : initialPlacements;
                   const latestVersion = latestRow?.revision ?? null;
@@ -646,6 +812,10 @@ export function board({
         if (remove !== true && ![x, y].every(validCoord)) {
           throw new Error("Invalid position");
         }
+        const { generation: latestGen } = await generationStore.read();
+        if (latestGen !== writerGeneration) {
+          throw generationMismatch(latestGen, suppliedGen ?? writerGeneration);
+        }
         const point = remove === true ? { removed: true } : { x, y };
         conflict = row?.value.removed || version !== (row?.revision ?? null) ||
           !(await positions.compareAndSet(key, version, point)).applied;
@@ -669,12 +839,42 @@ export function board({
       ...(projectId !== undefined && { saved: true }),
       boardId,
       boardVersion,
+      writerGeneration,
       title,
       cards,
       conflict,
       people: Array.from(present.values(), peer => peer.name),
     };
   }
+
+  sync.restore = async function restore(member, restoreOptions = {}) {
+    await authorizeBoardMember(member);
+    if (restoreOptions.items !== undefined) {
+      if (!Array.isArray(restoreOptions.items) || restoreOptions.items.length > MAX_PLACEMENTS) {
+        throw new Error("Invalid board");
+      }
+      const restoredItems = restoreOptions.items.map((item, idx) => normalizePlacement(item, storeId, idx));
+      if (new Set(restoredItems.map(p => p.placementId)).size !== restoredItems.length) {
+        throw new Error("Duplicate placement");
+      }
+      if (typeof validatePlacement === "function") {
+        for (const item of restoredItems) await validatePlacement(item);
+      }
+      await manifests.put(manifestKey, buildManifest(restoredItems));
+    }
+    const restoredPlacements = normalizeRestorePlacements(restoreOptions.placements);
+    if (restoredPlacements !== null) {
+      for (const entry of restoredPlacements) {
+        await positions.put(boardStorageKey(resolvedBoardId, entry.id), entry.value);
+      }
+    }
+    const result = await generationStore.advance({
+      minGeneration: restoreOptions.minGeneration,
+      reason: restoreOptions.reason,
+    });
+    present.clear();
+    return result;
+  };
 
   sync.boardId = resolvedBoardId;
   sync.storageKey = placementId => boardStorageKey(resolvedBoardId, placementId);

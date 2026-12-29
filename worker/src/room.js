@@ -30,6 +30,7 @@ export const WS_CLOSE_CODES = Object.freeze({
   UNAUTHORIZED: 4401,
   ACCESS_REVOKED: 4403,
   BOARD_MISMATCH: 4409,
+  GENERATION_MISMATCH: 4412,
 });
 
 const FORBIDDEN_PREVIEW_KEYS = new Set(["preview", "previews", "srcdoc", "previewhtml"]);
@@ -246,6 +247,14 @@ function isValidSinceSeq(v) {
   return typeof v === "number" && Number.isInteger(v) && v >= 0;
 }
 
+function isValidGeneration(v) {
+  return typeof v === "number" && Number.isInteger(v) && v >= 1;
+}
+
+function isValidOptionalGeneration(v) {
+  return v === undefined || isValidGeneration(v);
+}
+
 function isValidCardId(v) {
   return typeof v === "string" && v.length > 0 && v.length <= 128;
 }
@@ -390,15 +399,19 @@ export function validateClientMessage(msg) {
   }
   const { type } = msg;
   if (type === "ping") return { ok: true, message: { type: "ping" } };
+  if (!isValidOptionalGeneration(msg.writerGeneration)) {
+    return { ok: false, code: "INVALID_GENERATION" };
+  }
+  const gen = msg.writerGeneration !== undefined ? { writerGeneration: msg.writerGeneration } : {};
   if (type === "sync") {
     if (!isValidSinceSeq(msg.sinceSeq)) return { ok: false, code: "INVALID_SINCE_SEQ" };
-    return { ok: true, message: { type: "sync", sinceSeq: msg.sinceSeq } };
+    return { ok: true, message: { type: "sync", sinceSeq: msg.sinceSeq, ...gen } };
   }
   if (type === "drag") {
     if (!isValidCardId(msg.cardId) || !validCoord(msg.x) || !validCoord(msg.y)) {
       return { ok: false, code: "INVALID_DRAG" };
     }
-    return { ok: true, message: { type: "drag", cardId: msg.cardId, x: msg.x, y: msg.y } };
+    return { ok: true, message: { type: "drag", cardId: msg.cardId, x: msg.x, y: msg.y, ...gen } };
   }
   if (type === "drag_end") {
     if (!isValidCardId(msg.cardId)) return { ok: false, code: "INVALID_DRAG" };
@@ -412,6 +425,7 @@ export function validateClientMessage(msg) {
         type: "drag_end",
         cardId: msg.cardId,
         ...(hasCoords && { x: msg.x, y: msg.y }),
+        ...gen,
       },
     };
   }
@@ -429,6 +443,7 @@ export function validateClientMessage(msg) {
         y: msg.y,
         version: msg.version,
         ...(msg.clientOpId !== undefined && { clientOpId: msg.clientOpId }),
+        ...gen,
       },
     };
   }
@@ -460,6 +475,7 @@ function isValidAttachmentShape(att) {
     typeof att.label === "string" && att.label &&
     (att.role === BOARD_ROLES.EDITOR || att.role === BOARD_ROLES.VIEWER) &&
     Number.isFinite(att.expiresAt) &&
+    isValidOptionalGeneration(att.writerGeneration) &&
     att.boardKey === boardKeyFor(att.siteOrigin, att.pluginId, att.shareId),
   );
 }
@@ -557,6 +573,17 @@ export class CanvasBoardRoom {
         created_at INTEGER NOT NULL,
         PRIMARY KEY (board_key, seq)
       );
+      CREATE TABLE IF NOT EXISTS board_generations (
+        board_key TEXT PRIMARY KEY,
+        writer_generation INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS removed_cards (
+        board_key TEXT NOT NULL,
+        card_id TEXT NOT NULL,
+        removed_at INTEGER NOT NULL,
+        PRIMARY KEY (board_key, card_id)
+      );
     `);
   }
 
@@ -604,6 +631,134 @@ export class CanvasBoardRoom {
     return {
       latestSeq: Number(rows[0].latest_seq),
       prunedThroughSeq: Number(rows[0].pruned_through_seq),
+    };
+  }
+
+  getWriterGeneration(boardKey) {
+    const rows = this.queryRows(
+      "SELECT writer_generation FROM board_generations WHERE board_key = ?",
+      boardKey,
+    );
+    if (!rows.length) return 1;
+    return Number(rows[0].writer_generation);
+  }
+
+  checkWriterGeneration(boardKey, suppliedGeneration, { isWrite = false } = {}) {
+    const currentGeneration = this.getWriterGeneration(boardKey);
+    if (suppliedGeneration !== undefined) {
+      if (!isValidGeneration(suppliedGeneration)) {
+        return { ok: false, status: 400, code: "INVALID_GENERATION", writerGeneration: currentGeneration };
+      }
+      if (suppliedGeneration !== currentGeneration) {
+        return {
+          ok: false,
+          status: 409,
+          code: "GENERATION_MISMATCH",
+          reauthRequired: true,
+          writerGeneration: currentGeneration,
+          receivedGeneration: suppliedGeneration,
+        };
+      }
+      return { ok: true, writerGeneration: currentGeneration };
+    }
+    if (isWrite && currentGeneration > 1) {
+      return {
+        ok: false,
+        status: 409,
+        code: "GENERATION_MISMATCH",
+        reauthRequired: true,
+        writerGeneration: currentGeneration,
+      };
+    }
+    return { ok: true, writerGeneration: currentGeneration };
+  }
+
+  async retireSocketsForBoard(boardKey, nextGeneration, reason = "Writer generation changed") {
+    const sockets = await this.scopedSockets(boardKey);
+    let closed = 0;
+    for (const { ws, attachment } of sockets) {
+      const attGen = attachment.writerGeneration ?? 1;
+      if (attGen === nextGeneration) continue;
+      safeSend(ws, {
+        type: "error",
+        code: "GENERATION_MISMATCH",
+        reauthRequired: true,
+        writerGeneration: nextGeneration,
+        receivedGeneration: attGen,
+      });
+      safeClose(ws, WS_CLOSE_CODES.GENERATION_MISMATCH, reason);
+      closed++;
+    }
+    return closed;
+  }
+
+  async restoreBoard({ boardKey, cards, removedCardIds = [], minGeneration, now = Date.now() }) {
+    if (!Array.isArray(cards) || !Array.isArray(removedCardIds) || !isValidOptionalGeneration(minGeneration)) {
+      return { ok: false, status: 400, error: "INVALID_RESTORE" };
+    }
+    const seenIds = new Set();
+    const normalizedCards = [];
+    for (const card of cards) {
+      if (!card || typeof card !== "object" || !isValidCardId(card.id) ||
+          !validCoord(card.x) || !validCoord(card.y) ||
+          typeof card.version !== "number" || !Number.isInteger(card.version) || card.version < 1 ||
+          seenIds.has(card.id)) {
+        return { ok: false, status: 400, error: "INVALID_RESTORE" };
+      }
+      seenIds.add(card.id);
+      normalizedCards.push({ id: card.id, x: card.x, y: card.y, version: card.version });
+    }
+    const normalizedRemoved = [];
+    const seenRemoved = new Set();
+    for (const id of removedCardIds) {
+      if (!isValidCardId(id) || seenIds.has(id) || seenRemoved.has(id)) {
+        return { ok: false, status: 400, error: "INVALID_RESTORE" };
+      }
+      seenRemoved.add(id);
+      normalizedRemoved.push(id);
+    }
+
+    const currentGen = this.getWriterGeneration(boardKey);
+    const nextGen = Math.max(currentGen + 1, minGeneration ?? 0);
+    const meta = this.getReplayMeta(boardKey);
+    const nextSeq = meta.latestSeq + 1;
+
+    this.execSql("DELETE FROM cards WHERE board_key = ?", boardKey);
+    for (const card of normalizedCards) {
+      this.execSql(
+        "INSERT INTO cards (board_key, card_id, x, y, version, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        boardKey, card.id, card.x, card.y, card.version, now,
+      );
+    }
+    this.execSql("DELETE FROM removed_cards WHERE board_key = ?", boardKey);
+    for (const id of normalizedRemoved) {
+      this.execSql(
+        "INSERT INTO removed_cards (board_key, card_id, removed_at) VALUES (?, ?, ?)",
+        boardKey, id, now,
+      );
+    }
+    this.execSql("DELETE FROM board_ws_events WHERE board_key = ?", boardKey);
+    this.execSql(
+      `INSERT OR REPLACE INTO board_ws_meta (board_key, latest_seq, pruned_through_seq)
+       VALUES (?, ?, ?)`,
+      boardKey, nextSeq, nextSeq,
+    );
+    this.execSql(
+      `INSERT OR REPLACE INTO board_generations (board_key, writer_generation, updated_at)
+       VALUES (?, ?, ?)`,
+      boardKey, nextGen, now,
+    );
+    this.execSql("DELETE FROM presence WHERE board_key = ?", boardKey);
+
+    const retiredSockets = await this.retireSocketsForBoard(boardKey, nextGen);
+    return {
+      ok: true,
+      status: 200,
+      writerGeneration: nextGen,
+      retiredGeneration: currentGen,
+      seq: nextSeq,
+      retiredSockets,
+      cards: this.listPersistedCards(boardKey),
     };
   }
 
@@ -694,6 +849,13 @@ export class CanvasBoardRoom {
     if (Array.isArray(validCardIds) && !validCardIds.includes(move.id)) {
       return { error: "UNKNOWN_PLACEMENT", status: 400 };
     }
+    const tombstoned = this.queryRows(
+      "SELECT 1 FROM removed_cards WHERE board_key = ? AND card_id = ?",
+      boardKey, move.id,
+    );
+    if (tombstoned.length) {
+      return { conflict: true, card: null };
+    }
     const existing = this.queryRows(
       "SELECT x, y, version FROM cards WHERE board_key = ? AND card_id = ?",
       boardKey, move.id,
@@ -721,12 +883,14 @@ export class CanvasBoardRoom {
       nextCard = { id: move.id, x: move.x, y: move.y, version: move.version + 1 };
     }
 
+    const currentGen = this.getWriterGeneration(boardKey);
     const eventPayload = {
       type: "move",
       cardId: nextCard.id,
       x: nextCard.x,
       y: nextCard.y,
       version: nextCard.version,
+      writerGeneration: currentGen,
       ...(clientOpId !== undefined && { clientOpId }),
       ...(actorId && { actorId }),
       card: nextCard,
@@ -941,6 +1105,7 @@ export class CanvasBoardRoom {
     { disconnectedActorIds = [] } = {},
   ) {
     const sockets = await this.scopedSockets(boardKey);
+    const currentGeneration = this.getWriterGeneration(boardKey);
     const authorized = [];
     const clearedActors = new Set(
       Array.isArray(disconnectedActorIds) ? disconnectedActorIds.filter(Boolean) : [],
@@ -952,6 +1117,19 @@ export class CanvasBoardRoom {
       if (excludeSessionId && attachment.sessionId === excludeSessionId) continue;
       if (ws.readyState !== undefined && ws.readyState !== 1) continue;
       if (revokedSessions.has(attachment.sessionId)) continue;
+      const attGen = attachment.writerGeneration ?? 1;
+      if (attGen !== currentGeneration) {
+        if (attachment.actorId) clearedActors.add(attachment.actorId);
+        safeSend(ws, {
+          type: "error",
+          code: "GENERATION_MISMATCH",
+          reauthRequired: true,
+          writerGeneration: currentGeneration,
+          receivedGeneration: attGen,
+        });
+        safeClose(ws, WS_CLOSE_CODES.GENERATION_MISMATCH, "Writer generation changed");
+        continue;
+      }
       const checkNow = Math.max(now, Date.now());
       const auth = await this.reauthorizeAttachment(attachment, checkNow);
       if (!auth.ok) {
@@ -988,12 +1166,26 @@ export class CanvasBoardRoom {
   async broadcastToBoard(boardKey, payload, now, { excludeWs = null, verifyRecipients = true } = {}) {
     const sockets = await this.scopedSockets(boardKey);
     if (!sockets.length) return 0;
+    const currentGeneration = this.getWriterGeneration(boardKey);
     const encoded = JSON.stringify(payload);
     let sent = 0;
     const revokedActors = new Set();
     for (const { ws, attachment } of sockets) {
       if (excludeWs && ws === excludeWs) continue;
       if (ws.readyState !== undefined && ws.readyState !== 1) continue;
+      const attGen = attachment.writerGeneration ?? 1;
+      if (attGen !== currentGeneration) {
+        if (attachment.actorId) revokedActors.add(attachment.actorId);
+        safeSend(ws, {
+          type: "error",
+          code: "GENERATION_MISMATCH",
+          reauthRequired: true,
+          writerGeneration: currentGeneration,
+          receivedGeneration: attGen,
+        });
+        safeClose(ws, WS_CLOSE_CODES.GENERATION_MISMATCH, "Writer generation changed");
+        continue;
+      }
       const checkNow = Math.max(now, Date.now());
       if (verifyRecipients) {
         const auth = await this.reauthorizeAttachment(attachment, checkNow);
@@ -1026,17 +1218,19 @@ export class CanvasBoardRoom {
     return sent;
   }
 
-  async buildSnapshotFrame({ attachment, designs, proposals, reason, latestSeq, now }) {
+  async buildSnapshotFrame({ attachment, designs, proposals, reason, latestSeq, writerGeneration, now }) {
     const persisted = this.listPersistedCards(attachment.boardKey);
     const cards = mergeBoardCards(designs, persisted, null);
     if (containsPersistedPreviewField(cards)) {
       throw new Error("PERSISTED_PREVIEW_FORBIDDEN");
     }
     const { people, activeActorIds } = await this.collectPresence(attachment.boardKey, now);
+    const currentGen = writerGeneration ?? this.getWriterGeneration(attachment.boardKey);
     return {
       type: "snapshot",
       reason,
       seq: latestSeq,
+      writerGeneration: currentGen,
       boardId: attachment.shareId,
       cards,
       proposals: Array.isArray(proposals) ? proposals : [],
@@ -1047,7 +1241,8 @@ export class CanvasBoardRoom {
     };
   }
 
-  async sendReplayOrSnapshot({ ws, attachment, sinceSeq, designs, proposals, now }) {
+  async sendReplayOrSnapshot({ ws, attachment, sinceSeq, designs, proposals, writerGeneration, now }) {
+    const currentGen = writerGeneration ?? this.getWriterGeneration(attachment.boardKey);
     const result = this.readReplay(attachment.boardKey, sinceSeq);
     if (result.mode === "replay") {
       const { people, activeActorIds } = await this.collectPresence(attachment.boardKey, now);
@@ -1062,6 +1257,7 @@ export class CanvasBoardRoom {
         type: "replay",
         fromSeq: result.fromSeq,
         latestSeq: result.latestSeq,
+        writerGeneration: currentGen,
         events: result.events,
         ...(cards !== undefined && { cards }),
         proposals: Array.isArray(proposals) ? proposals : [],
@@ -1078,6 +1274,7 @@ export class CanvasBoardRoom {
       proposals,
       reason: result.reason,
       latestSeq: result.latestSeq,
+      writerGeneration: currentGen,
       now,
     });
     safeSend(ws, frame);
@@ -1107,6 +1304,19 @@ export class CanvasBoardRoom {
     }
 
     const boardKey = boardKeyFor(meta.siteOrigin, meta.pluginId, meta.shareId);
+    const genCheck = this.checkWriterGeneration(boardKey, meta.writerGeneration, { isWrite: false });
+    if (!genCheck.ok) {
+      return Response.json(
+        {
+          error: genCheck.code,
+          ...(genCheck.reauthRequired && { reauthRequired: true }),
+          writerGeneration: genCheck.writerGeneration,
+          ...(genCheck.receivedGeneration !== undefined && { receivedGeneration: genCheck.receivedGeneration }),
+        },
+        { status: genCheck.status },
+      );
+    }
+    const writerGeneration = genCheck.writerGeneration;
     const label = typeof meta.label === "string" && meta.label.trim()
       ? meta.label.trim().slice(0, 48)
       : "Collaborator";
@@ -1120,6 +1330,7 @@ export class CanvasBoardRoom {
       actorId: meta.actorId,
       label,
       role: meta.role,
+      writerGeneration,
       expiresAt: meta.expiresAt,
       connectedAt: now,
       lastAuthCheckAt: now,
@@ -1161,6 +1372,7 @@ export class CanvasBoardRoom {
         proposals,
         reason: "INITIAL",
         latestSeq: replayMeta.latestSeq,
+        writerGeneration,
         now,
       });
       safeSend(server, frame);
@@ -1171,6 +1383,7 @@ export class CanvasBoardRoom {
         sinceSeq: meta.sinceSeq,
         designs: designs ?? [],
         proposals,
+        writerGeneration,
         now,
       });
     }
@@ -1240,6 +1453,19 @@ export class CanvasBoardRoom {
 
     // 5. JSON ping probe verifies session still exists & is unexpired without writing.
     if (message.type === "ping") {
+      const currentGen = this.getWriterGeneration(attachment.boardKey);
+      const attGen = attachment.writerGeneration ?? 1;
+      if (attGen !== currentGen) {
+        safeSend(ws, {
+          type: "error",
+          code: "GENERATION_MISMATCH",
+          reauthRequired: true,
+          writerGeneration: currentGen,
+          receivedGeneration: attGen,
+        });
+        safeClose(ws, WS_CLOSE_CODES.GENERATION_MISMATCH, "Writer generation changed");
+        return;
+      }
       if (attachment.expiresAt <= now || !(await this.lookupSession(attachment.sessionId, now))) {
         safeSend(ws, { type: "error", code: "ACCESS_REVOKED" });
         safeClose(ws, WS_CLOSE_CODES.ACCESS_REVOKED, "Access revoked");
@@ -1249,7 +1475,34 @@ export class CanvasBoardRoom {
         });
         return;
       }
-      safeSend(ws, { type: "pong", runtime: this.runtimeMeta() });
+      safeSend(ws, { type: "pong", writerGeneration: currentGen, runtime: this.runtimeMeta() });
+      return;
+    }
+
+    // 5b. Writer-generation rewind guard BEFORE any reauth, write, drag, or broadcast.
+    const currentGeneration = this.getWriterGeneration(attachment.boardKey);
+    const attachmentGeneration = attachment.writerGeneration ?? 1;
+    if (attachmentGeneration !== currentGeneration) {
+      safeSend(ws, {
+        type: "error",
+        code: "GENERATION_MISMATCH",
+        reauthRequired: true,
+        writerGeneration: currentGeneration,
+        receivedGeneration: attachmentGeneration,
+        ...(message.clientOpId !== undefined && { clientOpId: message.clientOpId }),
+      });
+      safeClose(ws, WS_CLOSE_CODES.GENERATION_MISMATCH, "Writer generation changed");
+      return;
+    }
+    if (message.writerGeneration !== undefined && message.writerGeneration !== currentGeneration) {
+      safeSend(ws, {
+        type: "error",
+        code: "GENERATION_MISMATCH",
+        reauthRequired: true,
+        writerGeneration: currentGeneration,
+        receivedGeneration: message.writerGeneration,
+        ...(message.clientOpId !== undefined && { clientOpId: message.clientOpId }),
+      });
       return;
     }
 
@@ -1278,10 +1531,27 @@ export class CanvasBoardRoom {
     const effectiveAttachment = {
       ...attachment,
       role: auth.role,
+      writerGeneration: currentGeneration,
       lastAuthCheckAt: now,
     };
     if (checkAttachment(effectiveAttachment).ok) {
       ws.serializeAttachment(effectiveAttachment);
+    }
+
+    // Recheck generation after async EmDash reauthorization so an in-flight restore
+    // retires the writer before any state change or broadcast can occur.
+    const postAuthGeneration = this.getWriterGeneration(effectiveAttachment.boardKey);
+    if (postAuthGeneration !== currentGeneration) {
+      safeSend(ws, {
+        type: "error",
+        code: "GENERATION_MISMATCH",
+        reauthRequired: true,
+        writerGeneration: postAuthGeneration,
+        receivedGeneration: currentGeneration,
+        ...(message.clientOpId !== undefined && { clientOpId: message.clientOpId }),
+      });
+      safeClose(ws, WS_CLOSE_CODES.GENERATION_MISMATCH, "Writer generation changed");
+      return;
     }
 
     // 7. Read-only sync is allowed for both editor and viewer.
@@ -1292,6 +1562,7 @@ export class CanvasBoardRoom {
         sinceSeq: message.sinceSeq,
         designs: auth.designs,
         proposals: auth.proposals,
+        writerGeneration: postAuthGeneration,
         now,
       });
       return;
@@ -1353,6 +1624,7 @@ export class CanvasBoardRoom {
         ok: false,
         conflict: true,
         seq: meta.latestSeq,
+        writerGeneration: postAuthGeneration,
         ...(message.clientOpId !== undefined && { clientOpId: message.clientOpId }),
         ...(result.card !== undefined && { card: result.card }),
       });
@@ -1364,12 +1636,13 @@ export class CanvasBoardRoom {
       ok: true,
       conflict: false,
       seq: result.entry.seq,
+      writerGeneration: postAuthGeneration,
       event: result.entry,
       ...(message.clientOpId !== undefined && { clientOpId: message.clientOpId }),
     });
     await this.broadcastToBoard(
       effectiveAttachment.boardKey,
-      { type: "event", seq: result.entry.seq, event: result.entry },
+      { type: "event", seq: result.entry.seq, writerGeneration: postAuthGeneration, event: result.entry },
       now,
       { excludeWs: ws, verifyRecipients: true },
     );
@@ -1559,6 +1832,34 @@ export class CanvasBoardRoom {
       return Response.json({ ok: true });
     }
 
+    if (url.pathname === "/board/generation") {
+      if (typeof body.siteOrigin !== "string" || typeof body.pluginId !== "string" ||
+          typeof body.shareId !== "string") {
+        return Response.json({ error: "INVALID_BOARD_REQUEST" }, { status: 400 });
+      }
+      const boardKey = boardKeyFor(body.siteOrigin, body.pluginId, body.shareId);
+      return Response.json({ writerGeneration: this.getWriterGeneration(boardKey) });
+    }
+
+    if (url.pathname === "/board/restore") {
+      if (typeof body.siteOrigin !== "string" || typeof body.pluginId !== "string" ||
+          typeof body.shareId !== "string") {
+        return Response.json({ error: "INVALID_BOARD_REQUEST" }, { status: 400 });
+      }
+      const boardKey = boardKeyFor(body.siteOrigin, body.pluginId, body.shareId);
+      const restored = await this.restoreBoard({
+        boardKey,
+        cards: body.cards,
+        removedCardIds: body.removedCardIds ?? [],
+        minGeneration: body.minGeneration,
+        now,
+      });
+      if (!restored.ok) {
+        return Response.json({ error: restored.error }, { status: restored.status });
+      }
+      return Response.json(restored);
+    }
+
     if (url.pathname === "/board/state") {
       const { siteOrigin, pluginId, shareId, sessionId, label, validCardIds, actorId } = body;
       const move = body.change ?? body.move ?? null;
@@ -1567,6 +1868,19 @@ export class CanvasBoardRoom {
         return Response.json({ error: "INVALID_BOARD_REQUEST" }, { status: 400 });
       }
       const boardKey = boardKeyFor(siteOrigin, pluginId, shareId);
+      const suppliedGeneration = body.writerGeneration ?? move?.writerGeneration;
+      const genCheck = this.checkWriterGeneration(boardKey, suppliedGeneration, { isWrite: Boolean(move) });
+      if (!genCheck.ok) {
+        return Response.json(
+          {
+            error: genCheck.code,
+            ...(genCheck.reauthRequired && { reauthRequired: true }),
+            writerGeneration: genCheck.writerGeneration,
+            ...(genCheck.receivedGeneration !== undefined && { receivedGeneration: genCheck.receivedGeneration }),
+          },
+          { status: genCheck.status },
+        );
+      }
       let conflict = false;
       let acceptedEntry = null;
       if (move) {
@@ -1593,7 +1907,12 @@ export class CanvasBoardRoom {
       if (acceptedEntry) {
         await this.broadcastToBoard(
           boardKey,
-          { type: "event", seq: acceptedEntry.seq, event: acceptedEntry },
+          {
+            type: "event",
+            seq: acceptedEntry.seq,
+            writerGeneration: genCheck.writerGeneration,
+            event: acceptedEntry,
+          },
           now,
           { verifyRecipients: true },
         );
@@ -1607,6 +1926,7 @@ export class CanvasBoardRoom {
         conflict,
         people,
         seq: meta.latestSeq,
+        writerGeneration: genCheck.writerGeneration,
         telemetry: this.telemetrySnapshot(),
       });
     }
