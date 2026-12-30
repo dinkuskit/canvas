@@ -6,6 +6,10 @@ import { fieldLimit, isLegacy, matchesTarget, optionText } from "../hero.js";
 const MAX_PLACEMENTS = 200;
 const MAX_FORK_REBASE_ATTEMPTS = 8;
 const MAX_GENERATION_CAS_ATTEMPTS = 8;
+const MIN_VIEWPORT_W = 320;
+const MAX_VIEWPORT_W = 1600;
+const MIN_VIEWPORT_H = 400;
+const MAX_VIEWPORT_H = 1600;
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const BOARD_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const PLACEMENT_ID_RE = /^[A-Za-z0-9_:-]{1,128}$/;
@@ -119,8 +123,8 @@ function normalizeRestorePlacements(placements) {
       if (item.removed === true) {
         entries.push({ id: item.id, value: { removed: true } });
       } else {
-        if (![item.x, item.y].every(validCoord)) throw new Error("Invalid position");
-        entries.push({ id: item.id, value: { x: item.x, y: item.y } });
+        if (![item.x, item.y].every(validCoord) || !validOptionalDims(item)) throw new Error("Invalid position");
+        entries.push({ id: item.id, value: { x: item.x, y: item.y, ...extractDims(item) } });
       }
     }
     return entries;
@@ -133,8 +137,8 @@ function normalizeRestorePlacements(placements) {
       if (point.removed === true) {
         entries.push({ id, value: { removed: true } });
       } else {
-        if (![point.x, point.y].every(validCoord)) throw new Error("Invalid position");
-        entries.push({ id, value: { x: point.x, y: point.y } });
+        if (![point.x, point.y].every(validCoord) || !validOptionalDims(point)) throw new Error("Invalid position");
+        entries.push({ id, value: { x: point.x, y: point.y, ...extractDims(point) } });
       }
     }
     return entries;
@@ -152,6 +156,35 @@ function defaultPosition(index) {
 
 function validCoord(v) {
   return Number.isFinite(v) && Math.abs(v) <= 1e6;
+}
+
+function validOptionalDim(v) {
+  return v === undefined || (typeof v === "number" && Number.isFinite(v) && Number.isInteger(v));
+}
+
+function validOptionalDims(obj) {
+  return validOptionalDim(obj?.w) && validOptionalDim(obj?.h);
+}
+
+function clampViewportW(v) {
+  return Math.max(MIN_VIEWPORT_W, Math.min(MAX_VIEWPORT_W, v));
+}
+
+function clampViewportH(v) {
+  return Math.max(MIN_VIEWPORT_H, Math.min(MAX_VIEWPORT_H, v));
+}
+
+function extractDims(source, fallback) {
+  const w = source?.w !== undefined
+    ? clampViewportW(source.w)
+    : (fallback?.w !== undefined ? clampViewportW(fallback.w) : undefined);
+  const h = source?.h !== undefined
+    ? clampViewportH(source.h)
+    : (fallback?.h !== undefined ? clampViewportH(fallback.h) : undefined);
+  return {
+    ...(w !== undefined && { w }),
+    ...(h !== undefined && { h }),
+  };
 }
 
 function validOptionalText(value, max = 160) {
@@ -194,6 +227,8 @@ function normalizePlacement(raw, storeId, defaultSlot) {
     if (!validOptionalText(raw[field], 160)) throw new Error("Invalid placement");
   }
   if (!validOptionalText(raw.original, 320)) throw new Error("Invalid placement");
+  if (!validOptionalDims(raw)) throw new Error("Invalid placement");
+  const dims = extractDims(raw);
   const resource = validateResourceRef(raw.resource, storeId);
   let forkedFrom;
   if (raw.forkedFrom !== undefined) {
@@ -225,6 +260,7 @@ function normalizePlacement(raw, storeId, defaultSlot) {
     ...(raw.kind !== undefined && { kind: raw.kind }),
     ...(raw.previewKey !== undefined && { previewKey: raw.previewKey }),
     ...(raw.original !== undefined && { original: raw.original }),
+    ...dims,
     ...(resource !== undefined && { resource }),
     ...(forkedFrom !== undefined && { forkedFrom }),
     ...(slot !== undefined && { slot }),
@@ -326,6 +362,7 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
         return !validId(o.id, OPTION_ID_RE) ||
           !validId(pid, PLACEMENT_ID_RE) ||
           (o.designId !== undefined && !validId(o.designId, BOARD_ID_RE)) ||
+          !validOptionalDims(o) ||
           typeof text !== "string" || !text.trim() || text.length > 320;
       })) {
     throw new Error("Invalid comparison");
@@ -388,14 +425,16 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
       let effectiveRow = isolatedKey ? legacy.row : (row ?? legacy.row);
       if (change && pid === change.id) {
         const { x, y, version, remove } = change;
-        if (remove !== true && ![x, y].every(validCoord)) {
+        if (remove !== true && (![x, y].every(validCoord) || !validOptionalDims(change))) {
           throw new Error("Invalid position");
         }
         const { generation: latestGen } = await generationStore.read();
         if (latestGen !== writerGeneration) {
           throw generationMismatch(latestGen, suppliedGen ?? writerGeneration);
         }
-        const point = remove === true ? { removed: true } : { x, y };
+        const point = remove === true
+          ? { removed: true }
+          : { x, y, ...extractDims(change, effectiveRow?.value) };
         if (isolatedKey) {
           conflict = legacy.row?.value.removed || version !== (legacy.row?.revision ?? null) ||
             !(await positions.compareAndSet(isolatedKey, version, point)).applied;
@@ -424,6 +463,7 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
           : {};
         cards.push({
           ...option,
+          ...extractDims(option),
           ...identity,
           ...(effectiveRow?.value ?? defaultPosition(slot)),
           version: effectiveRow?.revision ?? null,
@@ -599,7 +639,7 @@ export function board({
       await positions.compareAndSet(
         boardStorageKey(resolvedBoardId, placementId),
         null,
-        { x: change.x, y: change.y },
+        { x: change.x, y: change.y, ...extractDims(change) },
       );
     }
   }
@@ -702,6 +742,7 @@ export function board({
         if (change.x !== undefined || change.y !== undefined) {
           if (![change.x, change.y].every(validCoord)) throw new Error("Invalid position");
         }
+        if (!validOptionalDims(change)) throw new Error("Invalid position");
         if (change.boardVersion !== boardVersion) {
           conflict = true;
         } else {
@@ -774,6 +815,7 @@ export function board({
         if (change.x !== undefined || change.y !== undefined) {
           if (![change.x, change.y].every(validCoord)) throw new Error("Invalid position");
         }
+        if (!validOptionalDims(change)) throw new Error("Invalid position");
         if (change.boardVersion !== boardVersion) {
           conflict = true;
         } else {
@@ -895,7 +937,7 @@ export function board({
       if (!placements.some(p => p.placementId === change.id)) {
         const removedPos = await positions.getVersioned(boardStorageKey(resolvedBoardId, change.id));
         if (!removedPos?.value.removed) throw new Error("Unknown placement");
-        if (change.remove !== true && ![change.x, change.y].every(validCoord)) {
+        if (change.remove !== true && (![change.x, change.y].every(validCoord) || !validOptionalDims(change))) {
           throw new Error("Invalid position");
         }
         conflict = true;
@@ -908,11 +950,13 @@ export function board({
       let row = await positions.getVersioned(key);
       if (change && !change.op && item.placementId === change.id) {
         const { x, y, version, remove } = change;
-        if (remove !== true && ![x, y].every(validCoord)) {
+        if (remove !== true && (![x, y].every(validCoord) || !validOptionalDims(change))) {
           throw new Error("Invalid position");
         }
         await assertStillCurrentGeneration();
-        const point = remove === true ? { removed: true } : { x, y };
+        const point = remove === true
+          ? { removed: true }
+          : { x, y, ...extractDims(change, row?.value) };
         conflict = row?.value.removed || version !== (row?.revision ?? null) ||
           !(await positions.compareAndSet(key, version, point)).applied;
         row = await positions.getVersioned(key);
