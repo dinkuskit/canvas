@@ -54,24 +54,66 @@
 .board .empty-state strong { font-size:17px; color:#202e34 }
 .board .empty-state p { margin:0; max-width:340px; font-size:14px }
 .board .plane { transform-origin:0 0 }
-.board article { width:480px; height:408px; background:#fff; position:absolute; border-radius:18px; box-shadow:0 6px 20px #19322e15,0 0 0 1px #c1cac6; overflow:hidden }
+.board article { width:480px; height:408px; background:#fff; position:absolute; display:flex; flex-direction:column; border-radius:18px; box-shadow:0 6px 20px #19322e15,0 0 0 1px #c1cac6; overflow:hidden; box-sizing:border-box }
+.board article[hidden] { display:none }
 .board article.focused-card { z-index:5; box-shadow:0 14px 36px #19322e2b,0 0 0 2px #246958 }
-.board article .card-head { height:56px; padding:4px 10px; gap:6px }
+.board article.interacting { z-index:10; box-shadow:0 16px 40px #19322e36,0 0 0 3px #1d7a64 }
+.board article.resizing-card { z-index:11; box-shadow:0 16px 40px #19322e36,0 0 0 2px #1d7a64 }
+.board article .card-head { height:44px; padding:4px 10px; gap:6px; flex-shrink:0; box-sizing:border-box }
 .board article .page-badge {
   font-style:normal; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.04em;
   background:#eef2ef; color:#2b473e; padding:3px 7px; border-radius:999px; flex-shrink:0;
 }
 .board article strong { font-size:15px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.board article span { font-weight:600; font-size:13px; color:#85442d; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.board article button { flex-shrink:0; min-height:36px; min-width:36px; padding:0 8px; font-size:12px }
+.board article .card-head > span { font-weight:600; font-size:13px; color:#85442d; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.board article button { flex-shrink:0; min-height:32px; min-width:32px; padding:0 8px; font-size:12px }
 .board article [data-action="select"],
 .board article [data-action="remove"] { margin-left:auto }
 .board article [data-action="select"]:not([hidden]) ~ [data-action="remove"],
 .board article [data-action="focus"]:not([hidden]) ~ [data-action="remove"] { margin-left:0 }
 .board article [data-action="focus"]:not([hidden]) { margin-left:auto }
 .board article [data-action="select"]:not([hidden]) ~ [data-action="focus"]:not([hidden]) { margin-left:0 }
-.board .preview-slot { width:480px; height:250px; background:#f4f4ef; overflow:hidden }
-.board iframe { width:960px; height:500px; display:block; margin-bottom:-250px; border:0; transform:scale(.5); transform-origin:0 0; pointer-events:none }
+.board article .screen-bar {
+  display:flex; align-items:center; gap:5px; flex-wrap:wrap; flex-shrink:0;
+  padding:4px 10px; background:#fafaf7; border-top:1px solid #eceee8; border-bottom:1px solid #e3e5df;
+  box-sizing:border-box;
+}
+.board article .viewport-badge {
+  font-size:11px; font-weight:600; font-variant-numeric:tabular-nums;
+  color:#364b46; background:#edf2ef; padding:3px 7px; border-radius:999px;
+  white-space:nowrap; flex-shrink:0;
+}
+.board article .viewport-presets { display:flex; align-items:center; gap:3px; flex-shrink:0 }
+.board article .screen-bar button {
+  min-height:26px; min-width:26px; padding:0 7px; font-size:11px; border-radius:8px;
+}
+.board article [data-action="interact"] { margin-left:auto }
+.board article.interacting [data-action="interact"] {
+  background:#1d7a64; border-color:#1d7a64; color:#fff;
+}
+.board .preview-slot { flex:1 1 auto; width:100%; min-height:0; background:#f4f4ef; overflow:hidden; position:relative }
+.board iframe { width:100%; height:100%; display:block; border:0; pointer-events:none }
+.board article.interacting .preview-slot { touch-action:pan-y; overscroll-behavior:contain }
+.board article.interacting iframe { pointer-events:auto; touch-action:pan-y }
+.board.resizing iframe { pointer-events:none !important }
+.board article .resize-handle { position:absolute; z-index:7; touch-action:none; user-select:none }
+.board article .resize-handle-e { top:80px; right:0; bottom:28px; width:14px; cursor:ew-resize }
+.board article .resize-handle-e::after {
+  content:""; position:absolute; top:50%; right:3px; width:3px; height:32px;
+  transform:translateY(-50%); border-radius:999px; background:#9aa8a3; opacity:.45;
+  transition:opacity .12s, background-color .12s;
+}
+.board article .resize-handle-e:hover::after,
+.board article.resizing-card .resize-handle-e::after { opacity:1; background:#1d7a64 }
+.board article .resize-handle-se { right:0; bottom:0; width:28px; height:28px; cursor:nwse-resize; z-index:8 }
+.board article .resize-handle-se::after {
+  content:""; position:absolute; right:5px; bottom:5px; width:12px; height:12px;
+  background:linear-gradient(135deg, transparent 42%, #7f8f89 42%, #7f8f89 54%, transparent 54%, transparent 72%, #7f8f89 72%, #7f8f89 84%, transparent 84%);
+  opacity:.7; transition:opacity .12s;
+}
+.board article .resize-handle-se:hover::after,
+.board article.resizing-card .resize-handle-se::after { opacity:1 }
+.board.comparing article .resize-handle { display:none }
 .board .mobile-tabs { display:none; gap:6px; padding:6px 10px; border-top:1px solid #dedfd8; background:#fffefb }
 .board .mobile-tabs[hidden] { display:none }
 .board .mobile-tabs button { flex:1; min-height:40px }
@@ -81,8 +123,8 @@
 .board output { min-width:46px; text-align:center }
 .board [role=status] { margin-left:auto; font-size:13px; color:#475752; font-variant-numeric:tabular-nums }
 
-.board article p { margin:4px 16px; padding:12px 4px; border-top:1px solid #e3e5df; font-size:17px; font-weight:600 }
-.board article small { display:block; color:#58655e; margin-bottom:5px; font-weight:500 }
+.board article p { margin:0; padding:8px 14px; border-top:1px solid #e3e5df; font-size:15px; font-weight:600; flex-shrink:0 }
+.board article small { display:block; color:#58655e; margin-bottom:2px; font-size:12px; font-weight:500 }
 .board article s { text-decoration-color:#8b948e }
 
 .board article .preview-option { margin-left:0; background:#233439; color:white }
@@ -90,6 +132,11 @@
 .board article:focus-within,
 .board article:focus-visible { outline:3px solid #246958; outline-offset:3px }
 .board article:active { box-shadow:0 14px 36px #19322e30,0 0 0 2px #397866 }
+
+@media (pointer: coarse) {
+  .board article .resize-handle-se { width:36px; height:36px }
+  .board article .resize-handle-e { width:18px; bottom:36px }
+}
 
 @media (max-width:760px) {
   .board .mobile-tabs:not([hidden]) { display:flex }
