@@ -8,7 +8,7 @@ const MAX_WS_PAYLOAD_BYTES = 16_384;
 const DRAG_BROADCAST_INTERVAL_MS = 40;
 const REMOTE_DRAG_TTL_MS = 5_000;
 const FORBIDDEN_PREVIEW_KEYS = new Set(["preview", "previews", "srcdoc", "previewhtml"]);
-const REVOCATION_CLOSE_CODES = new Set([4401, 4403, 4409]);
+const REVOCATION_CLOSE_CODES = new Set([4401, 4403, 4409, 4412]);
 
 export const DEFAULT_POLL_INTERVAL_MS = 650;
 const DEFAULT_METADATA_REFRESH_INTERVAL_MS = 10_000;
@@ -171,6 +171,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   const waiting = [];
   let comparePairIds = new Set();
   let drag, busy, stopped, initialized, conflict, saved;
+  let boardWriterGeneration = null;
   let readOnly = Boolean(options.readOnly);
   let lastDragSentAt = 0;
   let remoteDragTimer = null;
@@ -802,6 +803,13 @@ export function mountBoard(root, sync, onPreview, options = {}) {
 
   function applyState(state, change) {
     if (stopped) return;
+    if (Number.isInteger(state?.writerGeneration) && state.writerGeneration >= 1) {
+      if (boardWriterGeneration !== null && state.writerGeneration !== boardWriterGeneration) {
+        wipeBoard(4412);
+        return;
+      }
+      boardWriterGeneration = state.writerGeneration;
+    }
     conflict ||= Boolean(state.conflict);
     if (state.role) readOnly = state.role === "viewer";
     if (drag || waiting.length) return;
@@ -917,10 +925,13 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       clearTimeout(settle);
       if (timer !== null) clearInterval(timer);
       live?.stop();
+      const restored = terminalStatus === 4412;
       const mismatched = terminalStatus === 409 || terminalStatus === 4409;
-      status.textContent = mismatched
-        ? "Board changed in another tab · reopen from EmDash"
-        : "Access removed · check project permissions";
+      status.textContent = restored
+        ? "Board restored · reopen from EmDash to resync"
+        : (mismatched
+          ? "Board changed in another tab · reopen from EmDash"
+          : "Access removed · check project permissions");
       options.onAccessEnded?.(terminalStatus);
     } else {
       status.textContent = "Disconnected · retrying";
@@ -944,8 +955,9 @@ export function mountBoard(root, sync, onPreview, options = {}) {
         return;
       }
       const denied = error?.status === 401 || error?.status === 403 || error?.status === 4401 || error?.status === 4403;
-      const mismatched = error?.status === 409 || error?.status === 4409;
-      wipeBoard(denied || mismatched ? error.status : null);
+      const mismatched = error?.status === 409 || error?.status === 4409 || error?.status === 4412;
+      const terminal = error?.code === "GENERATION_MISMATCH" ? 4412 : error?.status;
+      wipeBoard(denied || mismatched ? terminal : null);
     } finally {
       busy = false;
       if (waiting.length) refresh(waiting.shift());
@@ -1043,7 +1055,15 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     const node = event.target.closest("article");
     const panning = readOnly || viewport.panMode || viewport.spacePan || viewport.mode === "compare";
     const card = !panning && cards.find(item => nodes.get(item.id)?.node === node);
-    drag = { view: card && nodes.get(card.id), card, x: event.clientX, y: event.clientY, left: viewport.left, top: viewport.top };
+    drag = {
+      view: card && nodes.get(card.id),
+      card,
+      generation: boardWriterGeneration,
+      x: event.clientX,
+      y: event.clientY,
+      left: viewport.left,
+      top: viewport.top,
+    };
   };
   main.onpointermove = event => {
     if (!pointers.has(event.pointerId)) return;
@@ -1083,9 +1103,13 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       drag = { x: remaining.clientX, y: remaining.clientY, left: viewport.left, top: viewport.top };
       return;
     }
-    const { change } = drag;
+    const { change, generation } = drag;
     drag = null;
     if (change) {
+      if (generation !== null && boardWriterGeneration !== null && generation !== boardWriterGeneration) {
+        wipeBoard(4412);
+        return;
+      }
       live?.sendDragEnd(change.id, change.x, change.y);
       submit(change);
     }
@@ -1361,8 +1385,16 @@ export function createBoardTransportClient({
     if (msg.type === "drag" || msg.type === "drag_end") { onDrag(msg); return; }
     if (msg.type === "presence") { onPresence(msg); return; }
     if (msg.type === "error") {
-      if (msg.code === "ACCESS_REVOKED" || msg.code === "BOARD_SCOPE_MISMATCH") {
-        revoke({ code: msg.code, status: msg.code === "BOARD_SCOPE_MISMATCH" ? 409 : 403 });
+      if (msg.code === "ACCESS_REVOKED" || msg.code === "BOARD_SCOPE_MISMATCH" || msg.code === "GENERATION_MISMATCH") {
+        const status = msg.code === "GENERATION_MISMATCH"
+          ? 4412
+          : (msg.code === "BOARD_SCOPE_MISMATCH" ? 409 : 403);
+        revoke({
+          code: msg.code,
+          status,
+          ...(msg.reauthRequired && { reauthRequired: true }),
+          ...(msg.writerGeneration !== undefined && { writerGeneration: msg.writerGeneration }),
+        });
         return;
       }
       if (msg.code === "UPSTREAM_UNAVAILABLE" && msg.retryable && !msg.clientOpId) {
@@ -1396,8 +1428,17 @@ export function createBoardTransportClient({
       onPollState(data);
     } catch (err) {
       if (state === "stopped" || state === "revoked") return;
-      if (err?.status === 401 || err?.status === 403 || err?.status === 409) {
-        revoke({ code: err.status === 409 ? "BOARD_SCOPE_MISMATCH" : "ACCESS_REVOKED", status: err.status });
+      if (err?.status === 401 || err?.status === 403 || err?.status === 409 || err?.status === 4412) {
+        const isGen = err?.code === "GENERATION_MISMATCH" || err?.status === 4412;
+        const code = isGen
+          ? "GENERATION_MISMATCH"
+          : (err.status === 409 ? "BOARD_SCOPE_MISMATCH" : "ACCESS_REVOKED");
+        revoke({
+          code,
+          status: isGen ? 4412 : err.status,
+          ...(isGen && { reauthRequired: true }),
+          ...(err?.writerGeneration !== undefined && { writerGeneration: err.writerGeneration }),
+        });
         return;
       }
       onError({ code: "POLL_ERROR", error: err });
@@ -1477,7 +1518,8 @@ export function createBoardTransportClient({
       const code = event?.code ?? 1006;
       const reason = event?.reason ?? "";
       if (REVOCATION_CLOSE_CODES.has(code)) {
-        revoke({ code, reason, status: code === 4409 ? 409 : 403 });
+        const status = code === 4412 ? 4412 : (code === 4409 ? 409 : 403);
+        revoke({ code, reason, status });
         return;
       }
       if (!syncedThisSocket && recordSyncFailure(opened ? "websocket_sync_failed" : "websocket_upgrade_failed")) return;
@@ -1554,11 +1596,36 @@ export function createBoardTransportClient({
 // Fetch board state and hydrate preview documents for initial and newly added cards.
 export function connectBoard(endpoint, options = {}) {
   const documents = new Map();
+  let currentWriterGeneration = Number.isInteger(options.writerGeneration) && options.writerGeneration >= 1
+    ? options.writerGeneration
+    : null;
   const docKey = card => (card.revisionId ? `${card.id}@${card.revisionId}` : card.id);
+
+  function generationMismatchError(nextGen) {
+    return Object.assign(new Error("Board unavailable"), {
+      status: 409,
+      code: "GENERATION_MISMATCH",
+      reauthRequired: true,
+      writerGeneration: nextGen,
+      receivedGeneration: currentWriterGeneration,
+    });
+  }
+
+  function noteGeneration(state) {
+    if (Number.isInteger(state?.writerGeneration) && state.writerGeneration >= 1) {
+      if (currentWriterGeneration !== null && state.writerGeneration !== currentWriterGeneration) {
+        throw generationMismatchError(state.writerGeneration);
+      }
+      currentWriterGeneration = state.writerGeneration;
+    }
+  }
 
   async function requestState(change, includePreviews) {
     const payload = { change, includePreviews };
     if (options.target !== undefined) payload.target = options.target;
+    if (change !== undefined && currentWriterGeneration !== null) {
+      payload.writerGeneration = currentWriterGeneration;
+    }
     const response = await fetch(endpoint, {
       method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
       headers: { "Content-Type": "application/json" },
@@ -1570,9 +1637,13 @@ export function connectBoard(endpoint, options = {}) {
       throw Object.assign(new Error("Board unavailable"), {
         status: response.status,
         code: data?.error,
+        ...(data?.reauthRequired && { reauthRequired: true }),
+        ...(data?.writerGeneration !== undefined && { writerGeneration: data.writerGeneration }),
       });
     }
-    return response.json();
+    const data = await response.json();
+    noteGeneration(data);
+    return data;
   }
 
   function hydrateCachedPreviews(cards) {
@@ -1676,6 +1747,7 @@ export function connectBoard(endpoint, options = {}) {
         y: change.y,
         version: change.version,
         clientOpId,
+        ...(currentWriterGeneration !== null && { writerGeneration: currentWriterGeneration }),
       });
       if (!sent.ok) {
         return httpSync(change);
@@ -1792,8 +1864,8 @@ export function connectBoard(endpoint, options = {}) {
     function runSnapshotHydration(baseState, gen) {
       void hydrateStateWithPreviews(baseState, gen, { preserveBuffers: true }).catch(err => {
         if (stopped || gen !== hydrationGen) return;
-        if (err?.status === 401 || err?.status === 403 || err?.status === 409) {
-          terminateAccess(err.status);
+        if (err?.status === 401 || err?.status === 403 || err?.status === 409 || err?.status === 4412) {
+          terminateAccess(err?.code === "GENERATION_MISMATCH" ? 4412 : err.status);
           return;
         }
         handlers.onDisconnected?.();
@@ -1836,8 +1908,8 @@ export function connectBoard(endpoint, options = {}) {
         emit(merged);
       } catch (err) {
         if (stopped) return;
-        if (err?.status === 401 || err?.status === 403 || err?.status === 409) {
-          terminateAccess(err.status);
+        if (err?.status === 401 || err?.status === 403 || err?.status === 409 || err?.status === 4412) {
+          terminateAccess(err?.code === "GENERATION_MISMATCH" ? 4412 : err.status);
         }
       } finally {
         metadataInFlight = false;
@@ -1867,6 +1939,12 @@ export function connectBoard(endpoint, options = {}) {
       poll: httpSync,
       pollIntervalMs: options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
       onSnapshot(frame) {
+        try {
+          noteGeneration(frame);
+        } catch {
+          terminateAccess(4412);
+          return;
+        }
         if (hydrationRetryTimer !== null) {
           clearTimeout(hydrationRetryTimer);
           hydrationRetryTimer = null;
@@ -1903,6 +1981,12 @@ export function connectBoard(endpoint, options = {}) {
         }
       },
       onReplay(frame) {
+        try {
+          noteGeneration(frame);
+        } catch {
+          terminateAccess(4412);
+          return;
+        }
         if (hydrating || !latestState) {
           if (frame.people) bufferedPeople = frame.people;
           if (Array.isArray(frame.activeActorIds)) bufferedActiveActorIds = frame.activeActorIds;
@@ -1998,7 +2082,11 @@ export function connectBoard(endpoint, options = {}) {
         if (err?.code === "POLL_ERROR") handlers.onDisconnected?.();
       },
       onRevoked(detail) {
-        const status = detail?.status ?? (detail?.code === 4409 || detail?.code === "BOARD_SCOPE_MISMATCH" ? 409 : 403);
+        const status = detail?.status ?? (
+          detail?.code === 4412 || detail?.code === "GENERATION_MISMATCH"
+            ? 4412
+            : (detail?.code === 4409 || detail?.code === "BOARD_SCOPE_MISMATCH" ? 409 : 403)
+        );
         terminateAccess(status);
       },
     });
