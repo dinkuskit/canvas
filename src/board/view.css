@@ -41,7 +41,7 @@
   padding:14px; overflow:auto; box-sizing:border-box;
 }
 .board .chat-drawer[hidden] { display:none }
-.board main { flex:1; min-width:0; min-height:0; position:relative; touch-action:none; user-select:none; overflow:clip; overscroll-behavior:contain; cursor:grab;
+.board main { flex:1; min-width:0; min-height:0; position:relative; touch-action:none; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; overflow:clip; overscroll-behavior:contain; cursor:grab;
   background:radial-gradient(#c9cdc9 1px, transparent 1px) #f2f3ef 0 0/20px 20px }
 .board main:active { cursor:grabbing }
 .board.panning main { cursor:grab }
@@ -54,12 +54,29 @@
 .board .empty-state strong { font-size:17px; color:#202e34 }
 .board .empty-state p { margin:0; max-width:340px; font-size:14px }
 .board .plane { transform-origin:0 0 }
-.board article { width:480px; height:408px; background:#fff; position:absolute; display:flex; flex-direction:column; border-radius:18px; box-shadow:0 6px 20px #19322e15,0 0 0 1px #c1cac6; overflow:hidden; box-sizing:border-box }
+.board .interact-pill {
+  position:absolute; left:50%; bottom:16px; transform:translateX(-50%); z-index:35;
+  display:flex; align-items:center; gap:10px; max-width:calc(100% - 24px);
+  padding:6px 8px 6px 14px; border-radius:999px;
+  background:#18272ce8; color:#fff;
+  box-shadow:0 12px 32px #0f1d2147, 0 0 0 1px #ffffff26;
+  backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px);
+  pointer-events:auto; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none;
+}
+.board .interact-pill[hidden] { display:none }
+.board .interact-pill span { font-size:13px; color:#dbe5e8; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.board .interact-pill strong { color:#fff; font-weight:700 }
+.board .interact-pill [data-action="exit-interact"] {
+  min-height:44px; min-width:44px; padding:0 16px; border-radius:999px; border:0;
+  background:#fff; color:#18272c; font-size:13px; font-weight:700; flex-shrink:0; white-space:nowrap;
+}
+.board article { width:480px; height:408px; background:#fff; position:absolute; display:flex; flex-direction:column; border-radius:18px; box-shadow:0 6px 20px #19322e15,0 0 0 1px #c1cac6; overflow:hidden; box-sizing:border-box; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none }
 .board article[hidden] { display:none }
 .board article.focused-card { z-index:5; box-shadow:0 14px 36px #19322e2b,0 0 0 2px #246958 }
+.board article.selected-card { z-index:6; box-shadow:0 14px 36px #184e772e,0 0 0 2.5px #2563eb }
 .board article.interacting { z-index:10; box-shadow:0 16px 40px #19322e36,0 0 0 3px #1d7a64 }
 .board article.resizing-card { z-index:11; box-shadow:0 16px 40px #19322e36,0 0 0 2px #1d7a64 }
-.board article .card-head { height:44px; padding:4px 10px; gap:6px; flex-shrink:0; box-sizing:border-box }
+.board article .card-head { height:44px; padding:4px 10px; gap:6px; flex-shrink:0; box-sizing:border-box; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none }
 .board article .page-badge {
   font-style:normal; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.04em;
   background:#eef2ef; color:#2b473e; padding:3px 7px; border-radius:999px; flex-shrink:0;
@@ -76,7 +93,7 @@
 .board article .screen-bar {
   display:flex; align-items:center; gap:5px; flex-wrap:wrap; flex-shrink:0;
   padding:4px 10px; background:#fafaf7; border-top:1px solid #eceee8; border-bottom:1px solid #e3e5df;
-  box-sizing:border-box;
+  box-sizing:border-box; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none;
 }
 .board article .viewport-badge {
   font-size:11px; font-weight:600; font-variant-numeric:tabular-nums;
@@ -96,13 +113,14 @@
 .board article.interacting .preview-slot { touch-action:pan-y; overscroll-behavior:contain }
 .board article.interacting iframe { pointer-events:auto; touch-action:pan-y }
 .board.resizing iframe { pointer-events:none !important }
-.board article .resize-handle { position:absolute; z-index:7; touch-action:none; user-select:none }
+.board .resize-handle { position:absolute; z-index:7; touch-action:none; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none }
 .board article .resize-handle-e { top:80px; right:0; bottom:28px; width:14px; cursor:ew-resize }
 .board article .resize-handle-e::after {
   content:""; position:absolute; top:50%; right:3px; width:3px; height:32px;
   transform:translateY(-50%); border-radius:999px; background:#9aa8a3; opacity:.45;
   transition:opacity .12s, background-color .12s;
 }
+.board article.selected-card .resize-handle-e::after { opacity:.95; background:#2563eb; width:4px; height:40px }
 .board article .resize-handle-e:hover::after,
 .board article.resizing-card .resize-handle-e::after { opacity:1; background:#1d7a64 }
 .board article .resize-handle-se { right:0; bottom:0; width:28px; height:28px; cursor:nwse-resize; z-index:8 }
@@ -110,6 +128,10 @@
   content:""; position:absolute; right:5px; bottom:5px; width:12px; height:12px;
   background:linear-gradient(135deg, transparent 42%, #7f8f89 42%, #7f8f89 54%, transparent 54%, transparent 72%, #7f8f89 72%, #7f8f89 84%, transparent 84%);
   opacity:.7; transition:opacity .12s;
+}
+.board article.selected-card .resize-handle-se::after {
+  opacity:1;
+  background:linear-gradient(135deg, transparent 36%, #2563eb 36%, #2563eb 52%, transparent 52%, transparent 68%, #2563eb 68%, #2563eb 84%, transparent 84%);
 }
 .board article .resize-handle-se:hover::after,
 .board article.resizing-card .resize-handle-se::after { opacity:1 }
@@ -134,8 +156,9 @@
 .board article:active { box-shadow:0 14px 36px #19322e30,0 0 0 2px #397866 }
 
 @media (pointer: coarse) {
-  .board article .resize-handle-se { width:36px; height:36px }
-  .board article .resize-handle-e { width:18px; bottom:36px }
+  .board article .resize-handle-se { width:40px; height:40px }
+  .board article .resize-handle-e { width:22px; bottom:40px }
+  .board article.selected-card .resize-handle-se { background:radial-gradient(circle at 100% 100%, #2563eb24 0%, #2563eb24 62%, transparent 64%) }
 }
 
 @media (max-width:760px) {

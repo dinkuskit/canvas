@@ -19,8 +19,8 @@ const MAX_SPARE_PREVIEWS = 8;
 const MAX_WS_PAYLOAD_BYTES = 16_384;
 const DRAG_BROADCAST_INTERVAL_MS = 40;
 const REMOTE_DRAG_TTL_MS = 5_000;
-const DOUBLE_TAP_WINDOW_MS = 350;
-const DOUBLE_TAP_MAX_DIST = 28;
+const DOUBLE_TAP_WINDOW_MS = 320;
+const DOUBLE_TAP_MAX_DIST = 24;
 const FORBIDDEN_PREVIEW_KEYS = new Set(["preview", "previews", "srcdoc", "previewhtml"]);
 const REVOCATION_CLOSE_CODES = new Set([4401, 4403, 4409, 4412]);
 
@@ -136,6 +136,10 @@ export function mountBoard(root, sync, onPreview, options = {}) {
           <p>Add a storefront page or variant from your host to start arranging.</p>
         </div>
         <div class="plane"></div>
+        <div class="interact-pill" data-interact-pill role="region" aria-label="Scroll mode controls" hidden>
+          <span>Scrolling <strong data-interact-label></strong></span>
+          <button type="button" data-action="exit-interact">Done scrolling</button>
+        </div>
       </main>
     </div>
     <nav class="mobile-tabs" aria-label="Board views" hidden>
@@ -159,6 +163,9 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   const main = root.querySelector("main");
   const plane = root.querySelector(".plane");
   const emptyState = root.querySelector(".empty-state");
+  const interactPill = root.querySelector("[data-interact-pill]");
+  const interactLabel = root.querySelector("[data-interact-label]");
+  const exitInteractBtn = root.querySelector('[data-action="exit-interact"]');
   const status = root.querySelector("[role=status]");
   const output = root.querySelector("output");
   const overviewBtn = root.querySelector('[data-action="overview"]');
@@ -197,6 +204,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   const viewport = {
     mode: "overview", // "overview" | "focus" | "compare"
     focusedCardId: null,
+    selectedCardId: null,
     interactingCardId: null,
     compareIds: [],
     scale: 1,
@@ -371,11 +379,15 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     view.node.hidden = hidden;
   }
 
-  function syncCard(view, { focused, interacting, selected, selectable, multi }) {
+  function syncCard(view, { focused, selectedCard, interacting, selected, selectable, multi }) {
     if (view.focused !== focused) {
       view.focused = focused;
       view.node.classList.toggle("focused-card", focused);
       view.focusBtn.ariaPressed = String(focused);
+    }
+    if (view.selectedCard !== selectedCard) {
+      view.selectedCard = selectedCard;
+      view.node.classList.toggle("selected-card", selectedCard);
     }
     if (view.interacting !== interacting) {
       view.interacting = interacting;
@@ -404,6 +416,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     const card = cards.find(item => item.id === cardId);
     const view = nodes.get(cardId);
     if (!card || !view) return;
+    viewport.selectedCardId = card.id;
     viewport.interactingCardId = card.id;
     syncChrome();
     syncPreviews();
@@ -422,6 +435,8 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       if (restoreFocus) prevView.interactBtn.focus();
     }
   }
+
+  exitInteractBtn.onclick = () => exitInteract(false);
 
   function camera(focusFirst = false) {
     plane.style.transform = `translate(${viewport.left}px,${viewport.top}px) scale(${viewport.scale})`;
@@ -489,11 +504,17 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     tabFocus.ariaPressed = String(viewport.activeTab === "focus");
     tabChat.ariaPressed = String(viewport.activeTab === "chat");
     tabFocus.disabled = cards.length === 0;
+    const interactingCard = viewport.interactingCardId
+      ? cards.find(card => card.id === viewport.interactingCardId)
+      : null;
+    interactPill.hidden = !interactingCard;
+    if (interactingCard) interactLabel.textContent = interactingCard.label;
     for (const card of cards) {
       const view = nodes.get(card.id);
       if (!view) continue;
       syncCard(view, {
         focused: viewport.mode === "focus" && viewport.focusedCardId === card.id,
+        selectedCard: viewport.selectedCardId === card.id,
         interacting: viewport.interactingCardId === card.id,
         selected: viewport.compareIds.includes(card.id),
         selectable: cards.length > 2,
@@ -1062,6 +1083,9 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       viewport.focusedCardId = null;
       if (viewport.mode === "focus") viewport.mode = "overview";
     }
+    if (viewport.selectedCardId && !cards.some(card => card.id === viewport.selectedCardId)) {
+      viewport.selectedCardId = null;
+    }
     if (viewport.interactingCardId && !cards.some(card => card.id === viewport.interactingCardId)) {
       viewport.interactingCardId = null;
     }
@@ -1142,7 +1166,9 @@ export function mountBoard(root, sync, onPreview, options = {}) {
 
   function wipeBoard(terminalStatus = null) {
     cancelGesture();
+    viewport.selectedCardId = null;
     viewport.interactingCardId = null;
+    interactPill.hidden = true;
     conflict = false;
     waiting.length = 0;
     remoteDrags.clear();
@@ -1245,7 +1271,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     if (!jumpMenu.hidden && !event.target.closest(".jump-wrap")) {
       closeJump(false);
     }
-    if (viewport.interactingCardId && !event.target.closest("article.interacting")) {
+    if (viewport.interactingCardId && !event.target.closest("article.interacting, [data-interact-pill]")) {
       exitInteract(false);
     }
   };
@@ -1281,8 +1307,13 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       distance: Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)),
     };
   }
+  main.oncontextmenu = event => {
+    if (!event.target.closest("article.interacting .preview-slot")) {
+      event.preventDefault();
+    }
+  };
   main.onwheel = event => {
-    if (viewport.interactingCardId && event.target.closest("article.interacting")) {
+    if (viewport.interactingCardId && event.target.closest("article.interacting, [data-interact-pill]")) {
       return;
     }
     event.preventDefault();
@@ -1292,7 +1323,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     zoom(Math.exp(-event.deltaY * units * .002), event.clientX - rect.left, event.clientY - rect.top);
   };
   main.onpointerdown = event => {
-    if (waiting.length || pointers.size >= 2 || event.target.closest("button") || event.button !== 0) return;
+    if (waiting.length || pointers.size >= 2 || event.target.closest("button, [data-interact-pill]") || event.button !== 0) return;
     if (viewport.interactingCardId && !event.target.closest("article.interacting")) {
       exitInteract(false);
     }
@@ -1305,6 +1336,8 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       const card = viewport.mode !== "compare" && cards.find(item => nodes.get(item.id)?.node === node);
       if (!card) return;
       const view = nodes.get(card.id);
+      viewport.selectedCardId = card.id;
+      syncChrome();
       pointers.set(event.pointerId, event);
       main.setPointerCapture(event.pointerId);
       root.classList.add("resizing");
@@ -1338,12 +1371,20 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     }
     const node = event.target.closest("article");
     const slotTarget = event.target.closest(".preview-slot");
+    const clickedCard = cards.find(item => nodes.get(item.id)?.node === node) ?? null;
+    const isTouch = event.pointerType === "touch";
     const panning = readOnly || viewport.panMode || viewport.spacePan || viewport.mode === "compare";
-    const card = !panning && cards.find(item => nodes.get(item.id)?.node === node);
+    // On touch, dragging an unselected screen's preview body pans the canvas instead
+    // of accidentally flinging screens; dragging .card-head, .screen-bar, or a selected
+    // screen moves the screen smoothly.
+    const touchPanOnUnselectedBody = isTouch && Boolean(slotTarget) &&
+      Boolean(clickedCard) && viewport.selectedCardId !== clickedCard.id;
+    const card = (!panning && !touchPanOnUnselectedBody) ? clickedCard : null;
     drag = {
       view: card && nodes.get(card.id),
       card,
-      tapCardId: slotTarget ? node?.dataset.id : null,
+      clickedCardId: clickedCard?.id ?? null,
+      tapCardId: slotTarget ? clickedCard?.id ?? null : null,
       generation: boardWriterGeneration,
       x: event.clientX,
       y: event.clientY,
@@ -1421,7 +1462,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       return;
     }
     clearResizingState();
-    const { change, generation, resize: wasResize, tapCardId, x: startX, y: startY } = drag;
+    const { change, generation, resize: wasResize, clickedCardId, tapCardId, x: startX, y: startY } = drag;
     drag = null;
     if (wasResize) {
       if (change) {
@@ -1444,18 +1485,32 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       }
       return;
     }
-    if (!change && tapCardId &&
-        Math.hypot(event.clientX - startX, event.clientY - startY) < 8) {
-      const now = Date.now();
-      if (lastSlotTap &&
-          lastSlotTap.cardId === tapCardId &&
-          now - lastSlotTap.at <= DOUBLE_TAP_WINDOW_MS &&
-          Math.hypot(event.clientX - lastSlotTap.x, event.clientY - lastSlotTap.y) <= DOUBLE_TAP_MAX_DIST) {
-        lastSlotTap = null;
-        enterInteract(tapCardId);
+    const movedDist = Math.hypot(event.clientX - startX, event.clientY - startY);
+    if (!change && movedDist < 8) {
+      if (clickedCardId) {
+        if (viewport.selectedCardId !== clickedCardId) {
+          viewport.selectedCardId = clickedCardId;
+          syncChrome();
+        }
+        if (tapCardId) {
+          const now = Date.now();
+          if (lastSlotTap &&
+              lastSlotTap.cardId === tapCardId &&
+              now - lastSlotTap.at <= DOUBLE_TAP_WINDOW_MS &&
+              Math.hypot(event.clientX - lastSlotTap.x, event.clientY - lastSlotTap.y) <= DOUBLE_TAP_MAX_DIST) {
+            lastSlotTap = null;
+            enterInteract(tapCardId);
+            return;
+          }
+          lastSlotTap = { cardId: tapCardId, x: event.clientX, y: event.clientY, at: now };
+        }
         return;
       }
-      lastSlotTap = { cardId: tapCardId, x: event.clientX, y: event.clientY, at: now };
+      if (viewport.selectedCardId || viewport.interactingCardId) {
+        viewport.selectedCardId = null;
+        if (viewport.interactingCardId) exitInteract(false);
+        else syncChrome();
+      }
       return;
     }
     if (change) {
