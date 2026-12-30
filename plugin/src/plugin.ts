@@ -1,6 +1,7 @@
 import type { Block, BlockResponse, EditorDraftSnapshot } from "@emdash-cms/blocks/server";
 import type { PluginContext, SandboxedPlugin, SandboxedRouteContext } from "emdash/plugin";
 import { z } from "zod";
+import { BridgeBudgetError, type BudgetGate, isBridgeBudgetError, runWithBudget } from "./budget.js";
 import { cleanText, findText, pageText, replaceText } from "./page-text.js";
 import type { Target } from "./page-text.js";
 
@@ -53,7 +54,40 @@ interface Share {
 const SHARE_TTL = 7 * 24 * 60 * 60 * 1000;
 const MAX_PROPOSALS = 20;
 const MAX_DESIGNS = 60;
+const SHARE_PAGE_LIMIT = 100;
+const SHARE_MAX_SCAN_PAGES = 5;
+const PANEL_TAIL_RESERVE = 3;
+const SHARE_WRITE_RESERVE = 6;
+const IN_PROGRESS_CLAIM_TTL_MS = 30_000;
+const UNSHARE_MAX_ATTEMPTS = 3;
+const CLEANUP_TASK = "canvas-share-cleanup";
+const CLEANUP_SCHEDULE = "0 * * * *";
+const CLEANUP_CURSOR_KEY = "share_cleanup_cursor";
+const ACTIVE_SHARE_KEY = "active_share";
+const CRON_SWEEP_CALL_LIMIT = 27;
+const CRON_QUERY_PAGE_LIMIT = 12;
 const BOARD_DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/dinkuskit/canvas/tree/main/worker";
+
+interface ActiveShareLock {
+  shareId: string;
+  expiresAt: string;
+  claimedAt?: string;
+  leaseUntil?: string;
+  state?: "pending" | "active";
+}
+
+function isActiveInProgressClaim(lock: ActiveShareLock, now: number): boolean {
+  if (lock.state === "active") return false;
+  if (typeof lock.leaseUntil === "string") {
+    const leaseUntil = Date.parse(lock.leaseUntil);
+    if (Number.isFinite(leaseUntil)) return leaseUntil > now;
+  }
+  if (typeof lock.claimedAt === "string") {
+    const claimedAt = Date.parse(lock.claimedAt);
+    if (Number.isFinite(claimedAt)) return now - claimedAt < IN_PROGRESS_CLAIM_TTL_MS;
+  }
+  return false;
+}
 
 // Storage values are typed by the collection's declared shape.
 const proposals = (ctx: PluginContext) => ctx.storage.proposals!;
@@ -135,60 +169,79 @@ async function proposalsFor(ctx: PluginContext, entryId: string) {
     .sort((a, b) => a.data.createdAt.localeCompare(b.data.createdAt));
 }
 
-async function activeShares(ctx: PluginContext) {
-  const { items } = await shares(ctx).query({ limit: 100 });
-  const live: Array<{ id: string; data: Share }> = [];
-  for (const item of items as typeof live) {
-    if (Date.parse(item.data.expiresAt) > Date.now()) live.push(item);
-    else await shares(ctx).delete(item.id);
-  }
-  return live.sort((a, b) => a.data.createdAt.localeCompare(b.data.createdAt));
+interface ActiveSharesResult {
+  live: Array<{ id: string; data: Share }>;
+  truncated: boolean;
 }
 
-async function upsertSharedDesign(
+async function activeShares(
   ctx: PluginContext,
-  input: Omit<SharedDesign, "placementId" | "designId" | "revisionId" | "createdAt"> & { baseRevision?: string },
-): Promise<{ shareId: string; design: SharedDesign } | { error: "TOO_MANY_DESIGNS" }> {
+  gate: BudgetGate,
+  { reserveTail = 0, maxPages = SHARE_MAX_SCAN_PAGES }: { reserveTail?: number; maxPages?: number } = {},
+): Promise<ActiveSharesResult> {
   const now = Date.now();
-  const createdAt = new Date(now).toISOString();
-  const expiresAt = new Date(now + SHARE_TTL).toISOString();
-  const live = await activeShares(ctx);
+  const nowIso = new Date(now).toISOString();
+  const live: Array<{ id: string; data: Share }> = [];
+  let cursor: string | undefined;
+  let truncated = false;
 
-  if (live.length) {
-    const primary = live[0]!;
-    const current = designsOf(primary.id, primary.data).slice();
-    const primaryDesignId = primary.data.primaryDesignId ?? current[0]!.designId;
-    const matchIndex = current.findIndex(d =>
-      d.pageId === input.pageId && targetEquals(d.target, input.target) && d.text === input.text);
-    if (matchIndex !== -1) {
-      const existing = current[matchIndex]!;
-      const updated: SharedDesign = {
-        ...existing,
-        pageTitle: input.pageTitle,
-        route: input.route,
-        revisionId: revisionIdOf(input.baseRevision, createdAt, [existing.placementId, existing.designId, input.pageId]),
-        label: input.label,
-        before: input.before,
-        text: input.text,
-        limit: input.limit,
-        by: input.by,
-        createdAt,
-      };
-      current[matchIndex] = updated;
-      await shares(ctx).put(primary.id, shareRecord(current, primary.data.sharedBy, primary.data.createdAt, primary.data.expiresAt, primaryDesignId));
-      return { shareId: primary.id, design: updated };
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+    if (gate.remaining() <= reserveTail) {
+      truncated = true;
+      break;
     }
-    if (current.length >= MAX_DESIGNS) return { error: "TOO_MANY_DESIGNS" };
-    const placementId = `plc_${crypto.randomUUID()}`;
-    const designId = `dsn_${crypto.randomUUID()}`;
-    const added: SharedDesign = {
-      placementId,
-      designId,
-      pageId: input.pageId,
+    const page = await shares(ctx).query({
+      where: { expiresAt: { gt: nowIso } },
+      orderBy: { createdAt: "asc" },
+      limit: SHARE_PAGE_LIMIT,
+      ...(cursor !== undefined && { cursor }),
+    });
+    for (const item of page.items as Array<{ id: string; data: Share }>) {
+      if (Date.parse(item.data.expiresAt) > now) live.push(item);
+    }
+    if (!page.hasMore) {
+      truncated = false;
+      break;
+    }
+    if (!page.cursor || pageIndex + 1 >= maxPages) {
+      truncated = true;
+      break;
+    }
+    cursor = page.cursor;
+  }
+
+  live.sort((a, b) => a.data.createdAt.localeCompare(b.data.createdAt));
+  return { live, truncated };
+}
+
+type ShareUpsertInput = Omit<SharedDesign, "placementId" | "designId" | "revisionId" | "createdAt"> & {
+  baseRevision?: string;
+};
+type ShareUpsertResult =
+  | { shareId: string; design: SharedDesign }
+  | { error: "TOO_MANY_DESIGNS" | "SHARE_SCAN_TRUNCATED" | "SHARE_CONFLICT" };
+
+async function addDesignToShare(
+  ctx: PluginContext,
+  shareId: string,
+  input: ShareUpsertInput,
+  now: number,
+): Promise<ShareUpsertResult> {
+  const row = await shares(ctx).getVersioned(shareId) as { value: Share; revision: string } | null;
+  if (!row || Date.parse(row.value.expiresAt) <= now) return { error: "SHARE_CONFLICT" };
+  const primary = row.value;
+  const createdAt = new Date(now).toISOString();
+  const current = designsOf(shareId, primary).slice();
+  const primaryDesignId = primary.primaryDesignId ?? current[0]!.designId;
+  const matchIndex = current.findIndex(d =>
+    d.pageId === input.pageId && targetEquals(d.target, input.target) && d.text === input.text);
+  if (matchIndex !== -1) {
+    const existing = current[matchIndex]!;
+    const updated: SharedDesign = {
+      ...existing,
       pageTitle: input.pageTitle,
       route: input.route,
-      revisionId: revisionIdOf(input.baseRevision, createdAt, [placementId, designId, input.pageId]),
-      target: input.target,
+      revisionId: revisionIdOf(input.baseRevision, createdAt, [existing.placementId, existing.designId, input.pageId]),
       label: input.label,
       before: input.before,
       text: input.text,
@@ -196,9 +249,58 @@ async function upsertSharedDesign(
       by: input.by,
       createdAt,
     };
-    current.push(added);
-    await shares(ctx).put(primary.id, shareRecord(current, primary.data.sharedBy, primary.data.createdAt, primary.data.expiresAt, primaryDesignId));
-    return { shareId: primary.id, design: added };
+    current[matchIndex] = updated;
+    const saved = await shares(ctx).compareAndSet(
+      shareId,
+      row.revision,
+      shareRecord(current, primary.sharedBy, primary.createdAt, primary.expiresAt, primaryDesignId),
+    );
+    return saved.applied ? { shareId, design: updated } : { error: "SHARE_CONFLICT" };
+  }
+  if (current.length >= MAX_DESIGNS) return { error: "TOO_MANY_DESIGNS" };
+  const placementId = `plc_${crypto.randomUUID()}`;
+  const designId = `dsn_${crypto.randomUUID()}`;
+  const added: SharedDesign = {
+    placementId,
+    designId,
+    pageId: input.pageId,
+    pageTitle: input.pageTitle,
+    route: input.route,
+    revisionId: revisionIdOf(input.baseRevision, createdAt, [placementId, designId, input.pageId]),
+    target: input.target,
+    label: input.label,
+    before: input.before,
+    text: input.text,
+    limit: input.limit,
+    by: input.by,
+    createdAt,
+  };
+  current.push(added);
+  const saved = await shares(ctx).compareAndSet(
+    shareId,
+    row.revision,
+    shareRecord(current, primary.sharedBy, primary.createdAt, primary.expiresAt, primaryDesignId),
+  );
+  return saved.applied ? { shareId, design: added } : { error: "SHARE_CONFLICT" };
+}
+
+async function upsertSharedDesign(
+  ctx: PluginContext,
+  gate: BudgetGate,
+  input: ShareUpsertInput,
+): Promise<ShareUpsertResult> {
+  const now = Date.now();
+  const createdAt = new Date(now).toISOString();
+  const expiresAt = new Date(now + SHARE_TTL).toISOString();
+  const { live, truncated } = await activeShares(ctx, gate, {
+    reserveTail: SHARE_WRITE_RESERVE + PANEL_TAIL_RESERVE,
+  });
+
+  if (live.length) {
+    return addDesignToShare(ctx, live[0]!.id, input, now);
+  }
+  if (truncated) {
+    return { error: "SHARE_SCAN_TRUNCATED" };
   }
 
   const shareId = crypto.randomUUID();
@@ -220,7 +322,89 @@ async function upsertSharedDesign(
     by: input.by,
     createdAt,
   };
-  await shares(ctx).put(shareId, shareRecord([first], input.by, createdAt, expiresAt));
+  let claimRevision: string | undefined;
+  let claimLeaseUntilMs: number | undefined;
+  if (ctx.kv) {
+    const lock = await ctx.kv.getVersioned<ActiveShareLock>(ACTIVE_SHARE_KEY);
+    if (lock?.value && Date.parse(lock.value.expiresAt) > now) {
+      const existing = await shares(ctx).get(lock.value.shareId) as Share | null;
+      if (existing && Date.parse(existing.expiresAt) > now) {
+        return addDesignToShare(ctx, lock.value.shareId, input, now);
+      }
+      if (isActiveInProgressClaim(lock.value, now)) {
+        return { error: "SHARE_CONFLICT" };
+      }
+    }
+    const leaseUntilMs = now + IN_PROGRESS_CLAIM_TTL_MS;
+    const claimed = await ctx.kv.compareAndSet(ACTIVE_SHARE_KEY, lock?.revision ?? null, {
+      shareId,
+      expiresAt,
+      claimedAt: createdAt,
+      leaseUntil: new Date(leaseUntilMs).toISOString(),
+      state: "pending",
+    } satisfies ActiveShareLock);
+    if (!claimed.applied) {
+      const winner = await ctx.kv.get<ActiveShareLock>(ACTIVE_SHARE_KEY);
+      if (winner && Date.parse(winner.expiresAt) > now) {
+        return addDesignToShare(ctx, winner.shareId, input, now);
+      }
+      return { error: "SHARE_CONFLICT" };
+    }
+    claimRevision = claimed.revision;
+    claimLeaseUntilMs = leaseUntilMs;
+  }
+
+  const releaseClaim = async (keepPanelReserve: boolean): Promise<void> => {
+    if (!ctx.kv || !claimRevision) return;
+    const needed = keepPanelReserve ? 1 + PANEL_TAIL_RESERVE : 1;
+    if (!gate.canAfford(needed)) return;
+    try {
+      if (typeof ctx.kv.compareAndDelete === "function") {
+        await ctx.kv.compareAndDelete(ACTIVE_SHARE_KEY, claimRevision);
+      } else {
+        await ctx.kv.compareAndSet(ACTIVE_SHARE_KEY, claimRevision, {
+          shareId,
+          expiresAt: new Date(0).toISOString(),
+          state: "active",
+        } satisfies ActiveShareLock);
+      }
+    } catch {
+      // Best-effort release; lease expiry bounds any leaked claim.
+    }
+  };
+
+  if (claimLeaseUntilMs !== undefined && Date.now() >= claimLeaseUntilMs) {
+    await releaseClaim(true);
+    return { error: "SHARE_CONFLICT" };
+  }
+
+  let created: { applied: boolean; revision?: string };
+  try {
+    created = await shares(ctx).compareAndSet(
+      shareId,
+      null,
+      shareRecord([first], input.by, createdAt, expiresAt),
+    );
+  } catch (error) {
+    await releaseClaim(false);
+    throw error;
+  }
+  if (!created.applied) {
+    await releaseClaim(true);
+    return { error: "SHARE_CONFLICT" };
+  }
+  if (ctx.kv && claimRevision && gate.canAfford(1 + PANEL_TAIL_RESERVE)) {
+    try {
+      await ctx.kv.compareAndSet(ACTIVE_SHARE_KEY, claimRevision, {
+        shareId,
+        expiresAt,
+        claimedAt: createdAt,
+        state: "active",
+      } satisfies ActiveShareLock);
+    } catch {
+      // Share row already exists; readers check the row before consulting claim state.
+    }
+  }
   return { shareId, design: first };
 }
 
@@ -230,25 +414,51 @@ function parseUnshareValue(value: string): { shareId: string; designId?: string 
   return { shareId: value.slice(0, sep), designId: value.slice(sep + 1) || undefined };
 }
 
-async function removeSharedDesign(ctx: PluginContext, value: string, restrictPageId?: string): Promise<boolean> {
+type RemoveSharedDesignResult = "removed" | "not_found" | "conflict";
+
+async function removeSharedDesign(
+  ctx: PluginContext,
+  gate: BudgetGate,
+  value: string,
+  restrictPageId?: string,
+): Promise<RemoveSharedDesignResult> {
   const { shareId, designId } = parseUnshareValue(value);
-  const share = await shares(ctx).get(shareId) as Share | null;
-  if (!share) return false;
-  const current = designsOf(shareId, share);
-  const primaryDesignId = share.primaryDesignId ?? current[0]!.designId;
-  if (!designId) {
-    if (!restrictPageId) return shares(ctx).delete(shareId);
-    const remaining = current.filter(d => d.pageId !== restrictPageId);
-    if (remaining.length === current.length) return false;
-    if (!remaining.length) return shares(ctx).delete(shareId);
-    await shares(ctx).put(shareId, shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt, primaryDesignId));
-    return true;
+  for (let attempt = 0; attempt < UNSHARE_MAX_ATTEMPTS; attempt += 1) {
+    if (!gate.canAfford(2 + PANEL_TAIL_RESERVE)) return "conflict";
+    const row = await shares(ctx).getVersioned(shareId) as { value: Share; revision: string } | null;
+    if (!row) return "not_found";
+    const share = row.value;
+    const current = designsOf(shareId, share);
+    const primaryDesignId = share.primaryDesignId ?? current[0]!.designId;
+    if (!designId) {
+      if (!restrictPageId) {
+        if ((await shares(ctx).compareAndDelete(shareId, row.revision)).applied) return "removed";
+        continue;
+      }
+      const remaining = current.filter(d => d.pageId !== restrictPageId);
+      if (remaining.length === current.length) return "not_found";
+      const res = !remaining.length
+        ? await shares(ctx).compareAndDelete(shareId, row.revision)
+        : await shares(ctx).compareAndSet(
+          shareId,
+          row.revision,
+          shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt, primaryDesignId),
+        );
+      if (res.applied) return "removed";
+      continue;
+    }
+    const remaining = current.filter(d => !(d.designId === designId && (!restrictPageId || d.pageId === restrictPageId)));
+    if (remaining.length === current.length) return "not_found";
+    const res = !remaining.length
+      ? await shares(ctx).compareAndDelete(shareId, row.revision)
+      : await shares(ctx).compareAndSet(
+        shareId,
+        row.revision,
+        shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt, primaryDesignId),
+      );
+    if (res.applied) return "removed";
   }
-  const remaining = current.filter(d => !(d.designId === designId && (!restrictPageId || d.pageId === restrictPageId)));
-  if (remaining.length === current.length) return false;
-  if (!remaining.length) return shares(ctx).delete(shareId);
-  await shares(ctx).put(shareId, shareRecord(remaining, share.sharedBy, share.createdAt, share.expiresAt, primaryDesignId));
-  return true;
+  return "conflict";
 }
 
 async function propose(ctx: PluginContext, proposal: Omit<Proposal, "status" | "createdAt">) {
@@ -311,7 +521,14 @@ function proposalBlocks(id: string, proposal: Proposal, canShare: boolean): Bloc
 
 type Toast = NonNullable<BlockResponse["toast"]>;
 
-async function panel(ctx: PluginContext, entryId: string, route?: SandboxedRouteContext, message?: string, type: Toast["type"] = "success"): Promise<BlockResponse> {
+async function panel(
+  ctx: PluginContext,
+  gate: BudgetGate,
+  entryId: string,
+  route?: SandboxedRouteContext,
+  message?: string,
+  type: Toast["type"] = "success",
+): Promise<BlockResponse> {
   const board = await boardUrl(ctx);
   const blocks: Block[] = [];
   for (const { id, data } of await proposalsFor(ctx, entryId)) blocks.push(...proposalBlocks(id, data, Boolean(board)), { type: "divider" });
@@ -321,7 +538,8 @@ async function panel(ctx: PluginContext, entryId: string, route?: SandboxedRoute
     elements: [{ type: "button", action_id: "compose", label: "Suggest wording" }],
   });
   // Shares outlive a cleared board address, so per-page shared designs must stay visible to be stopped.
-  for (const { id, data } of await activeShares(ctx)) {
+  const { live } = await activeShares(ctx, gate);
+  for (const { id, data } of live) {
     for (const design of designsOf(id, data)) {
       if (design.pageId !== entryId) continue;
       blocks.push({ type: "divider" }, context(`Shared with your board until ${data.expiresAt.slice(0, 10)}: ${design.text}`), {
@@ -339,9 +557,14 @@ async function panel(ctx: PluginContext, entryId: string, route?: SandboxedRoute
   return { blocks, ...(message && { toast: { message, type } }) };
 }
 
-async function composer(ctx: PluginContext, draft: EditorDraftSnapshot, route?: SandboxedRouteContext): Promise<BlockResponse> {
+async function composer(
+  ctx: PluginContext,
+  gate: BudgetGate,
+  draft: EditorDraftSnapshot,
+  route?: SandboxedRouteContext,
+): Promise<BlockResponse> {
   const lines = pageText(draft.fields);
-  if (!lines.length) return panel(ctx, draft.entryId, route, "This page has no headline Canvas can suggest changes for.", "info");
+  if (!lines.length) return panel(ctx, gate, draft.entryId, route, "This page has no headline Canvas can suggest changes for.", "info");
   const options = lines.map(line => ({ value: line.id, label: `${line.label}: ${line.text}`.slice(0, 120) }));
   const target = { type: "select" as const, action_id: "target", label: "Text", options, initial_value: options[0]!.value };
   const blocks: Block[] = [{
@@ -370,12 +593,22 @@ const interactionInput = z.discriminatedUnion("type", [
   z.object({ type: z.literal("form_submit"), action_id: z.string(), values: z.record(z.string(), z.unknown()) }),
 ]);
 
-async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Promise<BlockResponse> {
+function shareErrorToast(error: "TOO_MANY_DESIGNS" | "SHARE_SCAN_TRUNCATED" | "SHARE_CONFLICT"): string {
+  if (error === "TOO_MANY_DESIGNS") {
+    return `Board limit (${MAX_DESIGNS} shared designs) reached. Stop sharing a design first.`;
+  }
+  if (error === "SHARE_SCAN_TRUNCATED") {
+    return "Too many expired shares are waiting for cleanup. Try sharing again shortly.";
+  }
+  return "Board sharing changed. Try again.";
+}
+
+async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext, gate: BudgetGate): Promise<BlockResponse> {
   const entry = route.ui?.surface === "content-editor-panel" ? route.ui.entry : undefined;
   const parsed = interactionInput.safeParse(route.input);
   if (!entry || !parsed.success) return { blocks: [context("Open Canvas from a saved page.")] };
   const input = parsed.data;
-  const again = (message?: string, type?: Toast["type"]) => panel(ctx, entry.id, route, message, type);
+  const again = (message?: string, type?: Toast["type"]) => panel(ctx, gate, entry.id, route, message, type);
   if (input.type === "page_load" || input.type === "panel_load" || input.action_id === "back") return again();
 
   // Present only on a button press, after EmDash matched it to the saved revision.
@@ -389,7 +622,7 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
     if (input.action_id === "propose") {
       const text = cleanText(input.values.text, line.limit);
       if (!text || text === line.text) {
-        return { ...await composer(ctx, draft, route), toast: { message: `Enter new wording of up to ${line.limit} characters.`, type: "error" } };
+        return { ...await composer(ctx, gate, draft, route), toast: { message: `Enter new wording of up to ${line.limit} characters.`, type: "error" } };
       }
       const id = await propose(ctx, { ...shared, before: line.text, text, by: byName(route), source: "editor" });
       return id ? again("Proposal added. The page has not changed.") : again("Decline a proposal before adding another.", "error");
@@ -400,11 +633,11 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
       if (rawVariant) {
         const cleaned = cleanText(rawVariant, line.limit);
         if (!cleaned) {
-          return { ...await composer(ctx, draft, route), toast: { message: `Enter alternative wording of up to ${line.limit} characters.`, type: "error" } };
+          return { ...await composer(ctx, gate, draft, route), toast: { message: `Enter alternative wording of up to ${line.limit} characters.`, type: "error" } };
         }
         text = cleaned;
       }
-      const result = await upsertSharedDesign(ctx, {
+      const result = await upsertSharedDesign(ctx, gate, {
         pageId: entry.id,
         pageTitle: pageTitleOf(draft.fields, entry.id),
         route: routeOf(draft.fields),
@@ -416,16 +649,19 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
         limit: line.limit,
         by: byName(route),
       });
-      if ("error" in result) return again(`Board limit (${MAX_DESIGNS} shared designs) reached. Stop sharing a design first.`, "error");
+      if ("error" in result) return again(shareErrorToast(result.error), "error");
       return again("Shared. Open the board to continue.");
     }
     return again();
   }
 
-  if (input.action_id === "compose") return composer(ctx, draft, route);
+  if (input.action_id === "compose") return composer(ctx, gate, draft, route);
   if (typeof input.value !== "string") return again();
   if (input.action_id === "unshare") {
-    await removeSharedDesign(ctx, input.value, entry.id);
+    const outcome = await removeSharedDesign(ctx, gate, input.value, entry.id);
+    if (outcome === "conflict") {
+      return again("Board sharing changed while stopping. Try again.", "error");
+    }
     return again("Sharing stopped. The page has not changed.");
   }
 
@@ -436,7 +672,7 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
     const limit = line?.limit ?? 160;
     const text = cleanText(proposal.text, limit);
     if (!text) return again("Proposal text cannot be shared.", "error");
-    const result = await upsertSharedDesign(ctx, {
+    const result = await upsertSharedDesign(ctx, gate, {
       pageId: entry.id,
       pageTitle: pageTitleOf(draft.fields, entry.id),
       route: routeOf(draft.fields),
@@ -448,7 +684,7 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
       limit,
       by: byName(route),
     });
-    if ("error" in result) return again(`Board limit (${MAX_DESIGNS} shared designs) reached. Stop sharing a design first.`, "error");
+    if ("error" in result) return again(shareErrorToast(result.error), "error");
     return again("Sent to board. Open the board to continue.");
   }
   if (input.action_id === "remove") {
@@ -480,12 +716,17 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
   return again();
 }
 
-async function overview(route: SandboxedRouteContext, ctx: PluginContext): Promise<BlockResponse> {
+async function overview(route: SandboxedRouteContext, ctx: PluginContext, gate: BudgetGate): Promise<BlockResponse> {
   const parsed = interactionInput.safeParse(route.input);
   const input = parsed.success ? parsed.data : undefined;
-  let stopped = false;
+  let toast: Toast | undefined;
   if (input?.type === "block_action" && input.action_id === "unshare" && typeof input.value === "string") {
-    stopped = await removeSharedDesign(ctx, input.value);
+    const outcome = await removeSharedDesign(ctx, gate, input.value);
+    if (outcome === "removed") {
+      toast = { message: "Sharing stopped.", type: "success" };
+    } else if (outcome === "conflict") {
+      toast = { message: "Board sharing changed while stopping. Try again.", type: "error" };
+    }
   }
   const blocks: Block[] = [{ type: "header", text: "Canvas" }];
   const { items } = await proposals(ctx).query({ orderBy: { createdAt: "desc" }, limit: 50 });
@@ -496,7 +737,7 @@ async function overview(route: SandboxedRouteContext, ctx: PluginContext): Promi
     });
   }
   if (!items.length) blocks.push(context("No proposals. Open a page and choose Canvas in the editor sidebar."));
-  const live = await activeShares(ctx);
+  const { live } = await activeShares(ctx, gate);
   const board = await boardUrl(ctx);
   blocks.push({ type: "header", text: "Shared with your board" });
   let sharedCount = 0;
@@ -537,7 +778,7 @@ async function overview(route: SandboxedRouteContext, ctx: PluginContext): Promi
       );
     }
   }
-  return { blocks, ...(stopped && { toast: { message: "Sharing stopped.", type: "success" } }) };
+  return { blocks, ...(toast && { toast }) };
 }
 
 const shareId = z.string().uuid();
@@ -555,7 +796,36 @@ async function findShare(ctx: PluginContext, id: string): Promise<Share | null> 
   return share && Date.parse(share.expiresAt) > Date.now() ? share : null;
 }
 
-async function boardOpen(route: SandboxedRouteContext, ctx: PluginContext) {
+async function boardProposalsFor(
+  ctx: PluginContext,
+  gate: BudgetGate,
+  pageIds: string[],
+): Promise<Array<{ id: string; data: Proposal }>> {
+  if (!pageIds.length) return [];
+  const allowedPages = new Set(pageIds);
+  const found: Array<{ id: string; data: Proposal }> = [];
+  let cursor: string | undefined;
+
+  while (gate.remaining() > 0) {
+    const page = await proposals(ctx).query({
+      where: { entryId: { in: pageIds }, source: "board" },
+      orderBy: { createdAt: "asc" },
+      limit: 100,
+      ...(cursor !== undefined && { cursor }),
+    });
+    for (const item of page.items as Array<{ id: string; data: Proposal }>) {
+      if (item.data.source === "board" && allowedPages.has(item.data.entryId)) {
+        found.push(item);
+      }
+    }
+    if (!page.hasMore || !page.cursor) return found;
+    cursor = page.cursor;
+  }
+
+  throw new BridgeBudgetError("route:board/open", "proposals.query", gate.spent, gate.reserved, gate.limit);
+}
+
+async function boardOpen(route: SandboxedRouteContext, ctx: PluginContext, gate: BudgetGate) {
   const input = openInput.safeParse(route.input);
   if (!input.success) return { error: "INVALID_INPUT" };
   const share = await findShare(ctx, input.data.share);
@@ -565,10 +835,7 @@ async function boardOpen(route: SandboxedRouteContext, ctx: PluginContext) {
   const primary = designs.find(d => d.designId === primaryDesignId);
   const designIds = new Set(designs.map(d => d.designId));
   const pageIds = [...new Set(designs.map(d => d.pageId))];
-  const allProposals: Array<{ id: string; data: Proposal }> = [];
-  for (const pageId of pageIds) {
-    allProposals.push(...await proposalsFor(ctx, pageId));
-  }
+  const allProposals = await boardProposalsFor(ctx, gate, pageIds);
   const replies = allProposals
     .filter(({ data }) => {
       if (data.source !== "board") return false;
@@ -641,14 +908,125 @@ async function boardPropose(route: SandboxedRouteContext, ctx: PluginContext) {
   return id ? { id, status: "open", designId: design.designId, pageId: design.pageId } : { error: "TOO_MANY_PROPOSALS" };
 }
 
+async function scheduleCleanup(ctx: PluginContext): Promise<void> {
+  await ctx.cron?.schedule(CLEANUP_TASK, { schedule: CLEANUP_SCHEDULE });
+}
+
+async function sweepExpiredShares(
+  ctx: PluginContext,
+  gate: BudgetGate,
+  nowMs = Date.now(),
+): Promise<number> {
+  const runSweep = async (cursorCtx?: PluginContext): Promise<number> => {
+    let cursor: string | undefined;
+    let cursorChanged = false;
+    if (ctx.kv) {
+      const saved = await ctx.kv.get<string>(CLEANUP_CURSOR_KEY);
+      if (typeof saved === "string" && saved) cursor = saved;
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    let deleted = 0;
+
+    while (gate.remaining() >= 3) {
+      const batchLimit = Math.min(CRON_QUERY_PAGE_LIMIT, Math.floor((gate.remaining() - 1) / 2));
+      if (batchLimit <= 0) break;
+      let page;
+      try {
+        page = await shares(ctx).query({
+          where: { expiresAt: { lte: nowIso } },
+          orderBy: { createdAt: "asc" },
+          limit: batchLimit,
+          ...(cursor !== undefined && { cursor }),
+        });
+      } catch (error) {
+        if (isBridgeBudgetError(error)) throw error;
+        if (cursor !== undefined) {
+          cursor = undefined;
+          cursorChanged = true;
+          break;
+        }
+        throw error;
+      }
+
+      let completedPage = true;
+      for (const item of page.items as Array<{ id: string; data: Share }>) {
+        if (Date.parse(item.data.expiresAt) > nowMs) continue;
+        if (gate.remaining() < 2) {
+          completedPage = false;
+          break;
+        }
+        const current = await shares(ctx).getVersioned(item.id) as { value: Share; revision: string } | null;
+        if (!current || Date.parse(current.value.expiresAt) > nowMs) continue;
+        const res = await shares(ctx).compareAndDelete(item.id, current.revision);
+        if (res.applied) deleted += 1;
+      }
+
+      if (!completedPage) break;
+      if (!page.hasMore || !page.cursor) {
+        if (cursor !== undefined) {
+          cursor = undefined;
+          cursorChanged = true;
+        }
+        break;
+      }
+      if (cursor !== page.cursor) {
+        cursor = page.cursor;
+        cursorChanged = true;
+      }
+    }
+
+    if (cursorCtx?.kv && cursorChanged) {
+      if (cursor !== undefined) await cursorCtx.kv.set(CLEANUP_CURSOR_KEY, cursor);
+      else await cursorCtx.kv.delete(CLEANUP_CURSOR_KEY);
+    }
+    return deleted;
+  };
+
+  if (ctx.kv) {
+    return gate.reserve(1, cursorCtx => runSweep(cursorCtx));
+  }
+  return runSweep();
+}
+
 const editorOnly = { public: false, permission: "content:edit_any" } as const;
 
 const plugin: SandboxedPlugin = {
+  hooks: {
+    "plugin:install": async (_event, rawCtx) =>
+      runWithBudget(rawCtx, "hook:plugin:install", ctx => scheduleCleanup(ctx)),
+    "plugin:activate": async (_event, rawCtx) =>
+      runWithBudget(rawCtx, "hook:plugin:activate", ctx => scheduleCleanup(ctx)),
+    cron: async (event, rawCtx) => {
+      await runWithBudget(
+        rawCtx,
+        "hook:cron",
+        (ctx, gate) => event.name === CLEANUP_TASK ? sweepExpiredShares(ctx, gate) : Promise.resolve(0),
+        CRON_SWEEP_CALL_LIMIT,
+      );
+    },
+  },
   routes: {
-    admin: { ...editorOnly, methods: ["POST"], handler: overview },
-    "editor/panel": { ...editorOnly, methods: ["POST"], handler: editorPanel },
-    "board/open": { ...editorOnly, methods: ["POST"], handler: boardOpen },
-    "board/propose": { ...editorOnly, methods: ["POST"], handler: boardPropose },
+    admin: {
+      ...editorOnly,
+      methods: ["POST"],
+      handler: (route, rawCtx) => runWithBudget(rawCtx, "route:admin", (ctx, gate) => overview(route, ctx, gate)),
+    },
+    "editor/panel": {
+      ...editorOnly,
+      methods: ["POST"],
+      handler: (route, rawCtx) => runWithBudget(rawCtx, "route:editor/panel", (ctx, gate) => editorPanel(route, ctx, gate)),
+    },
+    "board/open": {
+      ...editorOnly,
+      methods: ["POST"],
+      handler: (route, rawCtx) => runWithBudget(rawCtx, "route:board/open", (ctx, gate) => boardOpen(route, ctx, gate)),
+    },
+    "board/propose": {
+      ...editorOnly,
+      methods: ["POST"],
+      handler: (route, rawCtx) => runWithBudget(rawCtx, "route:board/propose", ctx => boardPropose(route, ctx)),
+    },
   },
   // Off until an administrator turns on this plugin's MCP tools. EmDash then
   // requires the mcp:tools:<plugin id> scope, which grants no content access.
