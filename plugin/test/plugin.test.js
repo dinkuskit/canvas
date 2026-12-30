@@ -66,19 +66,19 @@ test("Canvas in a real EmDash site", { timeout: 300_000 }, async t => {
   const openPanel = async () => {
     await openEditor();
     await button("Canvas").click();
-    await button("Suggest wording").waitFor();
+    await button("Share to board").or(settings.getByRole("link", { name: "1-Click Deploy Board to Cloudflare" })).first().waitFor();
   };
   const choose = async (form, option) => {
     await form.getByRole("combobox", { name: "Text" }).click();
     await page.getByRole("option", { name: option }).click();
   };
-  const propose = async (option, text) => {
-    await button("Suggest wording").click();
-    const form = settings.getByRole("group", { name: "Add proposal" });
-    await choose(form, option);
-    await form.getByLabel("New wording").fill(text);
-    await button("Add proposal").click();
-    await button("Approve").waitFor();
+  const shareLine = async option => {
+    await button("Share to board").click();
+    assert.equal(await settings.getByRole("group", { name: "Add proposal" }).count(), 0, "no manual proposal form");
+    assert.equal(await settings.getByLabel("New wording").count(), 0, "no manual wording input");
+    await choose(settings.getByRole("group", { name: "Share with board" }), option);
+    await button("Share with board").click();
+    await settings.getByRole("link", { name: /Open board/ }).first().waitFor();
   };
 
   await step("native Edit mode saves a draft with Canvas absent", async () => {
@@ -98,14 +98,66 @@ test("Canvas in a real EmDash site", { timeout: 300_000 }, async t => {
     assert.equal(await button("Canvas").count(), 0);
   });
 
-  await step("proposing, approving and cancelling write no draft", async () => {
+  let grant;
+  const tool = (name, args) => callTool(site.url, grant.token.access_token, name, args);
+  const open = () => tool("dinkus-canvas__board_open", { share: grant.share });
+
+  await step("unconfigured Canvas panel omits manual wording form and guides board setup", async () => {
     await restart({ canvas: true });
+    await openPanel();
+    await settings.getByRole("link", { name: "1-Click Deploy Board to Cloudflare" }).waitFor();
+    assert.equal(await button("Suggest wording").count(), 0, "manual Suggest wording button must not render");
+    assert.equal(await button("Share to board").count(), 0, "sharing stays hidden until a board is configured");
+    assert.equal(await settings.getByRole("group", { name: "Add proposal" }).count(), 0, "manual proposal form must not render");
+    assert.equal(await settings.getByLabel("New wording").count(), 0, "manual wording input must not render");
+  });
+
+  await step("Open board shares one line through EmDash's OAuth consent and MCP endpoint", async () => {
+    board = await startBoard(site.url);
+    await page.goto(`${site.url}/_emdash/admin/plugins-manager/dinkus-canvas/settings`);
+    await page.getByLabel("Board address").fill(`${board.origin}/open`);
+    await page.getByRole("button", { name: "Save Settings" }).first().click();
+    await page.getByText(/saved/i).first().waitFor();
+    await page.goto(`${site.url}/_emdash/admin/plugins-manager`);
+    await page.getByRole("button", { name: "Expand details" }).click();
+    await page.getByRole("switch", { name: "Enable plugin MCP tools" }).click();
+    await page.getByRole("switch", { name: "Disable plugin MCP tools" }).waitFor();
+
+    await openPanel();
+    assert.equal(await button("Suggest wording").count(), 0, "manual Suggest wording button must not render even with boardUrl set");
+    const before = contentRows(data);
+    await shareLine(/Everyday essentials/);
+    const link = settings.getByRole("link", { name: /Open board/ });
+    const url = new URL(await link.getAttribute("href"));
+    assert.deepEqual([...url.searchParams.keys()], ["site", "plugin", "share"], "the link carries identifiers only");
+
+    const [tab] = await Promise.all([context.waitForEvent("page"), link.click()]);
+    await tab.getByRole("button", { name: /Approve|Allow/ }).waitFor();
+    assert.equal(new URL(tab.url()).origin, site.url);
+    assert.deepEqual(await tab.getByRole("checkbox").evaluateAll(boxes => boxes.map(box => box.value)), ["mcp:tools:dinkus-canvas"]);
+    await tab.waitForTimeout(1_500); // EmDash ignores approval clicks during its first second.
+    await tab.getByRole("button", { name: /Approve|Allow/ }).click();
+    await tab.getByRole("heading", { name: "Everyday essentials" }).waitFor();
+    assert.equal(new URL(tab.url()).origin, board.origin);
+    await tab.getByLabel("New wording").fill("Rejected wording");
+    await tab.getByRole("button", { name: "Send proposal" }).click();
+    await tab.getByText("Sent for approval").waitFor();
+    assert.deepEqual(contentRows(data), before);
+    [grant] = board.sessions.values();
+    assert.equal(grant.token.scope, "mcp:tools:dinkus-canvas");
+    const second = await tool("dinkus-canvas__board_propose", { share: grant.share, text: "Better basics" });
+    assert.equal(second.status, "open");
+    assert.deepEqual(contentRows(data), before);
+    await tab.close();
+  });
+
+  await step("declining, approving and cancelling board proposals write no draft", async () => {
     const before = contentRows(data);
     await openPanel();
-    await propose(/Everyday essentials/, "Rejected wording");
-    await button("Decline").click();
-    await button("Decline").waitFor({ state: "detached" });
-    await propose(/Everyday essentials/, "Better basics");
+    await settings.getByText("Rejected wording").waitFor();
+    await button("Decline").first().click();
+    await settings.getByText("Rejected wording").waitFor({ state: "detached" });
+    await settings.getByText("Better basics").waitFor();
     await button("Approve").click();
     await button("Review in editor").click();
     const dialog = page.getByRole("dialog", { name: "Review proposed changes" });
@@ -113,7 +165,10 @@ test("Canvas in a real EmDash site", { timeout: 300_000 }, async t => {
     // Longer than EmDash's two second autosave delay.
     await page.waitForTimeout(3_000);
     assert.deepEqual(contentRows(data), before);
-    assert.deepEqual(pluginRows(data).map(row => [row.text, row.status]), [["Better basics", "approved"]]);
+    assert.deepEqual(
+      pluginRows(data).filter(row => row.collection === "proposals").map(row => [row.text, row.status]),
+      [["Better basics", "approved"]],
+    );
   });
 
   await step("applying the reviewed change drafts one line and publishes nothing", async () => {
@@ -130,7 +185,19 @@ test("Canvas in a real EmDash site", { timeout: 300_000 }, async t => {
   await step("a proposal for text that has since changed is refused", async () => {
     await openPanel();
     await button("Remove").click();
-    await propose(/Better basics/, "Late idea");
+    await shareLine(/Better basics/);
+    const shared = await open();
+    const updatedDesign = shared.designs.find(d => d.text === "Better basics");
+    assert.ok(updatedDesign, "updated design shared on board");
+    const late = await tool("dinkus-canvas__board_propose", {
+      share: grant.share,
+      designId: updatedDesign.designId,
+      revisionId: updatedDesign.revisionId,
+      text: "Late idea",
+    });
+    assert.equal(late.status, "open");
+    await openPanel();
+    await settings.getByText("Late idea").waitFor();
     await button("Approve").click();
     await button("Review in editor").waitFor();
     await page.getByRole("listitem").filter({ hasText: "Better basics" }).getByRole("button", { name: "Store hero", exact: true }).click();
@@ -138,7 +205,7 @@ test("Canvas in a real EmDash site", { timeout: 300_000 }, async t => {
     await until(() => draftOf(data).layout[0].headline === "Typed by hand", "hand edit");
     const before = contentRows(data);
     await button("Review in editor").click();
-    await page.getByText("This text changed after the proposal was made. Add a new proposal.").first().waitFor();
+    await page.getByText("This text changed after the proposal was made. Send a new proposal from the board.").first().waitFor();
     assert.equal(await page.getByRole("dialog", { name: "Review proposed changes" }).count(), 0);
     assert.deepEqual(contentRows(data), before);
     await button("Remove").click();
@@ -153,51 +220,9 @@ test("Canvas in a real EmDash site", { timeout: 300_000 }, async t => {
     await until(async () => /Typed by hand/.test(await live()), "published page");
   });
 
-  let grant;
-  await step("Open board shares one line through EmDash's OAuth consent and MCP endpoint", async () => {
-    board = await startBoard(site.url);
-    await openPanel();
-    await button("Suggest wording").click();
-    assert.equal(await button("Share with board").count(), 0, "sharing stays hidden until a board is configured");
-    await page.goto(`${site.url}/_emdash/admin/plugins-manager/dinkus-canvas/settings`);
-    await page.getByLabel("Board address (optional)").fill(`${board.origin}/open`);
-    await page.getByRole("button", { name: "Save Settings" }).first().click();
-    await page.getByText(/saved/i).first().waitFor();
-    await page.goto(`${site.url}/_emdash/admin/plugins-manager`);
-    await page.getByRole("button", { name: "Expand details" }).click();
-    await page.getByRole("switch", { name: "Enable plugin MCP tools" }).click();
-    await page.getByRole("switch", { name: "Disable plugin MCP tools" }).waitFor();
-
-    await openPanel();
-    const before = contentRows(data);
-    await button("Suggest wording").click();
-    await choose(settings.getByRole("group", { name: "Share with board" }), /Typed by hand/);
-    await button("Share with board").click();
-    const link = settings.getByRole("link", { name: /Open board/ });
-    const url = new URL(await link.getAttribute("href"));
-    assert.deepEqual([...url.searchParams.keys()], ["site", "plugin", "share"], "the link carries identifiers only");
-
-    const [tab] = await Promise.all([context.waitForEvent("page"), link.click()]);
-    await tab.getByRole("button", { name: /Approve|Allow/ }).waitFor();
-    assert.equal(new URL(tab.url()).origin, site.url);
-    assert.deepEqual(await tab.getByRole("checkbox").evaluateAll(boxes => boxes.map(box => box.value)), ["mcp:tools:dinkus-canvas"]);
-    await tab.waitForTimeout(1_500); // EmDash ignores approval clicks during its first second.
-    await tab.getByRole("button", { name: /Approve|Allow/ }).click();
-    await tab.getByRole("heading", { name: "Typed by hand" }).waitFor();
-    assert.equal(new URL(tab.url()).origin, board.origin);
-    await tab.getByLabel("New wording").fill("Sent from the board");
-    await tab.getByRole("button", { name: "Send proposal" }).click();
-    await tab.getByText("Sent for approval").waitFor();
-    assert.deepEqual(contentRows(data), before);
-    [grant] = board.sessions.values();
-    assert.equal(grant.token.scope, "mcp:tools:dinkus-canvas");
-    await tab.close();
-  });
-
-  const tool = (name, args) => callTool(site.url, grant.token.access_token, name, args);
-  const open = () => tool("dinkus-canvas__board_open", { share: grant.share });
-
   await step("the board's grant cannot approve, draft, publish or read other content", async () => {
+    const sent = await tool("dinkus-canvas__board_propose", { share: grant.share, text: "Sent from the board" });
+    assert.equal(sent.status, "open");
     const before = contentRows(data);
     const { id } = before.pages[0];
     const shared = await open();
@@ -233,16 +258,19 @@ test("Canvas in a real EmDash site", { timeout: 300_000 }, async t => {
     assert.ok((await open()).denied);
     await page.getByRole("switch", { name: "Enable plugin MCP tools" }).click();
     await page.getByRole("switch", { name: "Disable plugin MCP tools" }).waitFor();
-    assert.equal((await open()).text, "Typed by hand");
+    assert.equal((await open()).text, "Everyday essentials");
     setRole(data, 20); // Contributor
     assert.match((await open()).denied, /permission/i);
     setRole(data, 50);
-    assert.equal((await open()).text, "Typed by hand");
+    assert.equal((await open()).text, "Everyday essentials");
 
     const before = contentRows(data);
     await openPanel();
-    await button("Stop sharing").click();
-    await button("Stop sharing").waitFor({ state: "detached" });
+    while (await button("Stop sharing").count()) {
+      const countBefore = await button("Stop sharing").count();
+      await button("Stop sharing").first().click();
+      await until(async () => (await button("Stop sharing").count()) < countBefore, "stop sharing one design");
+    }
     assert.equal((await open()).error, "SHARE_UNAVAILABLE");
 
     await board.revoke(grant.token.refresh_token);
@@ -256,9 +284,7 @@ test("Canvas in a real EmDash site", { timeout: 300_000 }, async t => {
 
   await step("the production build runs the sandbox and keeps the same limits", async () => {
     await openPanel();
-    await button("Suggest wording").click();
-    await choose(settings.getByRole("group", { name: "Share with board" }), /Typed by hand/);
-    await button("Share with board").click();
+    await shareLine(/Typed by hand/);
     const [tab] = await Promise.all([context.waitForEvent("page"), settings.getByRole("link", { name: /Open board/ }).click()]);
     await tab.getByRole("button", { name: /Approve|Allow/ }).waitFor();
     await tab.waitForTimeout(1_500);

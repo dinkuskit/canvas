@@ -531,12 +531,31 @@ async function panel(
 ): Promise<BlockResponse> {
   const board = await boardUrl(ctx);
   const blocks: Block[] = [];
-  for (const { id, data } of await proposalsFor(ctx, entryId)) blocks.push(...proposalBlocks(id, data, Boolean(board)), { type: "divider" });
-  if (!blocks.length) blocks.push(context("Suggest new wording for this page. Nothing changes until you review it in the editor."));
-  blocks.push({
-    type: "actions",
-    elements: [{ type: "button", action_id: "compose", label: "Suggest wording" }],
-  });
+  for (const { id, data } of await proposalsFor(ctx, entryId)) {
+    blocks.push(...proposalBlocks(id, data, Boolean(board)), { type: "divider" });
+  }
+  if (board) {
+    if (!blocks.length) {
+      blocks.push(context("Share this page to your Visual Board to explore designs visually. Proposals sent from the board appear here for review before anything changes."));
+    }
+    blocks.push({
+      type: "actions",
+      elements: [{ type: "button", action_id: "share_picker", label: "Share to board" }],
+    });
+  } else {
+    blocks.push(
+      context("Connect a Visual Board to share pages for visual review and receive proposals in EmDash. Deploy the Board Worker in 1 click, paste its /open URL in Canvas settings, and turn on Canvas MCP tools."),
+      {
+        type: "actions",
+        elements: [{
+          type: "link",
+          label: "1-Click Deploy Board to Cloudflare",
+          appearance: "primary",
+          target: { kind: "external", url: BOARD_DEPLOY_URL },
+        }],
+      },
+    );
+  }
   // Shares outlive a cleared board address, so per-page shared designs must stay visible to be stopped.
   const { live } = await activeShares(ctx, gate);
   for (const { id, data } of live) {
@@ -557,33 +576,36 @@ async function panel(
   return { blocks, ...(message && { toast: { message, type } }) };
 }
 
-async function composer(
+async function sharePicker(
   ctx: PluginContext,
   gate: BudgetGate,
   draft: EditorDraftSnapshot,
   route?: SandboxedRouteContext,
 ): Promise<BlockResponse> {
+  if (!await boardUrl(ctx)) {
+    return panel(ctx, gate, draft.entryId, route, "Set a Board address in Canvas settings to share with your Visual Board.", "info");
+  }
   const lines = pageText(draft.fields);
-  if (!lines.length) return panel(ctx, gate, draft.entryId, route, "This page has no headline Canvas can suggest changes for.", "info");
+  if (!lines.length) {
+    return panel(ctx, gate, draft.entryId, route, "This page has no headline Canvas can share with the board.", "info");
+  }
   const options = lines.map(line => ({ value: line.id, label: `${line.label}: ${line.text}`.slice(0, 120) }));
   const target = { type: "select" as const, action_id: "target", label: "Text", options, initial_value: options[0]!.value };
-  const blocks: Block[] = [{
-    type: "form", block_id: "propose",
-    fields: [target, { type: "text_input", action_id: "text", label: "New wording" }],
-    submit: { action_id: "propose", label: "Add proposal" },
-  }];
-  if (await boardUrl(ctx)) {
-    blocks.push({ type: "divider" }, context("Or show this line or an alternative variant on your connected board. Collaborators see only shared designs and can send proposals back."), {
-      type: "form", block_id: "share",
-      fields: [
-        target,
-        { type: "text_input", action_id: "variant", label: "Alternative wording (optional)" },
-      ],
-      submit: { action_id: "share", label: "Share with board" },
-    });
-  }
-  blocks.push({ type: "actions", elements: [{ type: "button", action_id: "back", label: "Back" }] });
-  return { blocks };
+  return {
+    blocks: [
+      context("Share a page headline or an alternative variant on your connected Visual Board. Collaborators see only shared designs and can send proposals back."),
+      {
+        type: "form",
+        block_id: "share",
+        fields: [
+          target,
+          { type: "text_input", action_id: "variant", label: "Alternative wording (optional)" },
+        ],
+        submit: { action_id: "share", label: "Share with board" },
+      },
+      { type: "actions", elements: [{ type: "button", action_id: "back", label: "Back" }] },
+    ],
+  };
 }
 
 const interactionInput = z.discriminatedUnion("type", [
@@ -616,46 +638,38 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext, gat
   if (draft?.entryId !== entry.id) return again("Reopen the page and try again.", "error");
 
   if (input.type === "form_submit") {
+    if (input.action_id !== "share") return again();
+    if (!await boardUrl(ctx)) {
+      return again("Set a Board address in Canvas settings to share with your Visual Board.", "info");
+    }
     const line = pageText(draft.fields).find(candidate => candidate.id === input.values.target);
     if (!line) return again("That text is no longer on the page.", "error");
-    const shared = { entryId: entry.id, target: line.target, label: line.label };
-    if (input.action_id === "propose") {
-      const text = cleanText(input.values.text, line.limit);
-      if (!text || text === line.text) {
-        return { ...await composer(ctx, gate, draft, route), toast: { message: `Enter new wording of up to ${line.limit} characters.`, type: "error" } };
+    const rawVariant = typeof input.values.variant === "string" ? input.values.variant.trim() : "";
+    let text = line.text;
+    if (rawVariant) {
+      const cleaned = cleanText(rawVariant, line.limit);
+      if (!cleaned) {
+        return { ...await sharePicker(ctx, gate, draft, route), toast: { message: `Enter alternative wording of up to ${line.limit} characters.`, type: "error" } };
       }
-      const id = await propose(ctx, { ...shared, before: line.text, text, by: byName(route), source: "editor" });
-      return id ? again("Proposal added. The page has not changed.") : again("Decline a proposal before adding another.", "error");
+      text = cleaned;
     }
-    if (input.action_id === "share" && await boardUrl(ctx)) {
-      const rawVariant = typeof input.values.variant === "string" ? input.values.variant.trim() : "";
-      let text = line.text;
-      if (rawVariant) {
-        const cleaned = cleanText(rawVariant, line.limit);
-        if (!cleaned) {
-          return { ...await composer(ctx, gate, draft, route), toast: { message: `Enter alternative wording of up to ${line.limit} characters.`, type: "error" } };
-        }
-        text = cleaned;
-      }
-      const result = await upsertSharedDesign(ctx, gate, {
-        pageId: entry.id,
-        pageTitle: pageTitleOf(draft.fields, entry.id),
-        route: routeOf(draft.fields),
-        baseRevision: draft.baseRevision,
-        target: line.target,
-        label: line.label,
-        before: line.text,
-        text,
-        limit: line.limit,
-        by: byName(route),
-      });
-      if ("error" in result) return again(shareErrorToast(result.error), "error");
-      return again("Shared. Open the board to continue.");
-    }
-    return again();
+    const result = await upsertSharedDesign(ctx, gate, {
+      pageId: entry.id,
+      pageTitle: pageTitleOf(draft.fields, entry.id),
+      route: routeOf(draft.fields),
+      baseRevision: draft.baseRevision,
+      target: line.target,
+      label: line.label,
+      before: line.text,
+      text,
+      limit: line.limit,
+      by: byName(route),
+    });
+    if ("error" in result) return again(shareErrorToast(result.error), "error");
+    return again("Shared. Open the board to continue.");
   }
 
-  if (input.action_id === "compose") return composer(ctx, gate, draft, route);
+  if (input.action_id === "share_picker") return sharePicker(ctx, gate, draft, route);
   if (typeof input.value !== "string") return again();
   if (input.action_id === "unshare") {
     const outcome = await removeSharedDesign(ctx, gate, input.value, entry.id);
@@ -704,7 +718,7 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext, gat
       await proposals(ctx).delete(input.value);
       return again("The editor already has this wording, so the proposal is done.", "info");
     }
-    if (line?.text !== proposal.before) return again("This text changed after the proposal was made. Add a new proposal.", "error");
+    if (line?.text !== proposal.before) return again("This text changed after the proposal was made. Send a new proposal from the board.", "error");
     return {
       ...await again(),
       patch: {
@@ -736,7 +750,7 @@ async function overview(route: SandboxedRouteContext, ctx: PluginContext, gate: 
       accessory: { type: "link", label: "Open page", target: { kind: "content", collection: "pages", id: data.entryId } },
     });
   }
-  if (!items.length) blocks.push(context("No proposals. Open a page and choose Canvas in the editor sidebar."));
+  if (!items.length) blocks.push(context("No incoming board proposals yet. Share a page from the Canvas editor panel to review designs on your Visual Board."));
   const { live } = await activeShares(ctx, gate);
   const board = await boardUrl(ctx);
   blocks.push({ type: "header", text: "Shared with your board" });
@@ -765,7 +779,7 @@ async function overview(route: SandboxedRouteContext, ctx: PluginContext, gate: 
       blocks.push(context("Nothing is shared."));
     } else {
       blocks.push(
-        context("Canvas works in EmDash without a board. To review shared designs across pages on a board, deploy the optional Board Worker in 1 click, paste its /open URL in Canvas settings, and turn on Canvas MCP tools."),
+        context("Connect a Visual Board to share pages across your storefront and send proposals back to EmDash. Deploy the Board Worker in 1 click, paste its /open URL in Canvas settings, and turn on Canvas MCP tools."),
         {
           type: "actions",
           elements: [{

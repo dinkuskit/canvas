@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium } from "@playwright/test";
+import { callTool, startBoard } from "../board.js";
 import { computeSha256Hex } from "../../scripts/registry-release-lib.mjs";
 
 const pluginDir = fileURLToPath(new URL("../..", import.meta.url));
@@ -307,6 +308,8 @@ test(
     const context = await browser.newContext({ viewport: { width: 1400, height: 1100 } });
     const page = await context.newPage();
     let site;
+    let board;
+    let grant;
     const receipt = {
       mode: "local-disposable-emdash",
       externalApps: "none",
@@ -328,6 +331,7 @@ test(
         await writeFile(path.join(evidenceDir, "standalone-receipt.json"), `${JSON.stringify(receipt, null, 2)}\n`);
       }
       await browser.close();
+      await board?.close();
       await site?.stop();
       await rm(workDir, { recursive: true, force: true });
     });
@@ -370,16 +374,31 @@ test(
     const openPanel = async () => {
       await openEditor();
       await button("Canvas").click();
-      await button("Suggest wording").waitFor();
+      await button("Share to board").or(settings.getByRole("link", { name: "1-Click Deploy Board to Cloudflare" })).first().waitFor();
     };
-    const propose = async (optionRegex, text) => {
-      await button("Suggest wording").click();
-      const form = settings.getByRole("group", { name: "Add proposal" });
+    const tool = (name, args) => callTool(site.url, grant.token.access_token, name, args);
+    const shareTarget = async (optionRegex) => {
+      await button("Share to board").click();
+      assert.equal(await settings.getByRole("group", { name: "Add proposal" }).count(), 0, "no manual proposal form");
+      assert.equal(await settings.getByLabel("New wording").count(), 0, "no manual wording input");
+      const form = settings.getByRole("group", { name: "Share with board" });
       await form.getByRole("combobox", { name: "Text" }).click();
       await page.getByRole("option", { name: optionRegex }).click();
-      await form.getByLabel("New wording").fill(text);
-      await button("Add proposal").click();
-      await button("Approve").waitFor();
+      await button("Share with board").click();
+      await settings.getByRole("link", { name: /Open board/ }).first().waitFor();
+    };
+    const boardPropose = async (designText, text) => {
+      const shared = await tool("dinkus-canvas__board_open", { share: grant.share });
+      const design = shared.designs.find((d) => d.text === designText);
+      assert.ok(design, `expected shared design "${designText}" on board`);
+      const res = await tool("dinkus-canvas__board_propose", {
+        share: grant.share,
+        designId: design.designId,
+        revisionId: design.revisionId,
+        text,
+      });
+      assert.equal(res.status, "open");
+      return res;
     };
 
     await recordStep("1. Clean EmDash site works standalone before Canvas is enabled", async () => {
@@ -395,11 +414,42 @@ test(
       assert.equal(await button("Canvas").count(), 0);
     });
 
-    await recordStep("2. Propose, approve, and cancel in standalone Canvas writes zero drafts", async () => {
+    await recordStep("2. Board share, board_propose, approve, and cancel in standalone Canvas writes zero drafts", async () => {
       await restart(true);
+      await openPanel();
+      await settings.getByRole("link", { name: "1-Click Deploy Board to Cloudflare" }).waitFor();
+      assert.equal(await button("Suggest wording").count(), 0, "manual Suggest wording button must not render");
+      assert.equal(await button("Share to board").count(), 0, "Share to board stays hidden until configured");
+
+      board = await startBoard(site.url);
+      await page.goto(`${site.url}/_emdash/admin/plugins-manager/dinkus-canvas/settings`);
+      await page.getByLabel("Board address").fill(`${board.origin}/open`);
+      await page.getByRole("button", { name: "Save Settings" }).first().click();
+      await page.getByText(/saved/i).first().waitFor();
+      await page.goto(`${site.url}/_emdash/admin/plugins-manager`);
+      await page.getByRole("button", { name: "Expand details" }).click();
+      await page.getByRole("switch", { name: "Enable plugin MCP tools" }).click();
+      await page.getByRole("switch", { name: "Disable plugin MCP tools" }).waitFor();
+
       const before = contentRows(dataDir);
       await openPanel();
-      await propose(/Everyday essentials/, "Better basics");
+      await shareTarget(/Everyday essentials/);
+      const [tab] = await Promise.all([
+        context.waitForEvent("page"),
+        settings.getByRole("link", { name: /Open board/ }).first().click(),
+      ]);
+      await tab.getByRole("button", { name: /Approve|Allow/ }).waitFor();
+      await tab.waitForTimeout(1_500);
+      await tab.getByRole("button", { name: /Approve|Allow/ }).click();
+      await tab.getByRole("heading", { name: "Everyday essentials" }).waitFor();
+      await tab.getByLabel("New wording").fill("Better basics");
+      await tab.getByRole("button", { name: "Send proposal" }).click();
+      await tab.getByText("Sent for approval").waitFor();
+      [grant] = board.sessions.values();
+      await tab.close();
+
+      await openPanel();
+      await settings.getByText("Better basics").waitFor();
       await button("Approve").click();
       await button("Review in editor").click();
       const dialog = page.getByRole("dialog", { name: "Review proposed changes" });
@@ -409,7 +459,9 @@ test(
       await page.waitForTimeout(3_000);
       assert.deepEqual(contentRows(dataDir), before);
       assert.deepEqual(
-        pluginRows(dataDir).map((row) => [row.text, row.status]),
+        pluginRows(dataDir)
+          .filter((row) => row.collection === "proposals")
+          .map((row) => [row.text, row.status]),
         [["Better basics", "approved"]],
       );
     });
@@ -422,7 +474,9 @@ test(
       await button("Review in editor").waitFor();
       await snap("02-after-restart-persistence.png");
       assert.deepEqual(
-        pluginRows(dataDir).map((row) => [row.text, row.status]),
+        pluginRows(dataDir)
+          .filter((row) => row.collection === "proposals")
+          .map((row) => [row.text, row.status]),
         [["Better basics", "approved"]],
       );
     });
@@ -438,7 +492,7 @@ test(
       const before = contentRows(dataDir);
       await button("Review in editor").click();
       await page
-        .getByText("This text changed after the proposal was made. Add a new proposal.")
+        .getByText("This text changed after the proposal was made. Send a new proposal from the board.")
         .first()
         .waitFor();
       assert.equal(await page.getByRole("dialog", { name: "Review proposed changes" }).count(), 0);
@@ -450,7 +504,10 @@ test(
     await recordStep("5. Human review applies one line to draft; only EmDash Publish updates live page", async () => {
       await openPanel();
       const beforeDraft = draftOf(dataDir);
-      await propose(/Hand edited headline/, "Fresh seasonal drop");
+      await shareTarget(/Hand edited headline/);
+      await boardPropose("Hand edited headline", "Fresh seasonal drop");
+      await openPanel();
+      await settings.getByText("Fresh seasonal drop").waitFor();
       await button("Approve").click();
       await button("Review in editor").click();
       const dialog = page.getByRole("dialog", { name: "Review proposed changes" });
@@ -490,13 +547,16 @@ test(
       });
       assert.equal(deniedStatuses.panel, 403, "editor/panel must deny Contributor role with 403");
       assert.equal(deniedStatuses.admin, 403, "admin overview route must deny Contributor role with 403");
+      assert.match((await tool("dinkus-canvas__board_open", { share: grant.share })).denied, /permission/i);
       assert.deepEqual(contentRows(dataDir), beforeContent);
       assert.deepEqual(pluginRows(dataDir), beforePlugin);
 
-      // Recover by restoring role 50 (Admin) and verifying full Canvas panel flow resumes.
+      // Recover by restoring role 50 (Admin) and verifying full Canvas panel + board proposal flow resumes.
       setUserRole(dataDir, 50);
       await openPanel();
-      await propose(/Fresh seasonal drop/, "Recovered after role restore");
+      await shareTarget(/Fresh seasonal drop/);
+      await boardPropose("Fresh seasonal drop", "Recovered after role restore");
+      await openPanel();
       await settings.getByText("Recovered after role restore").waitFor();
       await snap("05-recovered-after-role-restore.png");
     });

@@ -7,27 +7,28 @@ The published page stays the same until you choose to publish.
 
 - **EmDash plugin · unreleased.** [Build and load it locally](https://github.com/dinkuskit/canvas/blob/main/docs/guide.md#build-and-test)
   from the [plugin directory](https://github.com/dinkuskit/canvas/tree/main/plugin)
-  to add a Canvas panel to the EmDash 1.8.0 page editor. It works without
-  a board, Workspace, Pi or a hosted service.
+  to add a Canvas panel to the EmDash 1.8.0 page editor. It connects pages to a
+  Visual Board and brings incoming board proposals back for human review in EmDash.
 - **Host library · available on npm.** Developers can embed
   [`@dinkuskit/canvas`](https://www.npmjs.com/package/@dinkuskit/canvas)
   in a trusted application for visual comparisons. Installing the library
   alone leaves the EmDash admin unchanged.
 
-## Try a wording change in EmDash
+## Share a page to the Visual Board and review in EmDash
 
-With the local plugin installed, you write the suggestion yourself.
-Canvas shows the change for review.
+Native EmDash handles direct single-field edits. Use the Canvas plugin to share
+a page to your connected Visual Board and review proposals that come back.
 
-1. Open a page and choose **Suggest wording** in the **Canvas** panel.
-   Select the page title under **Text**, type your headline in **New wording**
-   and choose **Add proposal**.
-2. Choose **Approve**, then **Review in editor** to see the proposed change.
-   You can still cancel without editing the page.
-3. Choose **Apply changes** to update the open form. EmDash autosaves it
+1. Set **Board address** in Canvas settings and turn on **Enable plugin MCP tools**
+   in EmDash's plugin manager.
+2. Open a page, choose **Share to board** in the **Canvas** panel, pick a headline,
+   and choose **Share with board**, then **Open board**.
+3. When a proposal arrives from the board, choose **Approve**, then **Review in editor**
+   to inspect the proposed change. You can still cancel without editing the page.
+4. Choose **Apply changes** to update the open form. EmDash autosaves it
    as a draft. Only **Publish changes** makes it public.
 
-If the original text has changed, start a fresh proposal.
+If the original text has changed, send a fresh proposal from the board.
 
 ## Compare designs on a phone
 

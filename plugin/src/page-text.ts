@@ -31,7 +31,7 @@ function supportedBlocks(layout: unknown): StoredBlock[] {
     layout.filter(other => other?._key === block._key).length === 1);
 }
 
-/** The lines Canvas can propose a change for, in page order. */
+/** The lines Canvas can share with the Visual Board or patch from an approved board proposal, in page order. */
 export function pageText(fields: Fields): PageText[] {
   const found: PageText[] = [];
   if (typeof fields.title === "string") {
