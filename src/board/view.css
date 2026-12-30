@@ -71,6 +71,8 @@
   background:#fff; color:#18272c; font-size:13px; font-weight:700; flex-shrink:0; white-space:nowrap;
 }
 .board article { width:480px; height:408px; background:#fff; position:absolute; display:flex; flex-direction:column; border-radius:18px; box-shadow:0 6px 20px #19322e15,0 0 0 1px #c1cac6; overflow:hidden; box-sizing:border-box; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none }
+.board article.viewport-sized { height:auto }
+.board article.viewport-sized .preview-slot { flex:0 0 auto }
 .board article[hidden] { display:none }
 .board article.focused-card { z-index:5; box-shadow:0 14px 36px #19322e2b,0 0 0 2px #246958 }
 .board article.selected-card { z-index:6; box-shadow:0 14px 36px #184e772e,0 0 0 2.5px #2563eb }

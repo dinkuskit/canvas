@@ -648,12 +648,16 @@ export function board({
     return { manifestRow, genInfo, writerGeneration };
   }
 
-  async function saveInitialPosition(placementId, change) {
-    if (change.x !== undefined && change.y !== undefined) {
+  async function saveInitialPosition(placementId, change, slot) {
+    const hasCoords = change.x !== undefined && change.y !== undefined;
+    const dims = extractDims(change);
+    const hasDims = dims.w !== undefined || dims.h !== undefined;
+    if (hasCoords || hasDims) {
+      const coords = hasCoords ? { x: change.x, y: change.y } : defaultPosition(slot);
       await positions.compareAndSet(
         boardStorageKey(resolvedBoardId, placementId),
         null,
-        { x: change.x, y: change.y, ...extractDims(change) },
+        { ...coords, ...dims },
       );
     }
   }
@@ -778,7 +782,7 @@ export function board({
             buildManifest([...live, nextItem], writerGeneration),
           )).applied;
           if (applied) {
-            await saveInitialPosition(nextItem.placementId, change);
+            await saveInitialPosition(nextItem.placementId, change, nextItem.slot);
           } else {
             await assertStillCurrentGeneration();
             conflict = true;
@@ -858,7 +862,7 @@ export function board({
               buildManifest([...live, nextItem], writerGeneration),
             )).applied;
             if (applied) {
-              await saveInitialPosition(nextItem.placementId, change);
+              await saveInitialPosition(nextItem.placementId, change, nextItem.slot);
             } else {
               await assertStillCurrentGeneration();
               conflict = true;
@@ -926,7 +930,7 @@ export function board({
 
               if (applied) {
                 committed = true;
-                await saveInitialPosition(candidateItem.placementId, change);
+                await saveInitialPosition(candidateItem.placementId, change, candidateItem.slot);
               } else {
                 await cleanupOnce("conflict");
                 conflict = true;

@@ -690,3 +690,559 @@ test("mobile touch gesture contract: unselected body pans, tap selects, header o
   await page.waitForFunction(() => !document.querySelector('article[data-id="mobile-home"]').classList.contains("interacting"));
   assert.equal(await pill.isHidden(), true);
 });
+
+test("rapid preset switches while the first save is delayed serialize against acknowledged versions without CAS conflicts", async t => {
+  const { db, user } = await store(t);
+  const mira = () => ({ ...user, name: "Mira" });
+  const members = new Map([["fixture=mira", mira]]);
+  const items = [
+    {
+      placementId: "rapid-card",
+      designId: "design-rapid",
+      label: "Rapid Preset Screen",
+      by: "Mira",
+      page: "Home",
+      route: "/",
+    },
+  ];
+  const previews = { "design-rapid": responsivePreviewHtml("Rapid Preset Screen") };
+  const host = await startBoardServer(db, members, {
+    items,
+    previews,
+    boardId: "rapid-presets-e2e",
+    mountOptions: { pollIntervalMs: 5000 },
+  });
+  t.after(host.close);
+
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 920 } });
+  page.setDefaultTimeout(6000);
+
+  let releaseFirstWrite;
+  const firstWriteGate = new Promise(resolve => { releaseFirstWrite = resolve; });
+  let firstWriteCaptured;
+  const firstWriteSeen = new Promise(resolve => { firstWriteCaptured = resolve; });
+  const writeLog = [];
+
+  await page.route("**/board", async route => {
+    const body = route.request().postDataJSON();
+    if (body?.change) {
+      const idx = writeLog.length;
+      const entry = { request: body.change, response: null };
+      writeLog.push(entry);
+      if (idx === 0) {
+        firstWriteCaptured();
+        await firstWriteGate;
+      }
+      const response = await route.fetch();
+      const json = await response.json();
+      entry.response = {
+        conflict: json.conflict,
+        card: json.cards.find(c => c.id === "rapid-card"),
+      };
+      return route.fulfill({ response, body: JSON.stringify(json) });
+    }
+    return route.continue();
+  });
+
+  await page.goto(host.origin + "/mira");
+  await page.getByText("Connected", { exact: true }).waitFor();
+
+  const card = page.locator('article[data-id="rapid-card"]');
+  await card.locator('[data-preset="desktop"]').click();
+  await firstWriteSeen;
+
+  // Click Tablet then Mobile rapidly while the Desktop save is still in flight.
+  await card.locator('[data-preset="tablet"]').click();
+  await card.locator('[data-preset="mobile"]').click();
+  assert.equal(await card.getAttribute("data-w"), "390");
+  assert.equal(await card.getAttribute("data-h"), "844");
+
+  // Release the delayed Desktop save and wait for the follow-up Mobile write to settle.
+  releaseFirstWrite();
+  await page.waitForFunction(() => document.querySelector("[role=status]").textContent === "Connected");
+  await page.waitForFunction(() => document.querySelector('article[data-id="rapid-card"]')?.dataset.w === "390");
+
+  assert.equal(writeLog.length, 2, `expected Desktop + coalesced Mobile writes, got ${writeLog.length}`);
+  assert.equal(writeLog[0].request.version, null);
+  assert.equal(writeLog[0].request.w, 1280);
+  assert.equal(writeLog[0].request.h, 800);
+  assert.equal(writeLog[0].response.conflict, false);
+  const firstAckVersion = writeLog[0].response.card.version;
+  assert.ok(firstAckVersion !== null && firstAckVersion !== undefined, "expected acknowledged version after first save");
+
+  assert.equal(writeLog[1].request.version, firstAckVersion);
+  assert.equal(writeLog[1].request.w, 390);
+  assert.equal(writeLog[1].request.h, 844);
+  assert.equal(writeLog[1].response.conflict, false);
+  assert.notEqual(writeLog[1].response.card.version, firstAckVersion);
+
+  assert.equal(await page.locator("[role=status]").textContent(), "Connected");
+  assert.equal(await card.getAttribute("data-w"), "390");
+  assert.equal(await card.getAttribute("data-h"), "844");
+
+  // Reload to confirm persisted Mobile dimensions on the server.
+  await page.unroute("**/board");
+  await page.reload();
+  await page.getByText("Connected", { exact: true }).waitFor();
+  assert.equal(await card.getAttribute("data-w"), "390");
+  assert.equal(await card.getAttribute("data-h"), "844");
+});
+
+test("explicit viewport heights size the preview iframe to exact advertised height while legacy cards remain 480x408", async t => {
+  const { db, user } = await store(t);
+  const mira = () => ({ ...user, name: "Mira" });
+  const members = new Map([["fixture=mira", mira]]);
+  const items = [
+    {
+      placementId: "legacy-card",
+      designId: "design-legacy",
+      label: "Legacy Card",
+      by: "Mira",
+      page: "Legacy",
+      route: "/legacy",
+    },
+    {
+      placementId: "mobile-card",
+      designId: "design-mobile",
+      label: "Mobile Screen",
+      by: "Mira",
+      page: "Mobile",
+      route: "/mobile",
+      w: 390,
+      h: 844,
+    },
+  ];
+  const previews = {
+    "design-legacy": responsivePreviewHtml("Legacy Card"),
+    "design-mobile": responsivePreviewHtml("Mobile Screen"),
+  };
+  const host = await startBoardServer(db, members, { items, previews, boardId: "exact-height-e2e" });
+  t.after(host.close);
+
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1100 } });
+  page.setDefaultTimeout(6000);
+  await page.goto(host.origin + "/mira");
+  await page.getByText("Connected", { exact: true }).waitFor();
+
+  const legacyCard = page.locator('article[data-id="legacy-card"]');
+  const mobileCard = page.locator('article[data-id="mobile-card"]');
+  await page.waitForFunction(() => document.querySelectorAll("article iframe").length === 2);
+
+  // Legacy card without explicit w/h keeps its exact 480x408 outer box.
+  const legacyMetrics = await legacyCard.evaluate(el => ({
+    width: el.offsetWidth,
+    height: el.offsetHeight,
+    viewportSized: el.classList.contains("viewport-sized"),
+  }));
+  assert.deepEqual(legacyMetrics, { width: 480, height: 408, viewportSized: false });
+
+  // Mobile (390x844) gives the preview iframe the exact advertised 390x844 viewport.
+  const mobileMetrics = await mobileCard.evaluate(el => {
+    const slot = el.querySelector(".preview-slot");
+    const iframe = el.querySelector("iframe");
+    const plane = document.querySelector(".plane");
+    const matrix = new DOMMatrixReadOnly(getComputedStyle(plane).transform);
+    const rect = iframe.getBoundingClientRect();
+    return {
+      articleWidth: el.offsetWidth,
+      articleHeight: el.offsetHeight,
+      slotWidth: slot.offsetWidth,
+      slotHeight: slot.offsetHeight,
+      iframeScaledHeight: rect.height / matrix.a,
+      iframeScaledWidth: rect.width / matrix.a,
+      viewportSized: el.classList.contains("viewport-sized"),
+    };
+  });
+  assert.equal(mobileMetrics.viewportSized, true);
+  assert.equal(mobileMetrics.articleWidth, 390);
+  assert.equal(mobileMetrics.slotWidth, 390);
+  assert.equal(mobileMetrics.slotHeight, 844);
+  assert.ok(mobileMetrics.articleHeight > 844, `expected outer article height > 844, got ${mobileMetrics.articleHeight}`);
+  assert.ok(Math.abs(mobileMetrics.iframeScaledHeight - 844) < 1,
+    `expected iframe bounding height / scale == 844, got ${mobileMetrics.iframeScaledHeight}`);
+  assert.ok(Math.abs(mobileMetrics.iframeScaledWidth - 390) < 1,
+    `expected iframe bounding width / scale == 390, got ${mobileMetrics.iframeScaledWidth}`);
+
+  const mobileFrame = await (await mobileCard.locator("iframe").elementHandle()).contentFrame();
+  const innerDims = await mobileFrame.evaluate(() => ({
+    innerWidth: window.innerWidth,
+    innerHeight: window.innerHeight,
+  }));
+  assert.deepEqual(innerDims, { innerWidth: 390, innerHeight: 844 });
+
+  // Clicking Fit all fits the full outer Mobile card (including chrome/footer) inside main.
+  await page.locator('[data-action="fit"]').click();
+  const fitCheck = await page.evaluate(() => {
+    const mainRect = document.querySelector("main").getBoundingClientRect();
+    const cardRect = document.querySelector('article[data-id="mobile-card"]').getBoundingClientRect();
+    return {
+      topOk: cardRect.top >= mainRect.top - 1,
+      bottomOk: cardRect.bottom <= mainRect.bottom + 1,
+      leftOk: cardRect.left >= mainRect.left - 1,
+      rightOk: cardRect.right <= mainRect.right + 1,
+    };
+  });
+  assert.deepEqual(fitCheck, { topOk: true, bottomOk: true, leftOk: true, rightOk: true });
+
+  // Clicking Mobile preset on the legacy card switches its iframe to exact 390x844.
+  await legacyCard.locator('[data-preset="mobile"]').click();
+  await page.waitForFunction(() => document.querySelector('article[data-id="legacy-card"]')?.dataset.h === "844");
+  const promotedFrame = await (await legacyCard.locator("iframe").elementHandle()).contentFrame();
+  const promotedInner = await promotedFrame.evaluate(() => ({
+    innerWidth: window.innerWidth,
+    innerHeight: window.innerHeight,
+  }));
+  assert.deepEqual(promotedInner, { innerWidth: 390, innerHeight: 844 });
+});
+
+test("add and duplicate with supplied w/h and omitted x/y persist dimensions at default slot coordinates across reopen", async t => {
+  const { db, user } = await store(t);
+  const mira = () => ({ ...user, name: "Mira" });
+  const origin = "http://127.0.0.1:4321";
+  const initialItems = [
+    { placementId: "home-1", designId: "d-home", label: "Home", by: "Mira", page: "Home", route: "/" },
+  ];
+  const previews = {
+    "d-home": responsivePreviewHtml("Home"),
+    "d-mobile": responsivePreviewHtml("Mobile"),
+    "d-plain": responsivePreviewHtml("Plain"),
+  };
+  const makeHost = () => boardHost({
+    origin,
+    db,
+    storeId: "demo",
+    boardId: "omit-xy-dims",
+    title: "Omit XY Dimensions",
+    items: initialItems,
+    previews,
+    member: () => mira(),
+  });
+  const postBoard = (handle, body) => handle(new Request(origin + "/board", {
+    method: "POST",
+    headers: { origin, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }));
+
+  const handle = makeHost();
+  const initialRes = await postBoard(handle, { includePreviews: false });
+  assert.equal(initialRes.status, 200);
+  const initialState = await initialRes.json();
+
+  // handle.add with w/h supplied and x/y omitted -> slot 1 default coords (520, 0) + 390x844.
+  const addedState = await handle.add(new Request(origin + "/board"), {
+    boardVersion: initialState.boardVersion,
+    item: { placementId: "mobile-added", designId: "d-mobile", label: "Added Mobile", by: "Mira" },
+    w: 390,
+    h: 844,
+  });
+  assert.equal(addedState.conflict, false);
+  const addedNow = addedState.cards.find(c => c.id === "mobile-added");
+  assert.equal(addedNow.x, 520);
+  assert.equal(addedNow.y, 0);
+  assert.equal(addedNow.w, 390);
+  assert.equal(addedNow.h, 844);
+  assert.notEqual(addedNow.version, null);
+
+  // HTTP duplicate with w/h supplied and x/y omitted -> slot 2 default coords (1040, 0) + 390x844.
+  const dupRes = await postBoard(handle, {
+    includePreviews: false,
+    change: {
+      op: "duplicate",
+      boardVersion: addedState.boardVersion,
+      sourceId: "home-1",
+      placementId: "mobile-dup",
+      label: "Dup Mobile",
+      w: 390,
+      h: 844,
+    },
+  });
+  assert.equal(dupRes.status, 200);
+  const dupState = await dupRes.json();
+  assert.equal(dupState.conflict, false);
+  const dupNow = dupState.cards.find(c => c.id === "mobile-dup");
+  assert.equal(dupNow.x, 1040);
+  assert.equal(dupNow.y, 0);
+  assert.equal(dupNow.w, 390);
+  assert.equal(dupNow.h, 844);
+  assert.notEqual(dupNow.version, null);
+
+  // handle.add with both coordinates AND dimensions omitted preserves legacy unpersisted default position.
+  const plainState = await handle.add(new Request(origin + "/board"), {
+    boardVersion: dupState.boardVersion,
+    item: { placementId: "plain-added", designId: "d-plain", label: "Plain Added", by: "Mira" },
+  });
+  assert.equal(plainState.conflict, false);
+
+  // Reopen a fresh board instance against the same DB and verify dimensions + default coords survive.
+  const reopenedHost = makeHost();
+  const reopenRes = await postBoard(reopenedHost, { includePreviews: false });
+  assert.equal(reopenRes.status, 200);
+  const reopened = await reopenRes.json();
+  const reopenedAdded = reopened.cards.find(c => c.id === "mobile-added");
+  const reopenedDup = reopened.cards.find(c => c.id === "mobile-dup");
+  const reopenedPlain = reopened.cards.find(c => c.id === "plain-added");
+
+  assert.equal(reopenedAdded.x, 520);
+  assert.equal(reopenedAdded.y, 0);
+  assert.equal(reopenedAdded.w, 390);
+  assert.equal(reopenedAdded.h, 844);
+  assert.notEqual(reopenedAdded.version, null);
+
+  assert.equal(reopenedDup.x, 1040);
+  assert.equal(reopenedDup.y, 0);
+  assert.equal(reopenedDup.w, 390);
+  assert.equal(reopenedDup.h, 844);
+  assert.notEqual(reopenedDup.version, null);
+
+  assert.equal(reopenedPlain.x, 0);
+  assert.equal(reopenedPlain.y, 448);
+  assert.equal(reopenedPlain.version, null);
+  assert.equal("w" in reopenedPlain, false);
+  assert.equal("h" in reopenedPlain, false);
+});
+
+test("WebSocket resize conflict on a legacy placement without w/h restores omitted default dimensions", async t => {
+  const script = await readFile("src/board/view.js", "utf8");
+  const css = await readFile("src/board/view.css", "utf8");
+  const previewDoc = responsivePreviewHtml("Legacy WS Card");
+  const server = createServer((req, res) => {
+    if (req.url === "/ws-test") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      return res.end(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>body{margin:0}${css}</style><div id="root"></div>
+        <script type="module">${script}
+        mountBoard(
+          document.querySelector("#root"),
+          connectBoard("/board", { transport: "websocket", wsUrl: "ws://127.0.0.1/ws", metadataRefreshIntervalMs: 0 }),
+          undefined,
+          { title: "WS Conflict Regression" },
+        );</script>`);
+    }
+    if (req.url === "/board" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({
+        boardId: "ws-legacy-conflict",
+        writerGeneration: 1,
+        cards: [{
+          id: "legacy-ws",
+          label: "Legacy Card",
+          by: "Mira",
+          x: 0,
+          y: 0,
+          version: 1,
+          preview: previewDoc,
+        }],
+        people: ["Mira"],
+        conflict: false,
+      }));
+    }
+    res.writeHead(404).end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const origin = "http://127.0.0.1:" + server.address().port;
+
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 920 } });
+  page.setDefaultTimeout(6000);
+
+  await page.addInitScript(() => {
+    const sentFrames = [];
+    window.__sentWsFrames = sentFrames;
+    let conflictVersion = 1;
+    class MockWebSocket extends EventTarget {
+      constructor(url) {
+        super();
+        this.url = url;
+        this.readyState = 0;
+        setTimeout(() => {
+          this.readyState = 1;
+          this.dispatchEvent(new Event("open"));
+          this.dispatchEvent(new MessageEvent("message", {
+            data: JSON.stringify({
+              type: "snapshot",
+              boardId: "ws-legacy-conflict",
+              writerGeneration: 1,
+              seq: 1,
+              role: "editor",
+              people: ["Mira"],
+              cards: [{
+                id: "legacy-ws",
+                label: "Legacy Card",
+                by: "Mira",
+                x: 0,
+                y: 0,
+                version: 1,
+              }],
+            }),
+          }));
+        }, 10);
+      }
+      send(raw) {
+        if (raw === "ping") return;
+        const msg = JSON.parse(raw);
+        sentFrames.push(msg);
+        if (msg.type === "move") {
+          conflictVersion += 1;
+          // Reply with an authoritative conflict card that omits w/h.
+          setTimeout(() => {
+            this.dispatchEvent(new MessageEvent("message", {
+              data: JSON.stringify({
+                type: "ack",
+                clientOpId: msg.clientOpId,
+                conflict: true,
+                seq: conflictVersion,
+                card: {
+                  id: "legacy-ws",
+                  x: 140 + (conflictVersion - 2) * 20,
+                  y: 75,
+                  version: conflictVersion,
+                },
+              }),
+            }));
+          }, 20);
+        }
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    window.WebSocket = MockWebSocket;
+  });
+
+  await page.goto(origin + "/ws-test");
+  await page.getByText("Saved to project", { exact: true }).waitFor();
+
+  const card = page.locator('article[data-id="legacy-ws"]');
+  const badge = card.locator("[data-viewport-badge]");
+  assert.equal(await card.getAttribute("data-w"), "480");
+  assert.equal(await card.getAttribute("data-h"), "408");
+
+  // 1. Clicking Desktop preset hits WS conflict with authoritative card omitting w/h -> reverts to 480x408.
+  await card.locator('[data-preset="desktop"]').click();
+  await page.getByText("Moved elsewhere · synced", { exact: true }).waitFor();
+  assert.equal(await card.getAttribute("data-w"), "480");
+  assert.equal(await card.getAttribute("data-h"), "408");
+  assert.equal(await card.getAttribute("data-x"), "140");
+  assert.equal(await card.getAttribute("data-y"), "75");
+  assert.equal(await badge.textContent(), "480×408 · Mobile");
+  assert.equal(await card.locator('[data-preset="desktop"]').getAttribute("aria-pressed"), "false");
+  const afterPresetConflict = await card.evaluate(el => ({
+    width: el.offsetWidth,
+    height: el.offsetHeight,
+    viewportSized: el.classList.contains("viewport-sized"),
+    slotHeight: el.querySelector(".preview-slot").style.height,
+  }));
+  assert.deepEqual(afterPresetConflict, { width: 480, height: 408, viewportSized: false, slotHeight: "" });
+
+  // 2. Dragging SE resize handle on the same legacy card and hitting WS conflict also reverts cleanly to 480x408.
+  const seBox = await card.locator('[data-resize="se"]').boundingBox();
+  await page.mouse.move(seBox.x + seBox.width / 2, seBox.y + seBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(seBox.x + seBox.width / 2 + 120, seBox.y + seBox.height / 2 + 120, { steps: 4 });
+  await page.mouse.up();
+  await page.waitForFunction(() => document.querySelector('article[data-id="legacy-ws"]')?.dataset.x === "160");
+  assert.equal(await card.getAttribute("data-w"), "480");
+  assert.equal(await card.getAttribute("data-h"), "408");
+  assert.equal(await badge.textContent(), "480×408 · Mobile");
+});
+
+test("second finger landing on a resize handle triggers pinch takeover instead of resizing", async t => {
+  const { db, user } = await store(t);
+  const mira = () => ({ ...user, name: "Mira" });
+  const members = new Map([["fixture=mira", mira]]);
+  const items = [
+    {
+      placementId: "pinch-home",
+      designId: "design-pinch-home",
+      label: "Pinch Storefront",
+      by: "Mira",
+      page: "Home",
+      route: "/",
+      w: 390,
+      h: 640,
+    },
+  ];
+  const previews = { "design-pinch-home": responsivePreviewHtml("Pinch Storefront") };
+  const host = await startBoardServer(db, members, { items, previews, boardId: "pinch-vs-resize-e2e" });
+  t.after(host.close);
+
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  page.setDefaultTimeout(6000);
+
+  let writeCount = 0;
+  page.on("request", req => {
+    if (req.url() === host.origin + "/board" && req.postDataJSON()?.change) writeCount++;
+  });
+
+  await page.goto(host.origin + "/mira");
+  await page.getByText("Connected", { exact: true }).waitFor();
+
+  const card = page.locator('article[data-id="pinch-home"]');
+  const seHandle = card.locator('[data-resize="se"]');
+  const mainBox = await page.locator("main").boundingBox();
+  const seBox = await seHandle.boundingBox();
+  assert.ok(mainBox && seBox, "expected main and SE resize handle bounding boxes");
+
+  const startZoom = parseInt(await page.locator("output").textContent(), 10);
+  const wBefore = await card.getAttribute("data-w");
+  const hBefore = await card.getAttribute("data-h");
+  const f1X = Math.round(mainBox.x + 20);
+  const f1Y = Math.round(mainBox.y + 20);
+  const f2X = Math.round(seBox.x + seBox.width / 2);
+  const f2Y = Math.round(seBox.y + seBox.height / 2);
+  const hitTarget = await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.dataset?.resize ?? null, [f2X, f2Y]);
+  assert.equal(hitTarget, "se", "expected second finger coordinates to land directly on [data-resize='se']");
+
+  const cdp = await context.newCDPSession(page);
+  // Finger 1 touches empty canvas background.
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ id: 1, x: f1X, y: f1Y }],
+  });
+  // Finger 2 lands directly on the card's SE resize handle.
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [
+      { id: 1, x: f1X, y: f1Y },
+      { id: 2, x: f2X, y: f2Y },
+    ],
+  });
+  // Move both fingers apart to pinch-zoom the board.
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchMove",
+    touchPoints: [
+      { id: 1, x: Math.max(4, f1X - 10), y: Math.max(mainBox.y + 4, f1Y - 10) },
+      { id: 2, x: Math.min(386, f2X + 35), y: Math.min(840, f2Y + 45) },
+    ],
+  });
+  const resizingDuringPinch = await page.evaluate(() => ({
+    rootResizing: document.querySelector(".board").classList.contains("resizing"),
+    cardResizing: document.querySelector('article[data-id="pinch-home"]').classList.contains("resizing-card"),
+  }));
+  assert.deepEqual(resizingDuringPinch, { rootResizing: false, cardResizing: false });
+
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await page.waitForFunction(prev => parseInt(document.querySelector("output").textContent, 10) !== prev, startZoom);
+
+  const endZoom = parseInt(await page.locator("output").textContent(), 10);
+  assert.ok(endZoom > startZoom, `expected pinch zoom to increase zoom from ${startZoom}%, got ${endZoom}%`);
+  assert.equal(await card.getAttribute("data-w"), wBefore);
+  assert.equal(await card.getAttribute("data-h"), hBefore);
+  await page.waitForTimeout(120);
+  assert.equal(writeCount, 0, `expected zero resize writes during pinch takeover, got ${writeCount}`);
+});
