@@ -2,7 +2,7 @@
   "name": "@dinkuskit/canvas-plugin",
   "version": "0.1.0",
   "private": true,
-  "description": "Sandboxed EmDash plugin that proposes page headlines for a merchant to review",
+  "description": "Sandboxed EmDash plugin that connects EmDash pages to a Visual Board and brings board proposals back for human review",
   "license": "MIT",
   "type": "module",
   "engines": {

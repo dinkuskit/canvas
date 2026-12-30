@@ -3,7 +3,7 @@
   "slug": "dinkus-canvas",
   "publisher": "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
   "name": "Canvas",
-  "description": "Propose a page headline, approve it, then review it in the EmDash editor before anything is saved.",
+  "description": "Share storefront pages on a Visual Board, then review and apply incoming board proposals in the EmDash editor before anything is saved.",
   "license": "MIT",
   "author": {
     "name": "DinkusKit",
@@ -14,8 +14,8 @@
   },
   "repo": "https://github.com/dinkuskit/canvas",
   // No content capability. The plugin sees page text only when an editor
-  // presses a button in the panel, and can only suggest a change to the open
-  // form. EmDash saves and publishes.
+  // presses a button in the panel to share to the Visual Board or review an
+  // approved board proposal in the open form. EmDash saves and publishes.
   "capabilities": ["admin.editor-draft:read", "admin.editor-draft:patch"],
   "allowedHosts": [],
   "storage": {
@@ -26,8 +26,8 @@
     "settingsSchema": {
       "boardUrl": {
         "type": "url",
-        "label": "Board address (optional)",
-        "description": "Leave empty to work entirely in EmDash. With an address, editors can share page headlines or variants and open them on that board.",
+        "label": "Board address",
+        "description": "Paste your Visual Board /open URL (for example from the Canvas Board Worker) so editors can share pages, open the board, and review incoming board proposals in EmDash.",
         "placeholder": "https://board.example.com/open"
       }
     },
