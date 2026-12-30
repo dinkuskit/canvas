@@ -137,14 +137,15 @@ return board.handle(request);
 
 ## EmDash plugin
 
-[`plugin/`](../plugin) is a separate sandboxed plugin for EmDash 1.8.0. It needs no other app, assistant, hosted service or npm library host. It adds a **Canvas** panel to the editor for `pages` and proposes one line at a time, either the page title or the main text of a supported version-one block in `layout`.
+[`plugin/`](../plugin) is a separate sandboxed plugin for EmDash 1.8.0. It adds a **Canvas** panel to the editor for `pages` so editors can share page headlines or variants to a connected Visual Board and review incoming board proposals before anything is saved. Direct single-field text edits stay in EmDash's native editor.
 
-1. **Suggest wording** stores a proposal in the plugin's own storage. **Approve** records a decision there. Neither changes the page.
-2. **Review in editor** asks EmDash to show its **Review proposed changes** dialog. **Cancel** writes nothing. If the text has changed since the proposal, Canvas refuses.
-3. **Apply changes** is the consent to write. It updates the open form and EmDash autosaves that as a draft about two seconds later. There is no further Save step.
-4. **Publish changes** in EmDash is the only way to publish. The plugin has no content, publish or network capability.
+1. **Share to board** shares a selected page title or supported version-one block headline (and optional comparison variant) with your connected Visual Board for up to seven days.
+2. Proposals sent from the board (`board_propose`) are stored in the plugin's own storage. **Approve** records a decision there. Neither changes the page.
+3. **Review in editor** asks EmDash to show its **Review proposed changes** dialog. **Cancel** writes nothing. If the text has changed since the proposal, Canvas refuses.
+4. **Apply changes** is the consent to write. It updates the open form and EmDash autosaves that as a draft about two seconds later. There is no further Save step.
+5. **Publish changes** in EmDash is the only way to publish. The plugin has no content, publish or network capability.
 
-EmDash's dialog shows the whole `layout` value as JSON, with the one changed line inside it. Title changes are shown as plain text. Turning off or removing the plugin leaves pages, drafts and Edit mode as they were.
+EmDash's dialog shows the whole `layout` value as JSON, with the one changed line inside it. Title changes are shown as plain text. Turning off or removing the plugin leaves pages, drafts and Edit mode as they were. Pre-existing stored proposals remain readable and actionable across plugin upgrades.
 
 ### Optional board
 

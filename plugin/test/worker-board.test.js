@@ -159,7 +159,9 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
   const openCanvasPanel = async pageId => {
     await openEditor(pageId);
     await panelBtn("Canvas").click();
-    await panelBtn("Suggest wording").waitFor();
+    await panelBtn("Share to board").waitFor();
+    assert.equal(await panelBtn("Suggest wording").count(), 0, "manual Suggest wording button must not render");
+    assert.equal(await settings.getByRole("group", { name: "Add proposal" }).count(), 0, "manual proposal form must not render");
   };
 
   const chooseTarget = async (form, option) => {
@@ -242,7 +244,7 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
 
   await adminPage.goto(`${site.url}/_emdash/admin/plugins-manager/dinkus-canvas/settings`);
   const welcomeSettings = adminPage.getByRole("button", { name: "Get Started" });
-  const boardInput = adminPage.getByLabel("Board address (optional)");
+  const boardInput = adminPage.getByLabel("Board address");
   await boardInput.or(welcomeSettings).first().waitFor({ timeout: 60_000 });
   await adminPage.waitForLoadState("networkidle");
   if (await welcomeSettings.isVisible()) await welcomeSettings.click();
@@ -256,7 +258,8 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
 
   // 2. Share 1 design on `home`, sign into Worker board via OAuth consent on Client A.
   await openCanvasPanel("home");
-  await panelBtn("Suggest wording").click();
+  await panelBtn("Share to board").click();
+  assert.equal(await settings.getByRole("group", { name: "Add proposal" }).count(), 0, "share picker omits manual proposal form");
   const homeShareForm = settings.getByRole("group", { name: "Share with board" });
   await chooseTarget(homeShareForm, /Everyday essentials/);
   await panelBtn("Share with board").click();
@@ -323,13 +326,13 @@ test("built Cloudflare Worker multi-page infinite board integrates end-to-end wi
 
   // 3. Share 2 designs on `events` (current headline + alternative variant) -> upgrades persisted v1 share in place to 2 pages, 3 designs.
   await openCanvasPanel(eventsId);
-  await panelBtn("Suggest wording").click();
+  await panelBtn("Share to board").click();
   const eventsShareForm1 = settings.getByRole("group", { name: "Share with board" });
   await chooseTarget(eventsShareForm1, /Autumn Screening/);
   await panelBtn("Share with board").click();
   await settings.getByText(/Autumn Screening/).first().waitFor();
 
-  await panelBtn("Suggest wording").click();
+  await panelBtn("Share to board").click();
   const eventsShareForm2 = settings.getByRole("group", { name: "Share with board" });
   await chooseTarget(eventsShareForm2, /Autumn Screening/);
   await eventsShareForm2.getByLabel("Alternative wording (optional)").fill("Autumn Film Night");
