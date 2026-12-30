@@ -43,7 +43,12 @@ export function boardHost(options) {
     const sync = comparison({ db, pair, projectId, boardId });
     const preview = makePreviewLookup(previews, Array.isArray(pair.options) ? pair.options : []);
     const active = { sync, member, preview, allowMutations: false, allowFork: false };
-    return transport(origin, () => active);
+    const handle = transport(origin, () => active);
+    handle.restore = (request, restoreOptions = {}) => sync.restore(
+      conn => member(request, conn),
+      restoreOptions,
+    );
+    return handle;
   }
   const preview = makePreviewLookup(previews);
   const validatePlacement = (item, phase) => {
@@ -62,18 +67,29 @@ export function boardHost(options) {
   });
   const active = { sync, member, preview, allowMutations: true, allowFork: typeof forkDesign === "function" };
   const handle = transport(origin, () => active);
-  // Trusted server-only add operation; never accepts browser-supplied records over HTTP.
-  handle.add = (request, { boardVersion, item, x, y }) => sync(
+  // Trusted server-only add and restore operations; never accept browser-supplied records over HTTP.
+  handle.add = (request, { boardVersion, item, x, y, writerGeneration }) => sync(
     conn => member(request, conn),
-    { op: "add", boardVersion, item, ...(x !== undefined && { x }), ...(y !== undefined && { y }) },
+    {
+      op: "add",
+      boardVersion,
+      item,
+      ...(x !== undefined && { x }),
+      ...(y !== undefined && { y }),
+      ...(writerGeneration !== undefined && { writerGeneration }),
+    },
+  );
+  handle.restore = (request, restoreOptions = {}) => sync.restore(
+    conn => member(request, conn),
+    restoreOptions,
   );
   return handle;
 }
 
-// Save and option are trusted server operations, never browser-supplied data.
+// Save, option, and restore are trusted server operations, never browser-supplied data.
 export function projectBoard(options) {
-  const { save, resolve, option } = projectComparison(options);
-  return { save, option, handle: transport(options.origin, resolve) };
+  const { save, resolve, option, restore } = projectComparison(options);
+  return { save, option, restore, handle: transport(options.origin, resolve) };
 }
 
 const deniedErrors = new Set([
@@ -89,33 +105,39 @@ const badRequestErrors = new Set([
   "Invalid placement",
   "Invalid change",
   "Invalid order",
+  "Invalid generation",
   "Duplicate placement",
   "Invalid fork",
   "Fork unsupported",
 ]);
 
+function validOptionalGeneration(value) {
+  return value === undefined || (typeof value === "number" && Number.isInteger(value) && value >= 1);
+}
+
 function validChange(change, allowMutations, allowFork) {
   if (change === undefined) return true;
   if (!change || typeof change !== "object") return false;
+  if (!validOptionalGeneration(change.writerGeneration)) return false;
   if (Object.hasOwn(change, "op")) {
     if (!allowMutations) return false;
     const { op } = change;
     if (op === "reorder") {
       return Object.hasOwn(change, "boardVersion") && Array.isArray(change.order) &&
         change.order.every(id => typeof id === "string") &&
-        Object.keys(change).every(key => ["op", "boardVersion", "order"].includes(key));
+        Object.keys(change).every(key => ["op", "boardVersion", "order", "writerGeneration"].includes(key));
     }
     if (op === "duplicate" || op === "fork") {
       if (op === "fork" && !allowFork) return false;
       return Object.hasOwn(change, "boardVersion") &&
         typeof change.sourceId === "string" && typeof change.placementId === "string" &&
         (change.label === undefined || typeof change.label === "string") &&
-        Object.keys(change).every(key => ["op", "boardVersion", "sourceId", "placementId", "label", "x", "y"].includes(key));
+        Object.keys(change).every(key => ["op", "boardVersion", "sourceId", "placementId", "label", "x", "y", "writerGeneration"].includes(key));
     }
     return false;
   }
   return typeof change.id === "string" && Object.hasOwn(change, "version") &&
-    Object.keys(change).every(key => ["id", "version", "x", "y", "remove"].includes(key));
+    Object.keys(change).every(key => ["id", "version", "x", "y", "remove", "writerGeneration"].includes(key));
 }
 
 function projectCard(card, includePreviews, preview) {
@@ -149,15 +171,30 @@ function transport(origin, resolve) {
     } catch {
       return deny(400);
     }
-    const { change, includePreviews } = body ?? {};
-    if (typeof includePreviews !== "boolean") return deny(400);
+    const { change, includePreviews, writerGeneration } = body ?? {};
+    if (typeof includePreviews !== "boolean" || !validOptionalGeneration(writerGeneration)) return deny(400);
     try {
       const resolved = await resolve(request);
       if (!validChange(change, Boolean(resolved.allowMutations), Boolean(resolved.allowFork))) return deny(400);
-      const state = await resolved.sync(db => resolved.member(request, db), change);
+      const state = await resolved.sync(
+        db => resolved.member(request, db),
+        change,
+        writerGeneration !== undefined ? { writerGeneration } : undefined,
+      );
       const cards = state.cards.map(card => projectCard(card, includePreviews, resolved.preview));
       return Response.json({ ...state, cards }, { headers });
     } catch (error) {
+      if (error?.code === "GENERATION_MISMATCH") {
+        return Response.json(
+          {
+            error: "GENERATION_MISMATCH",
+            reauthRequired: true,
+            writerGeneration: error.writerGeneration,
+            ...(error.receivedGeneration !== undefined && { receivedGeneration: error.receivedGeneration }),
+          },
+          { status: 409, headers },
+        );
+      }
       if (deniedErrors.has(error?.message)) return deny(403);
       if (badRequestErrors.has(error?.message)) return deny(400);
       return deny(503);

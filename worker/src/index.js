@@ -184,6 +184,9 @@ function proposalErrorMessage(code, fallback) {
   if (code === "BOARD_TARGET_MISMATCH") {
     return "This tab is showing a different board than your current session. Reopen the board from EmDash before sending a proposal.";
   }
+  if (code === "GENERATION_MISMATCH") {
+    return "This board was restored to another checkpoint. Reopen or refresh the board before sending a proposal.";
+  }
   if (code === "INVALID_INPUT") {
     return "This proposal could not be read. Return to the board and try again.";
   }
@@ -274,6 +277,7 @@ if (bootstrapEl && root) {
       <input type="hidden" name="site">
       <input type="hidden" name="plugin">
       <input type="hidden" name="share">
+      <input type="hidden" name="writerGeneration">
       <label class="drawer-field">
         <span>Shared design</span>
         <select name="designId" aria-label="Shared design"></select>
@@ -308,6 +312,10 @@ if (bootstrapEl && root) {
   let latestCards = Array.isArray(bootstrap.cards) ? bootstrap.cards : [];
   let latestProposals = Array.isArray(bootstrap.proposals) ? bootstrap.proposals : [];
   let currentRole = bootstrap.role === "viewer" ? "viewer" : "editor";
+  const currentWriterGeneration = Number.isInteger(bootstrap.writerGeneration) && bootstrap.writerGeneration >= 1
+    ? bootstrap.writerGeneration
+    : 1;
+  proposeForm.querySelector('input[name="writerGeneration"]').value = String(currentWriterGeneration);
   let ended = false;
 
   function applyRoleUi(role) {
@@ -391,6 +399,7 @@ if (bootstrapEl && root) {
     target,
     transport: transportMode,
     wsUrl,
+    writerGeneration: currentWriterGeneration,
     pollIntervalMs: 650,
     onState(state) {
       if (state.role) applyRoleUi(state.role);
@@ -408,7 +417,7 @@ if (bootstrapEl && root) {
     submitBtn.disabled = true;
     drawerStatus.textContent = "Sending proposal…";
     try {
-      const payload = { target, text };
+      const payload = { target, text, writerGeneration: currentWriterGeneration };
       if (chosen.designId) payload.designId = chosen.designId;
       if (chosen.revisionId) payload.revisionId = chosen.revisionId;
       const res = await fetch("/api/propose", {
@@ -444,9 +453,11 @@ if (bootstrapEl && root) {
       proposalList.replaceChildren();
       designSelect.replaceChildren();
       applyRoleUi("viewer");
-      drawerStatus.textContent = status === 409 || status === 4409
-        ? "Board changed in another tab · reopen from EmDash"
-        : "Access removed · check project permissions";
+      drawerStatus.textContent = status === 4412
+        ? "Board restored · reopen from EmDash to resync"
+        : (status === 409 || status === 4409
+          ? "Board changed in another tab · reopen from EmDash"
+          : "Access removed · check project permissions");
     },
   });
 }
@@ -454,7 +465,7 @@ if (bootstrapEl && root) {
 
 function renderBoardHtml(session, sharedData, boardState, notice, { role, transport }) {
   const designs = normalizeDesigns(sharedData);
-  const cards = mergeBoardCards(designs, boardState.cards, null);
+  const cards = mergeBoardCards(designs, boardState.cards, null, boardState.removedCardIds);
   const proposals = Array.isArray(sharedData?.proposals) ? sharedData.proposals : [];
   const title = sharedData?.title || "Canvas Board";
   const target = { site: session.siteOrigin, plugin: session.pluginId, share: session.shareId };
@@ -470,6 +481,7 @@ function renderBoardHtml(session, sharedData, boardState, notice, { role, transp
     title,
     role,
     transport,
+    writerGeneration: boardState.writerGeneration ?? 1,
     expiresAt: sharedData?.expiresAt ?? null,
     cards,
     proposals,
@@ -689,6 +701,14 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
           }
           sinceSeq = parsedSeq;
         }
+        let writerGeneration;
+        if (url.searchParams.has("writerGeneration")) {
+          const parsedGen = Number(url.searchParams.get("writerGeneration"));
+          if (!Number.isInteger(parsedGen) || parsedGen < 1) {
+            return Response.json({ error: "INVALID_GENERATION" }, { status: 400, headers: securityHeaders(false) });
+          }
+          writerGeneration = parsedGen;
+        }
         const authCheck = await verifySessionAccess(session, sessionId, sessionRoom, boardRoom, fetchImpl);
         if (authCheck.retryable) {
           return Response.json(
@@ -718,6 +738,7 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
           expiresAt: Number.isFinite(session.expiresAt) ? session.expiresAt : Date.now() + 3600_000,
           reconnect,
           ...(sinceSeq !== undefined && { sinceSeq }),
+          ...(writerGeneration !== undefined && { writerGeneration }),
         };
         const fullHeader = asciiJson({ ...baseMeta, designs, proposals });
         const connectHeader = fullHeader.length <= MAX_CONNECT_HEADER_BYTES
@@ -801,6 +822,9 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         const designs = normalizeDesigns(authCheck.data);
         const validCardIds = designs.map(d => d.placementId);
         const actorId = change ? (await sha256Hex(sessionId)).slice(0, 16) : undefined;
+        const writerGeneration = body?.writerGeneration !== undefined
+          ? body.writerGeneration
+          : change?.writerGeneration;
         const roomRes = await roomCall(boardRoom, "/board/state", {
           siteOrigin: session.siteOrigin,
           pluginId: session.pluginId,
@@ -809,18 +833,25 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
           label: `Collaborator ${sessionId.slice(-4)}`,
           validCardIds,
           ...(actorId && { actorId }),
+          ...(writerGeneration !== undefined && { writerGeneration }),
           ...(change && { change }),
         });
         if (roomRes.status !== 200) {
           return Response.json(roomRes.data, { status: roomRes.status, headers: securityHeaders(false) });
         }
-        const cards = mergeBoardCards(designs, roomRes.data.cards, body?.includePreviews ? renderCardPreview : null);
+        const cards = mergeBoardCards(
+          designs,
+          roomRes.data.cards,
+          body?.includePreviews ? renderCardPreview : null,
+          roomRes.data.removedCardIds,
+        );
         return Response.json({
           boardId: authCheck.data.boardId ?? session.shareId,
           title: authCheck.data.title ?? "Canvas Board",
           expiresAt: authCheck.data.expiresAt,
           role,
           seq: roomRes.data.seq ?? 0,
+          writerGeneration: roomRes.data.writerGeneration ?? 1,
           cards,
           proposals: Array.isArray(authCheck.data.proposals) ? authCheck.data.proposals : [],
           people: roomRes.data.people,
@@ -837,7 +868,13 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
           const msg = proposalErrorMessage(code, extra.fallback ?? code);
           if (isJson) {
             return Response.json(
-              { error: code, message: msg, ...(extra.currentRevisionId && { currentRevisionId: extra.currentRevisionId }) },
+              {
+                error: code,
+                message: msg,
+                ...(extra.reauthRequired && { reauthRequired: true }),
+                ...(extra.writerGeneration !== undefined && { writerGeneration: extra.writerGeneration }),
+                ...(extra.currentRevisionId && { currentRevisionId: extra.currentRevisionId }),
+              },
               { status, headers: securityHeaders(false) },
             );
           }
@@ -855,13 +892,14 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
             : html(401, `<div class="card"><h1>Not signed in</h1></div>`);
         }
 
-        let target, text, designId, revisionId;
+        let target, text, designId, revisionId, writerGeneration;
         if (isJson) {
           const body = await request.json().catch(() => null);
           target = body?.target;
           text = typeof body?.text === "string" ? body.text.trim() : "";
           designId = typeof body?.designId === "string" && body.designId.trim() ? body.designId.trim() : undefined;
           revisionId = typeof body?.revisionId === "string" && body.revisionId.trim() ? body.revisionId.trim() : undefined;
+          writerGeneration = body?.writerGeneration;
         } else {
           const form = await request.formData();
           target = {
@@ -872,12 +910,39 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
           text = String(form.get("text") ?? "").trim();
           const rawDesign = String(form.get("designId") ?? "").trim();
           const rawRevision = String(form.get("revisionId") ?? "").trim();
+          const rawGen = form.get("writerGeneration");
+          if (rawGen !== null && String(rawGen).trim() !== "") {
+            const trimmedGen = String(rawGen).trim();
+            writerGeneration = /^[1-9]\d*$/.test(trimmedGen) ? Number(trimmedGen) : NaN;
+          }
           designId = rawDesign || undefined;
           revisionId = rawRevision || undefined;
         }
 
         if (!matchesSessionTarget(session, target)) {
           return respondError(409, "BOARD_TARGET_MISMATCH");
+        }
+        const genRes = await roomCall(boardRoom, "/board/generation", {
+          siteOrigin: session.siteOrigin,
+          pluginId: session.pluginId,
+          shareId: session.shareId,
+        });
+        const currentGen = genRes.data?.writerGeneration ?? 1;
+        if (writerGeneration !== undefined) {
+          if (typeof writerGeneration !== "number" || !Number.isInteger(writerGeneration) || writerGeneration < 1) {
+            return respondError(400, "INVALID_GENERATION");
+          }
+          if (writerGeneration !== currentGen) {
+            return respondError(409, "GENERATION_MISMATCH", {
+              reauthRequired: true,
+              writerGeneration: currentGen,
+            });
+          }
+        } else if (currentGen > 1) {
+          return respondError(409, "GENERATION_MISMATCH", {
+            reauthRequired: true,
+            writerGeneration: currentGen,
+          });
         }
         if (resolveSessionRole(session, null, env) !== BOARD_ROLES.EDITOR) {
           return respondError(403, "FORBIDDEN_READ_ONLY");

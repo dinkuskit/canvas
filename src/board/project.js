@@ -152,5 +152,11 @@ export function projectComparison({ db, projectId, resource, workspace, member, 
     }
     return activeBoard;
   }
-  return { save, resolve, option };
+
+  async function restore(request, restoreOptions = {}) {
+    const active = await resolve(request);
+    return active.sync.restore(conn => active.member(request, conn), restoreOptions);
+  }
+
+  return { save, resolve, option, restore };
 }
