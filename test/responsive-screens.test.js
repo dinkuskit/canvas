@@ -571,13 +571,122 @@ test("Interact / Scroll-inside mode scrolls tall sandboxed iframe without zoomin
   // Double-clicking the preview area enters Interact mode, and clicking Done exits it
   await page.mouse.dblclick(slotBox.x + slotBox.width / 2, slotBox.y + slotBox.height / 2);
   await page.locator('article[data-id="tall-page"].interacting').waitFor();
-  await interactBtn.click();
+  const pill = page.locator("[data-interact-pill]");
+  await pill.waitFor({ state: "visible" });
+  assert.equal(await pill.locator("[data-interact-label]").textContent(), "Long Storefront");
+  await pill.locator('[data-action="exit-interact"]').click();
   await page.waitForFunction(() => !document.querySelector('article[data-id="tall-page"]').classList.contains("interacting"));
+  assert.equal(await pill.isHidden(), true);
 
   // Clicking outside on Canvas background also exits Interact mode so users are never trapped
   await interactBtn.click();
   await page.locator('article[data-id="tall-page"].interacting').waitFor();
+  await pill.waitFor({ state: "visible" });
   const mainBox = await page.locator("main").boundingBox();
   await page.mouse.click(mainBox.x + 20, mainBox.y + 20);
   await page.waitForFunction(() => !document.querySelector('article[data-id="tall-page"]').classList.contains("interacting"));
+  assert.equal(await pill.isHidden(), true);
+});
+
+test("mobile touch gesture contract: unselected body pans, tap selects, header or selected moves, double-tap shows Done scrolling pill", async t => {
+  const { db, user } = await store(t);
+  const mira = () => ({ ...user, name: "Mira" });
+  const members = new Map([["fixture=mira", mira]]);
+  const items = [
+    {
+      placementId: "mobile-home",
+      designId: "design-mobile-home",
+      label: "Mobile Storefront",
+      by: "Mira",
+      page: "Home",
+      route: "/",
+    },
+  ];
+  const previews = { "design-mobile-home": responsivePreviewHtml("Mobile Storefront") };
+  const host = await startBoardServer(db, members, { items, previews, boardId: "mobile-gestures-e2e" });
+  t.after(host.close);
+
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  page.setDefaultTimeout(6000);
+  await page.goto(host.origin + "/mira");
+  await page.getByText("Connected", { exact: true }).waitFor();
+
+  const card = page.locator('article[data-id="mobile-home"]');
+  const slot = card.locator(".preview-slot");
+  const head = card.locator(".card-head");
+  const pill = page.locator("[data-interact-pill]");
+  const cdp = await context.newCDPSession(page);
+  const touch = (type, x, y) => cdp.send("Input.dispatchTouchEvent", {
+    type,
+    touchPoints: type === "touchEnd" ? [] : [{ x: Math.round(x), y: Math.round(y), id: 1 }],
+  });
+
+  // 1. Touch drag on unselected screen preview body (.preview-slot) pans canvas without moving card
+  const slotBox1 = await slot.boundingBox();
+  const planeBeforePan = await page.locator(".plane").getAttribute("style");
+  const cardXBefore = await card.getAttribute("data-x");
+  const cardYBefore = await card.getAttribute("data-y");
+  await touch("touchStart", slotBox1.x + slotBox1.width / 2, slotBox1.y + slotBox1.height / 2);
+  await touch("touchMove", slotBox1.x + slotBox1.width / 2 + 50, slotBox1.y + slotBox1.height / 2 + 40);
+  await touch("touchEnd");
+  await page.waitForFunction(prev => document.querySelector(".plane").getAttribute("style") !== prev, planeBeforePan);
+  assert.equal(await card.getAttribute("data-x"), cardXBefore);
+  assert.equal(await card.getAttribute("data-y"), cardYBefore);
+  assert.equal(await card.evaluate(el => el.classList.contains("selected-card")), false);
+
+  // 2. Touch drag on unselected screen header (.card-head) moves screen immediately
+  const headBox = await head.boundingBox();
+  await touch("touchStart", headBox.x + 24, headBox.y + headBox.height / 2);
+  await touch("touchMove", headBox.x + 64, headBox.y + headBox.height / 2 + 30);
+  await touch("touchEnd");
+  await page.waitForFunction(prev => document.querySelector('article[data-id="mobile-home"]').dataset.x !== prev, cardXBefore);
+  const movedXAfterHead = Number(await card.getAttribute("data-x"));
+  assert.ok(movedXAfterHead > Number(cardXBefore), `expected header drag to move card right, got ${movedXAfterHead}`);
+
+  // 3. Single tap on screen selects it (.selected-card); dragging selected screen body moves it
+  const slotBox2 = await slot.boundingBox();
+  const tapX = slotBox2.x + slotBox2.width / 2;
+  const tapY = slotBox2.y + slotBox2.height / 2;
+  await touch("touchStart", tapX, tapY);
+  await touch("touchEnd");
+  await page.locator('article[data-id="mobile-home"].selected-card').waitFor();
+
+  const xBeforeSelectedDrag = await card.getAttribute("data-x");
+  await page.waitForTimeout(360); // wait past double-tap window before dragging selected body
+  await touch("touchStart", tapX, tapY);
+  await touch("touchMove", tapX + 45, tapY + 25);
+  await touch("touchEnd");
+  await page.waitForFunction(prev => document.querySelector('article[data-id="mobile-home"]').dataset.x !== prev, xBeforeSelectedDrag);
+
+  // 4. Single tap on empty canvas background deselects screen
+  const mainBox = await page.locator("main").boundingBox();
+  await touch("touchStart", mainBox.x + 16, mainBox.y + 16);
+  await touch("touchEnd");
+  await page.waitForFunction(() => !document.querySelector('article[data-id="mobile-home"]').classList.contains("selected-card"));
+
+  // 5. Touch double-tap on preview body enters Scroll mode & shows floating Done scrolling pill
+  const slotBox3 = await slot.boundingBox();
+  const dtX = slotBox3.x + slotBox3.width / 2;
+  const dtY = slotBox3.y + slotBox3.height / 2;
+  await touch("touchStart", dtX, dtY);
+  await touch("touchEnd");
+  await page.waitForTimeout(60);
+  await touch("touchStart", dtX, dtY);
+  await touch("touchEnd");
+  await page.locator('article[data-id="mobile-home"].interacting').waitFor();
+  await pill.waitFor({ state: "visible" });
+  assert.equal(await pill.locator("[data-interact-label]").textContent(), "Mobile Storefront");
+
+  // Tapping Done scrolling exits Scroll mode cleanly and hides the pill
+  await pill.locator('[data-action="exit-interact"]').tap();
+  await page.waitForFunction(() => !document.querySelector('article[data-id="mobile-home"]').classList.contains("interacting"));
+  assert.equal(await pill.isHidden(), true);
 });
