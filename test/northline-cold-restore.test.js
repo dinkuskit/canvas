@@ -2557,3 +2557,153 @@ test("board.restore and comparison.restore preserve existing tombstones and reje
   assert.equal(tryResurrectB.conflict, true);
   assert.deepEqual(tryResurrectB.cards.map(c => c.id), ["opt-a", "opt-c"]);
 });
+
+// ============================================================================
+// Test 8: comparison.restore with clearUnspecified: true cleanly resets legacy
+// fallback placements (both single legacy row and coexisting AB/AC rows) to
+// defaults without falling back to stale/sibling legacy coordinates or
+// deleting existing tombstones.
+// ============================================================================
+test("comparison.restore clearUnspecified resets single and coexisting legacy fallback placements to defaults while preserving sibling layouts and tombstones", async t => {
+  const workDir = await mkdtemp(path.join(tmpdir(), "canvas-legacy-clear-"));
+  t.after(() => rm(workDir, { recursive: true, force: true }));
+
+  // --- Case 1: Single legacy AB row (no explicit boardId) cleared to defaults ---
+  {
+    const db1 = openSqlite(path.join(workDir, "case1.sqlite"));
+    t.after(() => db1.destroy());
+    const { page } = await seedStore(db1, { storeId: "northline", users: [{ id: "mira" }] });
+    const miraActor = () => ({ id: "mira", storeId: "northline", role: Role.EDITOR, name: "Mira" });
+    const view = await canvas({
+      db: db1,
+      storeId: "northline",
+      entryId: page.id,
+      blockKey: "northline-hero-primary",
+      coEditing: false,
+      actor: miraActor,
+    }).open();
+    const target = {
+      design: view.resource,
+      base: view.base,
+      blockKey: view.blockKey,
+      blockType: view.blockType,
+      blockVersion: view.blockVersion,
+      field: "headline",
+      before: view.headline,
+    };
+    const optA = { id: "a", headline: "Option A", label: "Option A", by: "Mira", target };
+    const optB = { id: "b", headline: "Option B", label: "Option B", by: "Mira", target };
+
+    const placementsRepo = new PluginStorageRepository(db1, "dinkus-canvas", "placements", []);
+    const legacyScope = ["northline", page.id, view.resource.revision, view.blockKey];
+    const keyAB_A = JSON.stringify([...legacyScope, "a", "b", "a"]);
+    const keyAB_B = JSON.stringify([...legacyScope, "a", "b", "b"]);
+    await placementsRepo.put(keyAB_A, { x: 120, y: 80 });
+    await placementsRepo.put(keyAB_B, { removed: true });
+
+    const syncAB = comparison({
+      db: db1,
+      pair: { resource: view.resource, block: view.blockKey, base: view.base, options: [optA, optB] },
+    });
+    const before = await syncAB(miraActor);
+    assert.deepEqual(before.cards.map(c => ({ id: c.id, x: c.x, y: c.y })), [{ id: "a", x: 120, y: 80 }]);
+
+    // Restore with placements: [] and clearUnspecified: true -> a resets to default (0, 0) & version null, b stays tombstoned!
+    const restored = await syncAB.restore(miraActor, {
+      placements: [],
+      clearUnspecified: true,
+      reason: "clear_single_legacy_ab",
+    });
+    assert.equal(restored.writerGeneration, 2);
+
+    const after = await syncAB(miraActor);
+    assert.equal(after.writerGeneration, 2);
+    assert.deepEqual(
+      after.cards.map(c => ({ id: c.id, x: c.x, y: c.y, version: c.version })),
+      [{ id: "a", x: 0, y: 0, version: null }],
+    );
+    assert.equal(await placementsRepo.get(keyAB_A), null, "single legacy row must be cleared so sync does not fall back to it");
+    assert.deepEqual(await placementsRepo.get(keyAB_B), { removed: true }, "tombstoned legacy row must stay preserved");
+  }
+
+  // --- Case 2: Coexisting AB and AC legacy rows -> clearing AB resets AB to defaults while preserving AC & tombstones ---
+  {
+    const db2 = openSqlite(path.join(workDir, "case2.sqlite"));
+    t.after(() => db2.destroy());
+    const { page } = await seedStore(db2, { storeId: "northline", users: [{ id: "mira" }] });
+    const miraActor = () => ({ id: "mira", storeId: "northline", role: Role.EDITOR, name: "Mira" });
+    const view = await canvas({
+      db: db2,
+      storeId: "northline",
+      entryId: page.id,
+      blockKey: "northline-hero-primary",
+      coEditing: false,
+      actor: miraActor,
+    }).open();
+    const target = {
+      design: view.resource,
+      base: view.base,
+      blockKey: view.blockKey,
+      blockType: view.blockType,
+      blockVersion: view.blockVersion,
+      field: "headline",
+      before: view.headline,
+    };
+    const optA = { id: "a", headline: "Option A", label: "Option A", by: "Mira", target };
+    const optB = { id: "b", headline: "Option B", label: "Option B", by: "Mira", target };
+    const optC = { id: "c", headline: "Option C", label: "Option C", by: "Mira", target };
+
+    const placementsRepo = new PluginStorageRepository(db2, "dinkus-canvas", "placements", []);
+    const legacyScope = ["northline", page.id, view.resource.revision, view.blockKey];
+    const keyAB_A = JSON.stringify([...legacyScope, "a", "b", "a"]);
+    const keyAB_B = JSON.stringify([...legacyScope, "a", "b", "b"]);
+    const keyAC_A = JSON.stringify([...legacyScope, "a", "c", "a"]);
+    await placementsRepo.put(keyAB_A, { x: 120, y: 80 });
+    await placementsRepo.put(keyAB_B, { removed: true });
+    await placementsRepo.put(keyAC_A, { x: 300, y: 200 });
+    const acBeforeRow = await placementsRepo.getVersioned(keyAC_A);
+
+    const syncAB = comparison({
+      db: db2,
+      pair: { resource: view.resource, block: view.blockKey, base: view.base, options: [optA, optB] },
+    });
+    const syncAC = comparison({
+      db: db2,
+      pair: { resource: view.resource, block: view.blockKey, base: view.base, options: [optA, optC] },
+    });
+
+    const restored = await syncAB.restore(miraActor, {
+      placements: [],
+      clearUnspecified: true,
+      reason: "clear_coexisting_legacy_ab",
+    });
+    assert.equal(restored.writerGeneration, 2);
+
+    // AB resolves to default coordinates (0, 0) instead of falling back to AC's (300, 200), and b stays tombstoned!
+    const abAfter = await syncAB(miraActor);
+    assert.equal(abAfter.writerGeneration, 2);
+    assert.deepEqual(
+      abAfter.cards.map(c => ({ id: c.id, x: c.x, y: c.y })),
+      [{ id: "a", x: 0, y: 0 }],
+    );
+
+    // AC keeps its exact independent coordinates (300, 200) and untouched storage revision!
+    const acAfter = await syncAC(miraActor);
+    assert.equal(acAfter.cards.find(c => c.id === "a").x, 300);
+    assert.equal(acAfter.cards.find(c => c.id === "a").y, 200);
+    assert.equal((await placementsRepo.getVersioned(keyAC_A)).revision, acBeforeRow.revision);
+    assert.deepEqual(await placementsRepo.get(keyAB_B), { removed: true }, "tombstoned AB row must stay preserved");
+
+    // Subsequent gen-2 move on AB succeeds cleanly without touching AC.
+    const abGen2Move = await syncAB(miraActor, {
+      id: "a",
+      version: abAfter.cards[0].version,
+      x: 55,
+      y: 65,
+      writerGeneration: 2,
+    });
+    assert.equal(abGen2Move.conflict, false);
+    assert.equal(abGen2Move.cards[0].x, 55);
+    assert.equal((await syncAC(miraActor)).cards.find(c => c.id === "a").x, 300);
+  }
+});

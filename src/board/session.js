@@ -279,17 +279,21 @@ async function inspectLegacyPlacement(positions, placementScope, ids, optionId, 
   if (exactCandidate && hasMultipleLegacyPairs) {
     return {
       isolatedKey: exactKey,
+      key: exactKey,
+      hasMultipleLegacyPairs: true,
       row: await positions.getVersioned(exactKey),
     };
   }
   if (exactCandidate) {
     return {
       isolatedKey: null,
+      key: exactKey,
+      hasMultipleLegacyPairs: false,
       row: await positions.getVersioned(exactKey),
     };
   }
   if (!candidates.length) {
-    return { isolatedKey: null, row: null };
+    return { isolatedKey: null, key: null, hasMultipleLegacyPairs: false, row: null };
   }
   const idSet = new Set(ids);
   let chosen = null;
@@ -300,6 +304,8 @@ async function inspectLegacyPlacement(positions, placementScope, ids, optionId, 
   chosen ??= candidates[candidates.length - 1];
   return {
     isolatedKey: null,
+    key: chosen.key,
+    hasMultipleLegacyPairs,
     row: await positions.getVersioned(chosen.key),
   };
 }
@@ -461,21 +467,20 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
     // to resurrect an existing tombstone BEFORE any write.
     await generationStore.read();
     const legacyCache = { index: null };
-    const targetKeys = new Map();
+    const resolvedEntries = new Map();
     const tombstonedIds = new Set();
     for (const [index, option] of options.entries()) {
       const pid = placementIds[index];
+      const slot = Number.isInteger(option.slot) && option.slot >= 0 ? option.slot : index;
       const canonicalKey = boardStorageKey(resolvedBoardId, pid);
       const canonicalRow = await positions.getVersioned(canonicalKey);
-      let legacy = { isolatedKey: null, row: null };
+      let legacy = { isolatedKey: null, key: null, hasMultipleLegacyPairs: false, row: null };
       if (explicitBoardId === undefined) {
-        if (canonicalRow === null || ids.length === 2) {
-          legacy = await inspectLegacyPlacement(positions, placementScope, ids, option.id, legacyCache);
-        }
+        legacy = await inspectLegacyPlacement(positions, placementScope, ids, option.id, legacyCache);
       }
       const targetKey = legacy.isolatedKey ?? canonicalKey;
       const effectiveRow = legacy.isolatedKey ? legacy.row : (canonicalRow ?? legacy.row);
-      targetKeys.set(pid, targetKey);
+      resolvedEntries.set(pid, { canonicalKey, targetKey, legacy, slot });
       if (effectiveRow?.value?.removed === true) {
         tombstonedIds.add(pid);
         if (restoredById.has(pid) && restoredById.get(pid).removed !== true) {
@@ -484,15 +489,24 @@ export function comparison({ db, pair, projectId, boardId, now = Date.now }) {
       }
     }
 
-    if (restored !== null) {
+    if (restored !== null || restoreOptions.clearUnspecified === true) {
       for (const pid of placementIds) {
-        const key = targetKeys.get(pid);
+        const { canonicalKey, targetKey, legacy, slot } = resolvedEntries.get(pid);
         if (restoredById.has(pid)) {
           if (!tombstonedIds.has(pid)) {
-            await positions.put(key, restoredById.get(pid));
+            await positions.put(targetKey, restoredById.get(pid));
           }
         } else if (restoreOptions.clearUnspecified === true && !tombstonedIds.has(pid)) {
-          await positions.delete(key);
+          if (explicitBoardId === undefined && legacy.hasMultipleLegacyPairs) {
+            // Preserve sibling legacy rows untouched while resetting this pair to defaults
+            // so the next sync never falls back to a sibling pair's coordinates.
+            await positions.put(targetKey, defaultPosition(slot));
+          } else {
+            await positions.delete(canonicalKey);
+            if (explicitBoardId === undefined && legacy.key !== null && legacy.row?.value?.removed !== true) {
+              await positions.delete(legacy.key);
+            }
+          }
         }
       }
     }
