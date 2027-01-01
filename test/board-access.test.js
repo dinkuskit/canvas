@@ -95,10 +95,10 @@ test("revoked access stops polling, transient errors recover, and card datasets 
     initialCards.map(card => ({ x: String(Math.round(card.x)), y: String(Math.round(card.y)) }))
   );
 
-  // Drag the first card on the 390x844 touch viewport and verify dataset coordinates update.
+  // Drag the first card's header on the 390x844 touch viewport and verify dataset coordinates update.
   const firstBox = await phone.locator("article").first().boundingBox();
-  const startX = Math.round(firstBox.x + 80);
-  const startY = Math.round(firstBox.y + 120);
+  const startX = Math.round(firstBox.x + 40);
+  const startY = Math.round(firstBox.y + 16);
   const session = await phone.context().newCDPSession(phone);
   const touch = (type, x, y) => session.send("Input.dispatchTouchEvent", {
     type,
@@ -165,8 +165,8 @@ test("revoked access stops polling, transient errors recover, and card datasets 
   const phoneCard = phone.locator("article").first();
   const movedBefore = (await sync(mira)).cards[0];
   const rect = await phoneCard.boundingBox();
-  const p2x = Math.round(rect.x + rect.width * 0.5);
-  const p2y = Math.round(rect.y + rect.height * 0.5);
+  const p2x = Math.round(rect.x + 40);
+  const p2y = Math.round(rect.y + 16);
   await touch("touchStart", p2x, p2y);
   await touch("touchMove", p2x + 25, p2y - 25);
   const secondMove = phone.waitForResponse(res =>

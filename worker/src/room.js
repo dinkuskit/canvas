@@ -14,6 +14,10 @@ export const BOARD_ROLES = Object.freeze({
 });
 
 export const MAX_COORD = 1e6;
+export const MIN_VIEWPORT_WIDTH = 320;
+export const MAX_VIEWPORT_WIDTH = 1600;
+export const MIN_VIEWPORT_HEIGHT = 400;
+export const MAX_VIEWPORT_HEIGHT = 1600;
 export const MAX_WS_PAYLOAD_BYTES = 16_384;
 export const MAX_ATTACHMENT_BYTES = 16_384;
 export const MAX_HIBERNATION_TAGS = 10;
@@ -187,6 +191,8 @@ export function normalizeDesigns(sharedData) {
       limit: typeof d.limit === "number" ? d.limit : 160,
       by: String(d.by || "Editor"),
       createdAt: String(d.createdAt || ""),
+      ...(isValidViewportDim(d.w) && { w: clampViewportWidth(d.w) }),
+      ...(isValidViewportDim(d.h) && { h: clampViewportHeight(d.h) }),
     }));
   }
   return [{
@@ -221,6 +227,12 @@ export function mergeBoardCards(designs, persistedCards, renderPreview = null, r
     const saved = savedById.get(d.placementId);
     const x = saved ? saved.x : (i % 3) * 520;
     const y = saved ? saved.y : Math.floor(i / 3) * 448;
+    const w = isValidViewportDim(saved?.w)
+      ? clampViewportWidth(saved.w)
+      : (isValidViewportDim(d.w) ? clampViewportWidth(d.w) : undefined);
+    const h = isValidViewportDim(saved?.h)
+      ? clampViewportHeight(saved.h)
+      : (isValidViewportDim(d.h) ? clampViewportHeight(d.h) : undefined);
     const version = saved ? saved.version : null;
     cards.push({
       id: d.placementId,
@@ -239,6 +251,8 @@ export function mergeBoardCards(designs, persistedCards, renderPreview = null, r
       limit: d.limit ?? 160,
       x,
       y,
+      ...(w !== undefined && { w }),
+      ...(h !== undefined && { h }),
       version,
       ...(typeof renderPreview === "function" && { preview: renderPreview(d) }),
     });
@@ -248,6 +262,22 @@ export function mergeBoardCards(designs, persistedCards, renderPreview = null, r
 
 function validCoord(v) {
   return typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= MAX_COORD;
+}
+
+function isValidViewportDim(v) {
+  return typeof v === "number" && Number.isFinite(v) && Number.isInteger(v);
+}
+
+function isValidOptionalViewportDim(v) {
+  return v === undefined || isValidViewportDim(v);
+}
+
+function clampViewportWidth(v) {
+  return Math.max(MIN_VIEWPORT_WIDTH, Math.min(MAX_VIEWPORT_WIDTH, v));
+}
+
+function clampViewportHeight(v) {
+  return Math.max(MIN_VIEWPORT_HEIGHT, Math.min(MAX_VIEWPORT_HEIGHT, v));
 }
 
 function isValidVersion(v) {
@@ -419,15 +449,30 @@ export function validateClientMessage(msg) {
     return { ok: true, message: { type: "sync", sinceSeq: msg.sinceSeq, ...gen } };
   }
   if (type === "drag") {
-    if (!isValidCardId(msg.cardId) || !validCoord(msg.x) || !validCoord(msg.y)) {
+    if (!isValidCardId(msg.cardId) || !validCoord(msg.x) || !validCoord(msg.y) ||
+        !isValidOptionalViewportDim(msg.w) || !isValidOptionalViewportDim(msg.h)) {
       return { ok: false, code: "INVALID_DRAG" };
     }
-    return { ok: true, message: { type: "drag", cardId: msg.cardId, x: msg.x, y: msg.y, ...gen } };
+    return {
+      ok: true,
+      message: {
+        type: "drag",
+        cardId: msg.cardId,
+        x: msg.x,
+        y: msg.y,
+        ...(msg.w !== undefined && { w: clampViewportWidth(msg.w) }),
+        ...(msg.h !== undefined && { h: clampViewportHeight(msg.h) }),
+        ...gen,
+      },
+    };
   }
   if (type === "drag_end") {
     if (!isValidCardId(msg.cardId)) return { ok: false, code: "INVALID_DRAG" };
     const hasCoords = msg.x !== undefined || msg.y !== undefined;
     if (hasCoords && (!validCoord(msg.x) || !validCoord(msg.y))) {
+      return { ok: false, code: "INVALID_DRAG" };
+    }
+    if (!isValidOptionalViewportDim(msg.w) || !isValidOptionalViewportDim(msg.h)) {
       return { ok: false, code: "INVALID_DRAG" };
     }
     return {
@@ -436,12 +481,15 @@ export function validateClientMessage(msg) {
         type: "drag_end",
         cardId: msg.cardId,
         ...(hasCoords && { x: msg.x, y: msg.y }),
+        ...(msg.w !== undefined && { w: clampViewportWidth(msg.w) }),
+        ...(msg.h !== undefined && { h: clampViewportHeight(msg.h) }),
         ...gen,
       },
     };
   }
   if (type === "move") {
     if (!isValidCardId(msg.cardId) || !validCoord(msg.x) || !validCoord(msg.y) ||
+        !isValidOptionalViewportDim(msg.w) || !isValidOptionalViewportDim(msg.h) ||
         !isValidVersion(msg.version) || !isValidOptionalClientOpId(msg.clientOpId)) {
       return { ok: false, code: "INVALID_MOVE" };
     }
@@ -452,6 +500,8 @@ export function validateClientMessage(msg) {
         cardId: msg.cardId,
         x: msg.x,
         y: msg.y,
+        ...(msg.w !== undefined && { w: clampViewportWidth(msg.w) }),
+        ...(msg.h !== undefined && { h: clampViewportHeight(msg.h) }),
         version: msg.version,
         ...(msg.clientOpId !== undefined && { clientOpId: msg.clientOpId }),
         ...gen,
@@ -556,6 +606,8 @@ export class CanvasBoardRoom {
         card_id TEXT NOT NULL,
         x REAL NOT NULL,
         y REAL NOT NULL,
+        w INTEGER,
+        h INTEGER,
         version INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (board_key, card_id)
@@ -596,6 +648,14 @@ export class CanvasBoardRoom {
         PRIMARY KEY (board_key, card_id)
       );
     `);
+
+    for (const col of ["w", "h"]) {
+      try {
+        this.sql.exec(`ALTER TABLE cards ADD COLUMN ${col} INTEGER`);
+      } catch (err) {
+        if (!/duplicate column/i.test(String(err?.message ?? err))) throw err;
+      }
+    }
   }
 
   execSql(query, ...params) {
@@ -712,12 +772,20 @@ export class CanvasBoardRoom {
     for (const card of cards) {
       if (!card || typeof card !== "object" || !isValidCardId(card.id) ||
           !validCoord(card.x) || !validCoord(card.y) ||
+          !isValidOptionalViewportDim(card.w) || !isValidOptionalViewportDim(card.h) ||
           typeof card.version !== "number" || !Number.isInteger(card.version) || card.version < 1 ||
           seenIds.has(card.id)) {
         return { ok: false, status: 400, error: "INVALID_RESTORE" };
       }
       seenIds.add(card.id);
-      normalizedCards.push({ id: card.id, x: card.x, y: card.y, version: card.version });
+      normalizedCards.push({
+        id: card.id,
+        x: card.x,
+        y: card.y,
+        w: card.w !== undefined ? clampViewportWidth(card.w) : null,
+        h: card.h !== undefined ? clampViewportHeight(card.h) : null,
+        version: card.version,
+      });
     }
     const normalizedRemoved = [];
     const seenRemoved = new Set();
@@ -746,8 +814,8 @@ export class CanvasBoardRoom {
     this.execSql("DELETE FROM cards WHERE board_key = ?", boardKey);
     for (const card of normalizedCards) {
       this.execSql(
-        "INSERT INTO cards (board_key, card_id, x, y, version, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-        boardKey, card.id, card.x, card.y, card.version, now,
+        "INSERT INTO cards (board_key, card_id, x, y, w, h, version, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        boardKey, card.id, card.x, card.y, card.w, card.h, card.version, now,
       );
     }
     for (const id of normalizedRemoved) {
@@ -856,9 +924,16 @@ export class CanvasBoardRoom {
 
   listPersistedCards(boardKey) {
     return this.queryRows(
-      "SELECT card_id, x, y, version FROM cards WHERE board_key = ? ORDER BY card_id",
+      "SELECT card_id, x, y, w, h, version FROM cards WHERE board_key = ? ORDER BY card_id",
       boardKey,
-    ).map(r => ({ id: r.card_id, x: r.x, y: r.y, version: r.version }));
+    ).map(r => ({
+      id: r.card_id,
+      x: r.x,
+      y: r.y,
+      ...(r.w !== null && r.w !== undefined && { w: r.w }),
+      ...(r.h !== null && r.h !== undefined && { h: r.h }),
+      version: r.version,
+    }));
   }
 
   listRemovedCardIds(boardKey) {
@@ -870,7 +945,9 @@ export class CanvasBoardRoom {
 
   applyCardMove({ boardKey, move, validCardIds, actorId, clientOpId, now }) {
     if (move.remove) return { error: "REMOVE_NOT_ALLOWED", status: 400 };
-    if (!isValidCardId(move.id) || !validCoord(move.x) || !validCoord(move.y) || !isValidVersion(move.version)) {
+    if (!isValidCardId(move.id) || !validCoord(move.x) || !validCoord(move.y) ||
+        !isValidOptionalViewportDim(move.w) || !isValidOptionalViewportDim(move.h) ||
+        !isValidVersion(move.version)) {
       return { error: "INVALID_POSITION", status: 400 };
     }
     if (Array.isArray(validCardIds) && !validCardIds.includes(move.id)) {
@@ -884,30 +961,55 @@ export class CanvasBoardRoom {
       return { conflict: true, card: null };
     }
     const existing = this.queryRows(
-      "SELECT x, y, version FROM cards WHERE board_key = ? AND card_id = ?",
+      "SELECT x, y, w, h, version FROM cards WHERE board_key = ? AND card_id = ?",
       boardKey, move.id,
     );
+    const suppliedW = move.w !== undefined ? clampViewportWidth(move.w) : null;
+    const suppliedH = move.h !== undefined ? clampViewportHeight(move.h) : null;
     let nextCard;
     if (!existing.length) {
       if (move.version !== null) {
         return { conflict: true, card: null };
       }
       this.execSql(
-        "INSERT INTO cards (board_key, card_id, x, y, version, updated_at) VALUES (?, ?, ?, ?, 1, ?)",
-        boardKey, move.id, move.x, move.y, now,
+        "INSERT INTO cards (board_key, card_id, x, y, w, h, version, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+        boardKey, move.id, move.x, move.y, suppliedW, suppliedH, now,
       );
-      nextCard = { id: move.id, x: move.x, y: move.y, version: 1 };
+      nextCard = {
+        id: move.id,
+        x: move.x,
+        y: move.y,
+        ...(suppliedW !== null && { w: suppliedW }),
+        ...(suppliedH !== null && { h: suppliedH }),
+        version: 1,
+      };
     } else if (existing[0].version !== move.version) {
       return {
         conflict: true,
-        card: { id: move.id, x: existing[0].x, y: existing[0].y, version: existing[0].version },
+        card: {
+          id: move.id,
+          x: existing[0].x,
+          y: existing[0].y,
+          ...(existing[0].w !== null && existing[0].w !== undefined && { w: existing[0].w }),
+          ...(existing[0].h !== null && existing[0].h !== undefined && { h: existing[0].h }),
+          version: existing[0].version,
+        },
       };
     } else {
+      const nextW = suppliedW !== null ? suppliedW : (existing[0].w ?? null);
+      const nextH = suppliedH !== null ? suppliedH : (existing[0].h ?? null);
       this.execSql(
-        "UPDATE cards SET x = ?, y = ?, version = version + 1, updated_at = ? WHERE board_key = ? AND card_id = ? AND version = ?",
-        move.x, move.y, now, boardKey, move.id, move.version,
+        "UPDATE cards SET x = ?, y = ?, w = ?, h = ?, version = version + 1, updated_at = ? WHERE board_key = ? AND card_id = ? AND version = ?",
+        move.x, move.y, nextW, nextH, now, boardKey, move.id, move.version,
       );
-      nextCard = { id: move.id, x: move.x, y: move.y, version: move.version + 1 };
+      nextCard = {
+        id: move.id,
+        x: move.x,
+        y: move.y,
+        ...(nextW !== null && { w: nextW }),
+        ...(nextH !== null && { h: nextH }),
+        version: move.version + 1,
+      };
     }
 
     const currentGen = this.getWriterGeneration(boardKey);
@@ -916,6 +1018,8 @@ export class CanvasBoardRoom {
       cardId: nextCard.id,
       x: nextCard.x,
       y: nextCard.y,
+      ...(nextCard.w !== undefined && { w: nextCard.w }),
+      ...(nextCard.h !== undefined && { h: nextCard.h }),
       version: nextCard.version,
       writerGeneration: currentGen,
       ...(clientOpId !== undefined && { clientOpId }),
@@ -1623,6 +1727,8 @@ export class CanvasBoardRoom {
         type: message.type,
         cardId: message.cardId,
         ...(message.x !== undefined && { x: message.x, y: message.y }),
+        ...(message.w !== undefined && { w: message.w }),
+        ...(message.h !== undefined && { h: message.h }),
         actorId: effectiveAttachment.actorId,
         label: effectiveAttachment.label,
       };
@@ -1636,7 +1742,14 @@ export class CanvasBoardRoom {
     // 10. Persistent versioned move shared with HTTP /board/state.
     const result = this.applyCardMove({
       boardKey: effectiveAttachment.boardKey,
-      move: { id: message.cardId, x: message.x, y: message.y, version: message.version },
+      move: {
+        id: message.cardId,
+        x: message.x,
+        y: message.y,
+        ...(message.w !== undefined && { w: message.w }),
+        ...(message.h !== undefined && { h: message.h }),
+        version: message.version,
+      },
       validCardIds,
       actorId: effectiveAttachment.actorId,
       clientOpId: message.clientOpId,
@@ -1850,10 +1963,18 @@ export class CanvasBoardRoom {
       if (!done.length) {
         for (const card of Array.isArray(body.cards) ? body.cards : []) {
           if (typeof card?.id === "string" && card.id && validCoord(card.x) && validCoord(card.y) &&
+              isValidOptionalViewportDim(card.w) && isValidOptionalViewportDim(card.h) &&
               Number.isInteger(card.version) && card.version >= 1) {
             this.execSql(
-              "INSERT OR IGNORE INTO cards (board_key, card_id, x, y, version, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-              boardKey, card.id, card.x, card.y, card.version, now,
+              "INSERT OR IGNORE INTO cards (board_key, card_id, x, y, w, h, version, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+              boardKey,
+              card.id,
+              card.x,
+              card.y,
+              card.w !== undefined ? clampViewportWidth(card.w) : null,
+              card.h !== undefined ? clampViewportHeight(card.h) : null,
+              card.version,
+              now,
             );
           }
         }

@@ -68,7 +68,7 @@ export function boardHost(options) {
   const active = { sync, member, preview, allowMutations: true, allowFork: typeof forkDesign === "function" };
   const handle = transport(origin, () => active);
   // Trusted server-only add and restore operations; never accept browser-supplied records over HTTP.
-  handle.add = (request, { boardVersion, item, x, y, writerGeneration }) => sync(
+  handle.add = (request, { boardVersion, item, x, y, w, h, writerGeneration }) => sync(
     conn => member(request, conn),
     {
       op: "add",
@@ -76,6 +76,8 @@ export function boardHost(options) {
       item,
       ...(x !== undefined && { x }),
       ...(y !== undefined && { y }),
+      ...(w !== undefined && { w }),
+      ...(h !== undefined && { h }),
       ...(writerGeneration !== undefined && { writerGeneration }),
     },
   );
@@ -132,12 +134,12 @@ function validChange(change, allowMutations, allowFork) {
       return Object.hasOwn(change, "boardVersion") &&
         typeof change.sourceId === "string" && typeof change.placementId === "string" &&
         (change.label === undefined || typeof change.label === "string") &&
-        Object.keys(change).every(key => ["op", "boardVersion", "sourceId", "placementId", "label", "x", "y", "writerGeneration"].includes(key));
+        Object.keys(change).every(key => ["op", "boardVersion", "sourceId", "placementId", "label", "x", "y", "w", "h", "writerGeneration"].includes(key));
     }
     return false;
   }
   return typeof change.id === "string" && Object.hasOwn(change, "version") &&
-    Object.keys(change).every(key => ["id", "version", "x", "y", "remove", "writerGeneration"].includes(key));
+    Object.keys(change).every(key => ["id", "version", "x", "y", "w", "h", "remove", "writerGeneration"].includes(key));
 }
 
 function projectCard(card, includePreviews, preview) {
@@ -151,7 +153,7 @@ function projectCard(card, includePreviews, preview) {
     y: card.y,
     preview: includePreviews ? preview(card) : undefined,
   };
-  for (const field of ["placementId", "optionId", "designId", "revisionId", "page", "route", "group", "kind", "resource", "forkedFrom", "original"]) {
+  for (const field of ["w", "h", "placementId", "optionId", "designId", "revisionId", "page", "route", "group", "kind", "resource", "forkedFrom", "original"]) {
     if (card[field] !== undefined) projected[field] = card[field];
   }
   return projected;
