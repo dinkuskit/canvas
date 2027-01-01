@@ -233,6 +233,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   let lastDragSentAt = 0;
   let lastSlotTap = null;
   let remoteDragTimer = null;
+  let focusRestoreTimer = null;
   let live = null;
   let timer = null;
   let cards = [];
@@ -361,6 +362,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       }
       const frame = document.createElement("iframe");
       frame.setAttribute("sandbox", "");
+      frame.tabIndex = -1;
       frame.inert = viewport.interactingCardId !== card.id;
       setPreview(frame, card);
       slot.append(frame);
@@ -461,6 +463,8 @@ export function mountBoard(root, sync, onPreview, options = {}) {
   }
 
   function exitInteract(restoreFocus = false) {
+    clearTimeout(focusRestoreTimer);
+    focusRestoreTimer = null;
     if (!viewport.interactingCardId) return;
     const prevView = nodes.get(viewport.interactingCardId);
     viewport.interactingCardId = null;
@@ -921,7 +925,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       y: latest.y,
       w: nextW,
       h: nextH,
-    }, { rebindPreset: true });
+    }, { rebindDimensions: true });
   }
 
   function create(card, original) {
@@ -1059,17 +1063,17 @@ export function mountBoard(root, sync, onPreview, options = {}) {
     plane.append(node);
   }
 
-  function submit(change, { rebindPreset = false } = {}) {
+  function submit(change, { rebindDimensions = false } = {}) {
     if (readOnly) {
       layout();
       status.textContent = "View-only access";
       return;
     }
     if (saved) status.textContent = "Saving…";
-    const entry = { change, rebindPreset };
+    const entry = { change, rebindDimensions };
     if (busy) {
-      if (rebindPreset) {
-        const idx = waiting.findIndex(item => item.rebindPreset && item.change.id === change.id);
+      if (rebindDimensions) {
+        const idx = waiting.findIndex(item => item.rebindDimensions && item.change.id === change.id);
         if (idx !== -1) {
           waiting[idx] = entry;
           return;
@@ -1236,6 +1240,8 @@ export function mountBoard(root, sync, onPreview, options = {}) {
 
   function wipeBoard(terminalStatus = null) {
     cancelGesture();
+    clearTimeout(focusRestoreTimer);
+    focusRestoreTimer = null;
     viewport.selectedCardId = null;
     viewport.interactingCardId = null;
     interactPill.hidden = true;
@@ -1282,29 +1288,27 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       if (stopped) return;
       if (change) {
         remoteDrags.delete(change.id);
-        if (waiting.length) {
-          if (state?.conflict) {
-            for (let i = waiting.length - 1; i >= 0; i--) {
-              if (waiting[i].rebindPreset && waiting[i].change.id === change.id) {
-                waiting.splice(i, 1);
-              }
-            }
+        const acked = !state?.conflict ? state?.cards?.find(card => card.id === change.id) : null;
+        for (let i = waiting.length - 1; i >= 0; i--) {
+          const queued = waiting[i];
+          if (!queued.rebindDimensions || queued.change.id !== change.id) continue;
+          if (!acked || (acked.w === queued.change.w && acked.h === queued.change.h)) {
+            waiting.splice(i, 1);
           } else {
-            const acked = state?.cards?.find(card => card.id === change.id);
-            for (let i = waiting.length - 1; i >= 0; i--) {
-              const queued = waiting[i];
-              if (!queued.rebindPreset || queued.change.id !== change.id) continue;
-              if (!acked || (acked.w === queued.change.w && acked.h === queued.change.h)) {
-                waiting.splice(i, 1);
-              } else {
-                queued.change = {
-                  ...queued.change,
-                  version: acked.version,
-                  x: acked.x,
-                  y: acked.y,
-                };
-              }
-            }
+            queued.change = { ...queued.change, version: acked.version, x: acked.x, y: acked.y };
+          }
+        }
+        // applyState defers layout during gestures and queued saves. Advance the
+        // placement baseline without overwriting the user's in-progress edits.
+        if (acked && (drag || waiting.length)) {
+          const idx = cards.findIndex(card => card.id === acked.id);
+          if (idx !== -1) cards[idx] = acked;
+          if (drag?.card?.id === acked.id) {
+            const base = drag.resize
+              ? { version: acked.version, x: acked.x, y: acked.y }
+              : { version: acked.version, w: acked.w, h: acked.h };
+            drag.card = drag.resize ? acked : { ...drag.card, ...base };
+            if (drag.change) drag.change = { ...drag.change, ...base };
           }
         }
         if (!waiting.some(item => item.change.id === change.id)) {
@@ -1384,6 +1388,18 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       viewport.spacePan = false;
       syncChrome();
     }
+    if (stopped || !viewport.interactingCardId) return;
+    // Key events cannot bubble out of a sandboxed preview. Wait for the
+    // focus change to settle before returning Escape to the board.
+    clearTimeout(focusRestoreTimer);
+    focusRestoreTimer = setTimeout(() => {
+      focusRestoreTimer = null;
+      if (stopped || !viewport.interactingCardId) return;
+      const frame = nodes.get(viewport.interactingCardId)?.slot.firstElementChild;
+      if (frame && document.activeElement === frame) {
+        exitInteractBtn.focus({ preventScroll: true });
+      }
+    }, 0);
   };
   document.addEventListener("keydown", onDocumentKeyDown);
   document.addEventListener("keyup", onDocumentKeyUp);
@@ -1583,7 +1599,7 @@ export function mountBoard(root, sync, onPreview, options = {}) {
         }
         pendingDimensions.set(change.id, { w: change.w, h: change.h });
         live?.sendDragEnd(change.id, change.x, change.y, change.w, change.h);
-        submit(change);
+        submit(change, { rebindDimensions: true });
       }
       return;
     }
@@ -1691,6 +1707,8 @@ export function mountBoard(root, sync, onPreview, options = {}) {
       remoteDragTimer = null;
     }
     clearTimeout(settle);
+    clearTimeout(focusRestoreTimer);
+    focusRestoreTimer = null;
     resize.disconnect();
     if (timer !== null) clearInterval(timer);
     live?.stop();

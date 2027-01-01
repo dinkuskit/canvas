@@ -1246,3 +1246,171 @@ test("second finger landing on a resize handle triggers pinch takeover instead o
   await page.waitForTimeout(120);
   assert.equal(writeCount, 0, `expected zero resize writes during pinch takeover, got ${writeCount}`);
 });
+
+test("consecutive handle resizes while the first save is delayed serialize against acknowledged versions without CAS conflicts", async t => {
+  const { db, user } = await store(t);
+  const mira = () => ({ ...user, name: "Mira" });
+  const members = new Map([["fixture=mira", mira]]);
+  const items = [
+    {
+      placementId: "rapid-resize-card",
+      designId: "design-rapid-resize",
+      label: "Rapid Resize Screen",
+      by: "Mira",
+      page: "Home",
+      route: "/",
+      w: 768,
+      h: 700,
+    },
+  ];
+  const previews = { "design-rapid-resize": responsivePreviewHtml("Rapid Resize Screen") };
+  const host = await startBoardServer(db, members, {
+    items,
+    previews,
+    boardId: "rapid-resize-e2e",
+  });
+  t.after(host.close);
+
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  page.setDefaultTimeout(6000);
+  const writes = [];
+  await page.route("**/board", route => {
+    if (!route.request().postDataJSON()?.change) return route.continue();
+    writes.push(route);
+  });
+  await page.goto(host.origin + "/mira");
+  await page.getByText("Connected", { exact: true }).waitFor();
+
+  const card = page.locator('article[data-id="rapid-resize-card"]');
+  const handle = card.locator('[data-resize="se"]');
+  async function resizeBy(dx, dy) {
+    await handle.hover();
+    const box = await handle.boundingBox();
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2 + dx, box.y + box.height / 2 + dy, { steps: 4 });
+  }
+  function waitForWrite(count) {
+    return t.waitFor(() => assert.equal(writes.length, count), { timeout: 6000 });
+  }
+  async function acknowledge(index, expectedVersion) {
+    const route = writes[index];
+    const { change } = route.request().postDataJSON();
+    assert.equal(change.version, expectedVersion);
+    const response = await route.fetch({ timeout: 6000 });
+    const state = await response.json();
+    assert.equal(state.conflict, false);
+    const ack = state.cards.find(c => c.id === change.id);
+    assert.notEqual(ack.version, expectedVersion);
+    assert.equal(ack.w, change.w);
+    assert.equal(ack.h, change.h);
+    await route.fulfill({ response });
+    return ack.version;
+  }
+  // Polling resumes only once the board has processed the outstanding write.
+  const waitForIdle = () => page.waitForRequest(request =>
+    request.url() === host.origin + "/board" && !request.postDataJSON()?.change);
+
+  // Shrink first so the corner stays above the footer for the next gesture.
+  let version = null;
+  let target;
+  for (const midDrag of [false, true]) {
+    const index = writes.length;
+    await resizeBy(-120, -90);
+    await page.mouse.up();
+    await waitForWrite(index + 1);
+    await resizeBy(70, 50);
+    if (!midDrag) await page.mouse.up();
+    assert.equal(writes.length, index + 1);
+    version = await acknowledge(index, version);
+    if (midDrag) {
+      await waitForIdle();
+      await page.mouse.up();
+    }
+    await waitForWrite(index + 2);
+    target = await card.evaluate(el => ({ w: Number(el.dataset.w), h: Number(el.dataset.h) }));
+    const { change } = writes[index + 1].request().postDataJSON();
+    assert.equal(change.w, target.w);
+    assert.equal(change.h, target.h);
+    version = await acknowledge(index + 1, version);
+    await waitForIdle();
+    assert.equal(await page.locator("[role=status]").textContent(), "Connected");
+  }
+
+  assert.equal(writes.length, 4);
+  await page.unroute("**/board");
+  await page.reload();
+  await page.getByText("Connected", { exact: true }).waitFor();
+  assert.equal(await card.getAttribute("data-w"), String(target.w));
+  assert.equal(await card.getAttribute("data-h"), String(target.h));
+});
+
+test("Escape exits Scroll mode cleanly after clicking and scrolling inside the strict sandboxed iframe", async t => {
+  const { db, user } = await store(t);
+  const mira = () => ({ ...user, name: "Mira" });
+  const members = new Map([["fixture=mira", mira]]);
+  const items = [
+    {
+      placementId: "focus-scroll-card",
+      designId: "design-focus-scroll",
+      label: "Scrollable Focus Screen",
+      by: "Mira",
+      page: "Store",
+      route: "/store",
+      w: 390,
+      h: 640,
+    },
+  ];
+  const previews = { "design-focus-scroll": responsivePreviewHtml("Scrollable Focus Screen") };
+  const host = await startBoardServer(db, members, { items, previews, boardId: "scroll-escape-focus-e2e" });
+  t.after(host.close);
+
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  page.setDefaultTimeout(6000);
+  await page.goto(host.origin + "/mira");
+  await page.getByText("Connected", { exact: true }).waitFor();
+
+  const card = page.locator('article[data-id="focus-scroll-card"]');
+  const interactBtn = card.locator('[data-action="interact"]');
+  const pill = page.locator("[data-interact-pill]");
+  await page.waitForFunction(() => document.querySelector('article[data-id="focus-scroll-card"] iframe'));
+
+  // Enter Scroll mode and verify strict sandbox="" and tabIndex=-1.
+  await interactBtn.click();
+  await page.locator('article[data-id="focus-scroll-card"].interacting').waitFor();
+  await pill.waitFor({ state: "visible" });
+  const iframeMeta = await page.evaluate(() => {
+    const f = document.querySelector('article[data-id="focus-scroll-card"] iframe');
+    return { sandbox: f.getAttribute("sandbox"), tabIndex: f.tabIndex, inert: f.inert };
+  });
+  assert.deepEqual(iframeMeta, { sandbox: "", tabIndex: -1, inert: false });
+
+  // Explicitly click inside the sandboxed iframe, then wheel-scroll it.
+  const slotBox = await card.locator(".preview-slot").boundingBox();
+  assert.ok(slotBox, "expected preview slot bounding box");
+  await page.mouse.click(slotBox.x + slotBox.width / 2, slotBox.y + 80);
+  await page.mouse.wheel(0, 600);
+  const frame = await (await card.locator("iframe").elementHandle()).contentFrame();
+  await frame.waitForFunction(() => document.scrollingElement.scrollTop > 100);
+
+  // Press Escape -> must exit Scroll mode cleanly and hide the Done scrolling pill.
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector('article[data-id="focus-scroll-card"]').classList.contains("interacting"));
+  assert.equal(await pill.isHidden(), true);
+  assert.equal(await page.evaluate(() => {
+    const f = document.querySelector('article[data-id="focus-scroll-card"] iframe');
+    return f.getAttribute("sandbox") === "" && f.inert === true;
+  }), true);
+
+  // Re-enter Scroll mode, click inside the iframe again, confirm focus returns to Done scrolling, and press Escape.
+  await interactBtn.click();
+  await page.locator('article[data-id="focus-scroll-card"].interacting').waitFor();
+  await page.mouse.click(slotBox.x + slotBox.width / 2, slotBox.y + 120);
+  await page.waitForFunction(() => document.activeElement?.dataset?.action === "exit-interact");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector('article[data-id="focus-scroll-card"]').classList.contains("interacting"));
+  assert.equal(await pill.isHidden(), true);
+});
